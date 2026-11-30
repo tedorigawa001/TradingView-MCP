@@ -221,6 +221,7 @@ export interface ServerDeps {
     | "savePineScript"
     | "addPineToChart"
     | "removePineFromChart"
+    | "manageOwnedPineStudy"
     | "getStrategyReport"
     | "getStrategyTradeLedger"
     | "diagnoseReplayStrategyBar"
@@ -4090,6 +4091,64 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         }
       }),
   );
+
+  const ownedStudyManagementSchema = z.object({
+    study_id: z.string().regex(/^[\w$]{1,64}$/),
+    chart_index: z.number().int().nonnegative(),
+    expected_symbol: SYMBOL_SCHEMA,
+    expected_timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/),
+    confirm: z.boolean().optional(),
+    plan_sha256: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
+  }).strict();
+  const fixedStudyVersion = /^[0-9]{1,6}(?:\.[0-9]{1,3})?$/;
+  for (const [name, replace] of [["remove_study_by_id", false], ["upgrade_study", true]] as const) {
+    server.registerTool(name, {
+      description: (replace
+        ? "Replace one owned Pine instance with the latest numbered version of the same script, after checking migrated inputs. "
+        : "Remove one owned Pine instance resolved from its study id and explicit chart. ") +
+        "Preview first. A write requires confirm=true and the unchanged plan_sha256. Replay must be off.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+      inputSchema: ownedStudyManagementSchema,
+    }, async ({ study_id, chart_index, expected_symbol, expected_timeframe, confirm, plan_sha256 }) =>
+      chartOperations.run(async () => {
+        try {
+          if ((confirm === true) !== (plan_sha256 !== undefined)) {
+            throw new Error("study management requires a preview hash together with confirm=true");
+          }
+          const chart = resolveAnalysisChart(await tv.getChartContext(), chart_index, expected_symbol, expected_timeframe);
+          if (chart.studies.filter((study) => study.id === study_id).length !== 1) {
+            throw new Error("study id is missing or ambiguous on the selected chart");
+          }
+          const owners = (await tv.listPineScripts()).flatMap((script) => script.usedBy
+            .filter((use) => use.chartIndex === chart_index && use.studyId === study_id)
+            .map((use) => ({ script, use })));
+          if (owners.length !== 1) throw new Error("study does not map uniquely to one owned saved Pine script");
+          const { script, use } = owners[0];
+          if (!/^USER;[\w]{8,64}$/.test(script.pineId) ||
+              (script.kind !== "study" && script.kind !== "strategy") || !use.version || !fixedStudyVersion.test(use.version)) {
+            throw new Error("study ownership, kind or numbered Pine version is unavailable");
+          }
+          const replacementVersion = replace ? script.version : null;
+          if (replace && (!replacementVersion || !fixedStudyVersion.test(replacementVersion))) {
+            throw new Error("latest saved Pine version is unavailable");
+          }
+          if (replacementVersion === use.version) return jsonResult({ status: "already_current", studyId: study_id });
+          const result = await tv.manageOwnedPineStudy({
+            chartIndex: chart_index, symbol: chart.symbol, resolution: chart.resolution, studyId: study_id,
+            pineId: script.pineId, pineVersion: use.version, kind: script.kind,
+            ...(replacementVersion ? { replacementVersion } : {}),
+            ...(plan_sha256 ? { planSha256: plan_sha256 } : {}),
+          });
+          return jsonResult(result.status === "held" ? {
+            ...result,
+            error: result.error === null ? null : redactSecrets(result.error),
+            cleanupError: result.cleanupError === null ? null : redactSecrets(result.cleanupError),
+          } : result);
+        } catch (err) {
+          return errorResult(err);
+        }
+      }));
+  }
 
   server.registerTool(
     "ensure_analysis_overlay",

@@ -1217,6 +1217,175 @@ test("removePineFromChart validates ownership before removing one exact study", 
   assert.ok(expr.includes('api.chart(1)'));
 });
 
+function ownedStudyManagementFixture(mode) {
+  const pineId = "USER;abcdef12";
+  const log = [];
+  const studies = new Map();
+  let clock = 0;
+  let layout = "layout-7";
+  let finishRemovalLate = false;
+  const mockStudy = (version, entries, definitions) => {
+    const values = new Map([["pineId", pineId], ["pineVersion", version], ["text", "private source"], ...entries]);
+    return {
+      values,
+      api: {
+        getInputValues: () => [...values].map(([id, value]) => ({ id, value })),
+        getInputsInfo: () => definitions,
+        isLoading: () => version !== "2.0" && mode === "unready",
+        setInputValues: (changes) => {
+          log.push(["inputs", ...changes.map(({ id, value }) => [id, value])]);
+          for (const { id, value } of changes) {
+            values.set(id, mode === "coerced" ? 8 : value);
+          }
+          if (mode === "pane-lost") layout = "different-layout";
+        },
+      },
+      source: {
+        metaInfo: () => ({ isTVScriptStrategy: true }),
+        isFailed: () => version !== "2.0" && mode === "calc-error",
+        isCompleted: () => true,
+      },
+    };
+  };
+  const definition = { id: "in_0", name: "Length", type: "integer" };
+  const old = mockStudy("2.0", [["in_0", 17]], [definition]);
+  studies.set("old", old);
+  studies.set("protected", {});
+  const model = { id: () => "model-1", dataSourceForId: id => studies.get(id)?.source };
+  const chart = {
+    _chartWidget: { id: () => "pane-1" },
+    chartModel: () => model, symbol: () => "OANDA:EURUSD", resolution: () => "5",
+    getAllStudies: () => {
+      if (finishRemovalLate) { clock += 5000; finishRemovalLate = false; }
+      return [...studies.keys()].map(id => ({id, name:id}));
+    },
+    getStudyById: id => studies.get(id)?.api,
+    createStudy: async ({ pineId: actualId, version }) => {
+      log.push(["create", actualId, version]);
+      if (mode === "reused-id") return "protected";
+      const name = mode === "different-schema" ? "Period" : "Length";
+      studies.set("new1", mockStudy(mode === "wrong-version" ? "4.0" : version,
+        [["in_0", 9], ["in_1", true]],
+        [{ ...definition, name }, { id: "in_1", name: "Filter", type: "boolean" }]));
+      if (mode === "unattributed-replacement") {
+        // Another chart operation replaced this ID before the upgrade could
+        // bind its native source, as indicated by the unexpected study list.
+        studies.set("manual", {});
+        studies.set("new1", mockStudy(version, [["in_0", 9]], [definition]));
+      }
+      return "new1";
+    },
+    removeEntity: async (id) => {
+      assert.notEqual(id, "protected");
+      log.push(["remove", id]);
+      studies.delete(id);
+      if (id === "old" && mode === "late-removal-readback") finishRemovalLate = true;
+      if (id === "old" && mode === "old-reply-lost") throw new Error("old removal reply lost");
+    },
+  };
+  const api = { layoutId: () => layout, chart: i => { assert.equal(i, 1); return chart; },
+    replayApi: async () => ({ isReplayStarted: () => mode === "replay", isReplayToolbarVisible: () => false }) };
+  const tv = new TradingView({ evaluate: async expr => vm.runInNewContext(expr, {
+    window: { TradingViewApi: api }, TextEncoder, crypto: webcrypto,
+    performance: { now: () => clock }, setTimeout: (fn, ms) => { clock += ms; fn(); },
+  }) });
+  const options = { chartIndex: 1, symbol: "OANDA:EURUSD", resolution: "5", studyId: "old",
+    pineId, pineVersion: "2.0", kind: "strategy" };
+  const run = async ({ planSha256, remove = false } = {}) => JSON.parse(JSON.stringify(await tv.manageOwnedPineStudy({
+    ...options, ...(remove ? {} : { replacementVersion: "3.0" }), ...(planSha256 ? { planSha256 } : {}),
+  })));
+  return { run, log, old, studies, changeLayout: () => { layout = "new-layout"; } };
+}
+
+test("owned study upgrade moves verified inputs before removing only the original study", async () => {
+  const fx = ownedStudyManagementFixture();
+  const preview = await fx.run();
+  assert.equal(preview.status, "preview");
+  assert.match(preview.planSha256, /^sha256:[a-f0-9]{64}$/);
+  assert.deepEqual(preview.plan.inputs, [{ id: "in_0", name: "Length", type: "integer", value: 17 }]);
+  assert.equal(JSON.stringify(preview).includes("private source"), false);
+  assert.deepEqual(fx.log, []);
+  const result = await fx.run({ planSha256: preview.planSha256 });
+  assert.equal(result.status, "complete");
+  assert.equal(result.removedStudyId, "old");
+  assert.equal(result.newStudyId, "new1");
+  assert.deepEqual(fx.log, [["create", "USER;abcdef12", "3.0"], ["inputs", ["in_0", 17]], ["remove", "old"]]);
+  assert.deepEqual([...fx.studies.keys()], ["protected", "new1"]);
+  assert.equal(fx.studies.get("new1").values.get("in_1"), true);
+});
+
+test("owned study removal invalidates the preview after scope, settings or action changes", async () => {
+  for (const drift of ["settings", "layout", "action"]) {
+    const fx = ownedStudyManagementFixture();
+    const preview = await fx.run({ remove: true });
+    if (drift === "settings") fx.old.values.set("in_0", 18);
+    if (drift === "layout") fx.changeLayout();
+    await assert.rejects(fx.run({ remove: drift !== "action", planSha256: preview.planSha256 }), /preview changed/);
+    assert.deepEqual(fx.log, [], drift);
+  }
+  const fx = ownedStudyManagementFixture();
+  const preview = await fx.run({ remove: true });
+  const result = await fx.run({ remove: true, planSha256: preview.planSha256 });
+  assert.equal(result.status, "complete");
+  assert.deepEqual(fx.log, [["remove", "old"]]);
+  assert.deepEqual([...fx.studies.keys()], ["protected"]);
+});
+
+test("owned study upgrade retains the original on failed readback and only cleans an attributable replacement", async () => {
+  for (const mode of ["different-schema", "coerced", "calc-error", "unready", "wrong-version", "pane-lost", "reused-id", "replay"]) {
+    const fx = ownedStudyManagementFixture(mode);
+    const preview = await fx.run();
+    const result = await fx.run({ planSha256: preview.planSha256 });
+    assert.equal(result.status, "held", mode);
+    assert.equal(fx.studies.has("old"), true, mode);
+    assert.equal(fx.log.some(([event, id]) => event === "remove" && id === "old"), false, mode);
+    if (["different-schema", "coerced", "calc-error", "unready"].includes(mode)) {
+      assert.equal(result.newStudyState, "absent", mode);
+      assert.deepEqual(fx.log.at(-1), ["remove", "new1"], mode);
+    } else {
+      assert.equal(fx.log.some(([event]) => event === "remove"), false, mode);
+      if (mode === "pane-lost" || mode === "wrong-version") assert.ok(result.cleanupError, mode);
+      if (mode !== "replay") assert.equal(result.newStudyState, "unconfirmed", mode);
+    }
+    if (mode === "replay") assert.deepEqual(fx.log, []);
+  }
+});
+
+test("owned study upgrade preserves the verified new study if the old removal reply is lost", async () => {
+  const fx = ownedStudyManagementFixture("old-reply-lost");
+  const preview = await fx.run();
+  const result = await fx.run({ planSha256: preview.planSha256 });
+  assert.equal(result.status, "held");
+  assert.match(result.error, /old removal reply lost/);
+  assert.equal(result.oldStudyState, "absent");
+  assert.equal(result.newStudyState, "present");
+  assert.deepEqual(fx.log.at(-1), ["remove", "old"]);
+  assert.deepEqual([...fx.studies.keys()], ["protected", "new1"]);
+});
+
+test("owned study upgrade does not discover a cleanup target solely from an unverified acknowledged ID", async () => {
+  const fx = ownedStudyManagementFixture("unattributed-replacement");
+  const preview = await fx.run();
+  const result = await fx.run({ planSha256: preview.planSha256 });
+  assert.equal(result.status, "held");
+  assert.match(result.error, /study list changed/);
+  assert.match(result.cleanupError, /replacement study identity was never verified/);
+  assert.equal(result.oldStudyState, "present");
+  assert.equal(result.newStudyState, "unconfirmed");
+  assert.deepEqual(fx.log, [["create", "USER;abcdef12", "3.0"]]);
+});
+
+test("owned study upgrade withholds completion when removal readback reaches its deadline", async () => {
+  const fx = ownedStudyManagementFixture("late-removal-readback");
+  const preview = await fx.run();
+  const result = await fx.run({ planSha256: preview.planSha256 });
+  assert.equal(result.status, "held");
+  assert.match(result.error, /removal could not be verified within 5s/);
+  assert.equal(result.oldStudyState, "absent");
+  assert.equal(result.newStudyState, "present");
+  assert.deepEqual(fx.log.at(-1), ["remove", "old"]);
+});
+
 test("getStrategyReport is read-only and refuses stale reports", async () => {
   const cdp = fakeCdp({});
   const tv = new TradingView(cdp);

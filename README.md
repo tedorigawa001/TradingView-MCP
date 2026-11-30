@@ -416,6 +416,8 @@ Use `--real-yield-history PATH` for an isolated store. If the snapshot has no co
 | `save_pine_script` | **Dry-run without confirmation**; creates only a new script or version. Returns separate submitted-source and verified-readback hashes; unverified saved-source hashes are null. [Hash contract](docs/PINE_HASHES.md) |
 | `add_pine_to_chart` | Adds a user-owned script to the chart; removal is separate |
 | `remove_owned_study` | Verifies `USER;` Pine ID, chart, and internal study ID before removing one instance; **dry-run without confirmation** |
+| `remove_study_by_id` | Resolves an owned Pine instance from its study ID and explicit pane. Requires an unchanged preview hash for removal. |
+| `upgrade_study` | Adds the latest numbered version of the same owned Pine script, verifies settings, and then removes only the selected old instance. Requires an unchanged preview hash. |
 | `evaluate_analysis_overlay_outcome` | Evaluates an audited analysis on later closed bars, optionally using a temporary evidence timeframe; appends to the journal only with `record:true` |
 | `get_analysis_journal` | Reads definitions and latest evaluations without allowing a later stale `ongoing` record to reverse a completed result, with the evaluation recorded last beside them when it is not the latest (`recentOutcome`) |
 | `get_analysis_calibration` | Reports Brier score and realized rates by confidence band, using Target-first as positive and Stop-first as negative with explicit exclusions |
@@ -423,6 +425,10 @@ Use `--real-yield-history PATH` for an isolated store. If the snapshot has no co
 | `get_analysis_overlay_template` | Returns the fixed Pine template for Entry, Invalidation, Stop, Targets, and analysis time |
 | `ensure_analysis_overlay` | Idempotently reuses, installs, or after confirmation migrates a legacy 14-input overlay to the context-bound 18-input version; **dry-run without confirmation** |
 | `apply_analysis_overlay` | Applies structured analysis with symbol/timeframe and optional snapshot/strategy version, verifies fail-closed readback, and journals after success; **dry-run without confirmation** |
+
+For `remove_study_by_id` or `upgrade_study`, first pass `study_id`, `chart_index`, `expected_symbol`, and `expected_timeframe`. Inspect the preview's pane, saved Pine ID, numbered version and inputs. Repeat the same call with `confirm: true` and the returned `planSha256` as `plan_sha256`. A changed preview requires a fresh review. Confirmed operations require Replay off and run under the shared chart lock.
+
+An upgrade preserves observable input values when the old ID, name and type all match. Newly introduced inputs retain the replacement's defaults. Settings outside the Pine input API, such as style and alerts, are outside the migration. Before dispatching old-study removal, the tool checks the replacement version, readiness and readback. If verification fails before removal, cleanup requires the same previously verified new study on the verified pane. If old-study removal was dispatched and its outcome cannot be verified within five seconds, the tool retains the replacement and reports `held` with the observed presence of both instances.
 
 To overlay analysis on the chart, save the template once with `save_pine_script`, then use `ensure_analysis_overlay` to place, update, and obtain its `study_id`. An existing current version is reused without writing, so each analysis does not create another script or study. If a legacy migration preview returns `contextBindingRequired:true`, confirmation binds that analysis to the currently verified symbol/timeframe. Expired analyses remain visible as `EXPIRED`. Template defaults are not treated as analysis and return `unconfigured`. After application, status rechecks inputs, current-price geometry, and drawings; a chart that differs from the stored context returns `stale_context` and `trusted:false`.
 

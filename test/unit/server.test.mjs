@@ -1404,6 +1404,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "register_measurement_hypothesis",
       "register_strategy_hypothesis",
       "remove_owned_study",
+      "remove_study_by_id",
       "run_backtest",
       "run_backtest_matrix",
       "run_carry_core_primary_test",
@@ -1434,6 +1435,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "stress_test_strategy",
       "summarize_backtest_ledger",
       "sweep_strategy_inputs",
+      "upgrade_study",
       "validate_research_protocol",
       "validate_trade_plan",
     ],
@@ -1804,7 +1806,7 @@ async function nativeMcpFixture(t, hooks = {}) {
 test("105-3 MCP exposes nine gated tools, strict no-import inputs and accurate side-effect hints", async (t) => {
   const client = await connectedClient(makeDeps()); t.after(() => client.close());
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 141);
+  assert.equal(tools.length, 143);
   for (const name of ["prepare_native_bar_recording", "get_native_bar_recording_status", "get_native_bar_history",
     "get_native_bar_history_as_of", "prepare_native_bar_history_prune", "prepare_native_bar_clock_recovery"]) {
     assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
@@ -5662,6 +5664,36 @@ test("get_analysis_overlay_status reports missing and blocks unaudited placed so
   assert.equal(blockedResult.status, "blocked");
   assert.equal(blockedResult.trusted, false);
   assert.equal(blockedResult.reason, "on_chart_source_does_not_match_audited_template");
+});
+
+test("study management resolves the saved owner and pins confirmation to a preview hash", async () => {
+  const pineId = "USER;abcdef12";
+  const hash = "sha256:" + "a".repeat(64);
+  let ownerCount = 1;
+  const calls = [];
+  const client = await connectedClient(makeDeps({ tv: {
+    getChartContext: async () => ({ layoutName: "two", activeChartIndex: 0, chartsCount: 2,
+      charts: [{ index: 1, symbol: "OANDA:EURUSD", resolution: "5", studies: [{ id: "old", name: "Study" }] }] }),
+    listPineScripts: async () => Array.from({length: ownerCount}, () => ({ pineId, kind: "study", version: "3.0",
+      usedBy: [{ chartIndex: 1, studyId: "old", name: "Study", version: "2.0" }] })),
+    manageOwnedPineStudy: async (options) => {
+      calls.push(options);
+      return { status: options.planSha256 ? "complete" : "preview", planSha256: hash };
+    },
+  } }));
+  const args = { chart_index: 1, expected_symbol: "OANDA:EURUSD", expected_timeframe: "5", study_id: "old" };
+  const call = (name, extra = {}) => client.callTool({ name, arguments: { ...args, ...extra } });
+  assert.equal((await call("upgrade_study", { confirm: true })).isError, true);
+  assert.equal(calls.length, 0);
+  assert.equal(JSON.parse((await call("upgrade_study")).content[0].text).status, "preview");
+  assert.deepEqual(calls[0], { chartIndex: 1, symbol: "OANDA:EURUSD", resolution: "5", studyId: "old",
+    pineId, pineVersion: "2.0", kind: "study", replacementVersion: "3.0" });
+  assert.equal(JSON.parse((await call("remove_study_by_id", { confirm: true, plan_sha256: hash })).content[0].text).status, "complete");
+  assert.equal(calls[1].planSha256, hash);
+  assert.equal(calls[1].replacementVersion, undefined);
+  ownerCount = 2;
+  assert.equal((await call("remove_study_by_id")).isError, true);
+  assert.equal(calls.length, 2);
 });
 
 test("remove_owned_study requires confirmation and forwards an ownership-verified removal", async () => {

@@ -324,6 +324,33 @@ export interface PineSource {
   source: string;
 }
 
+export interface OwnedPineStudyOptions {
+  chartIndex: number;
+  symbol: string;
+  resolution: string;
+  studyId: string;
+  pineId: string;
+  pineVersion: string;
+  kind: "study" | "strategy";
+  replacementVersion?: string;
+  planSha256?: string;
+}
+
+type OwnedStudyPlan = Omit<OwnedPineStudyOptions, "planSha256"> & {
+  layoutId: string;
+  paneId: string;
+  modelId: string;
+  studyIds: string[];
+  inputs: Array<{ id: string; name: string; type: string; value: string | boolean | number | null }>;
+};
+type ManagedStudyState = "present" | "absent" | "unconfirmed";
+type OwnedPineStudyResult = { plan: OwnedStudyPlan; planSha256: string } & (
+  { status: "preview"; dryRun: true } |
+  { status: "complete"; dryRun: false; removedStudyId: string; newStudyId: string | null } |
+  { status: "held"; dryRun: false; oldStudyState: ManagedStudyState; newStudyState: ManagedStudyState;
+    newStudyId: string | null; error: string; cleanupError: string | null }
+);
+
 export interface SetIndicatorInputResult {
   studyId: string;
   /** Confirmed post-write value for each input, read back after settling. */
@@ -2718,6 +2745,274 @@ export class TradingView {
           name: ref.name,
           chartIndex: ${chartIndex === undefined ? "null" : chartIndex},
         };
+      })()
+    `);
+  }
+
+  /** Compare a preview and execute on the same captured pane, with scope checks adjacent to each mutation. */
+  manageOwnedPineStudy(options: OwnedPineStudyOptions): Promise<OwnedPineStudyResult> {
+    const { chartIndex, studyId, pineId, pineVersion, replacementVersion, planSha256 } = options;
+    assertChartIndex(chartIndex);
+    assertStudyId(studyId);
+    if (chartIndex === undefined || !PINE_ID_PATTERN.test(pineId) || pineVersion === "last" ||
+        !PINE_VERSION_PATTERN.test(pineVersion) || (replacementVersion !== undefined &&
+          (replacementVersion === "last" || replacementVersion === pineVersion || !PINE_VERSION_PATTERN.test(replacementVersion))) ||
+        (planSha256 !== undefined && !/^sha256:[a-f0-9]{64}$/.test(planSha256))) {
+      throw new Error("owned study management requires an explicit pane and numbered Pine versions");
+    }
+    return this.cdp.evaluate<OwnedPineStudyResult>(`
+      (async () => {
+        const request = JSON.parse(${JSON.stringify(JSON.stringify(options))});
+        const { chartIndex, studyId, pineId, pineVersion, replacementVersion, kind, planSha256: approved } = request;
+        const api = window.TradingViewApi;
+        const chart = api.chart(chartIndex);
+        const model = chart.chartModel();
+        const layoutId = api.layoutId();
+        const paneId = chart._chartWidget?.id?.();
+        const modelId = model.id?.();
+        const hidden = new Set(${JSON.stringify([...HIDDEN_INPUT_IDS])});
+        const inputPattern = ${INPUT_ID_PATTERN};
+        const studyPattern = ${STUDY_ID_PATTERN};
+        const normalize = value => /^[SDWM]$/i.test(value) ? "1" + value.toUpperCase() : value.toUpperCase();
+        const scope = () => {
+          if (window.TradingViewApi !== api || api.chart(chartIndex) !== chart || chart.chartModel() !== model ||
+              api.layoutId() !== layoutId || chart._chartWidget?.id?.() !== paneId || model.id?.() !== modelId ||
+              chart.symbol().toUpperCase() !== request.symbol.toUpperCase() ||
+              normalize(chart.resolution()) !== normalize(request.resolution)) {
+            throw new Error("the selected layout, pane, symbol or timeframe changed");
+          }
+        };
+        if (![layoutId, paneId, modelId].every(id => typeof id === "string" && id.length > 0 && id.length <= 256)) {
+          throw new Error("stable layout and pane identifiers are unavailable");
+        }
+        scope();
+        const ids = () => {
+          const observed = chart.getAllStudies().map(({id}) => id);
+          if (observed.length > 256 || observed.some(id => typeof id !== "string" || !id || id.length > 128) ||
+              new Set(observed).size !== observed.length) throw new Error("study list cannot be verified");
+          return observed.sort();
+        };
+        const originals = ids();
+        const equals = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+        const assertList = expected => {
+          if (!equals(ids(), expected)) throw new Error("the study list changed on the selected pane");
+        };
+        const read = (id, version, pending = false) => {
+          if (!ids().includes(id)) {
+            if (pending) return null;
+            throw new Error("owned study is missing from the selected pane");
+          }
+          const study = chart.getStudyById(id);
+          const source = model.dataSourceForId(id);
+          const rows = study?.getInputValues?.();
+          if (pending && (!source || !Array.isArray(rows) || rows.length === 0)) return null;
+          if (!source || !Array.isArray(rows) || rows.length > 128 + hidden.size) {
+            throw new Error("owned study inputs are unavailable or oversized");
+          }
+          const values = new Map(rows.map(({id, value}) => [id, value]));
+          if (values.size !== rows.length) throw new Error("owned study has ambiguous input IDs");
+          if (pending && (!values.has("pineId") || !values.has("pineVersion"))) return null;
+          if (values.get("pineId") !== pineId || values.get("pineVersion") !== version) {
+            throw new Error("on-chart Pine identity or version did not match");
+          }
+          const meta = source.metaInfo?.();
+          if (pending && !meta) return null;
+          if (!meta || (meta.isTVScriptStrategy === true) !== (kind === "strategy")) {
+            throw new Error("on-chart Pine kind could not be verified");
+          }
+          const info = study.getInputsInfo();
+          if (!Array.isArray(info) || info.length > 256) throw new Error("owned study input metadata is unavailable or oversized");
+          const inputs = [];
+          for (const [inputId, value] of values) {
+            if (hidden.has(inputId)) continue;
+            const definitions = info.filter(row => row.id === inputId);
+            const definition = definitions[0];
+            const name = definition?.name ?? definition?.localizedName;
+            const type = definition?.type;
+            if (!inputPattern.test(inputId) || definitions.length !== 1 ||
+                typeof name !== "string" || !name || name.length > 256 ||
+                typeof type !== "string" || !type || type.length > 64 ||
+                !(value === null || typeof value === "boolean" || Number.isFinite(value) ||
+                  (typeof value === "string" && value.length <= 2048))) {
+              throw new Error("owned study contains unsupported or ambiguous input metadata or values");
+            }
+            inputs.push({ id: inputId, name, type, value });
+          }
+          inputs.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+          if (new TextEncoder().encode(JSON.stringify(inputs)).byteLength > 32 * 1024) {
+            throw new Error("owned study settings exceed the byte limit");
+          }
+          return { source, study, inputs };
+        };
+        const old = read(studyId, pineVersion);
+        const plan = {
+          chartIndex, layoutId, paneId, modelId, symbol: chart.symbol(), resolution: chart.resolution(),
+          studyId, pineId, pineVersion, kind, ...(replacementVersion ? { replacementVersion } : {}),
+          studyIds: originals, inputs: old.inputs,
+        };
+        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(plan)));
+        const planSha256 = "sha256:" + Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+        const assertOld = () => {
+          const current = read(studyId, pineVersion);
+          if (current.source !== old.source || !equals(current.inputs, old.inputs)) {
+            throw new Error("the original study or its settings changed");
+          }
+        };
+        scope();
+        assertList(originals);
+        assertOld();
+        if (!approved) return { status: "preview", dryRun: true, plan, planSha256 };
+        if (approved !== planSha256) throw new Error("study management preview changed; request a fresh preview");
+        const replay = typeof api.replayApi === "function" ? await api.replayApi() : null;
+        ${REPLAY_CLOCK_SNIPPET}
+        const guarded = () => {
+          scope();
+          if (unwrapReplay(replay?.isReplayStarted?.()) !== false ||
+              unwrapReplay(replay?.isReplayToolbarVisible?.()) !== false) {
+            throw new Error("Replay is active or its state is unconfirmed");
+          }
+        };
+        const deadline = performance.now() + 15000;
+        const inTime = () => {
+          if (performance.now() >= deadline) throw new Error("study management deadline reached");
+        };
+        const wait = () => new Promise(resolve => setTimeout(resolve, 100));
+        let newStudyId = null;
+        let newSource = null;
+        let addAttempted = false;
+        let oldRemovalAttempted = false;
+        const readNew = (pending = false) => {
+          const current = read(newStudyId, replacementVersion, pending);
+          if (current && newSource && current.source !== newSource) throw new Error("replacement study identity changed");
+          if (current) newSource = current.source;
+          return current;
+        };
+        const ready = ({ source, study }) => {
+          if (source.isFailed?.() === true) throw new Error("replacement study reported a calculation error");
+          return study.isLoading?.() === false && source.isFailed?.() === false && source.isCompleted?.() === true;
+        };
+        const waitForNew = async (withNew, expected = null) => {
+          let quietSince = null;
+          while (performance.now() < deadline) {
+            guarded();
+            const present = ids().includes(newStudyId);
+            assertList(present ? withNew : originals);
+            assertOld();
+            const current = readNew(true);
+            if (current && ready(current) && (expected === null || equals(current.inputs, expected))) {
+              quietSince ??= performance.now();
+              if (expected === null || performance.now() - quietSince >= 1000) {
+                inTime();
+                return current;
+              }
+            } else quietSince = null;
+            await wait();
+          }
+          throw new Error("replacement version, readiness or input readback could not be verified");
+        };
+        const removeAndReadBack = async (id, expected) => {
+          guarded();
+          const limit = performance.now() + 5000;
+          if (id === studyId) oldRemovalAttempted = true;
+          const result = await chart.removeEntity(id);
+          if (result === false) throw new Error("study removal was declined");
+          while (performance.now() < limit) {
+            guarded();
+            if (!ids().includes(id)) {
+              assertList(expected);
+              if (performance.now() < limit) return;
+              break;
+            }
+            await wait();
+          }
+          throw new Error("study removal could not be verified within 5s");
+        };
+        const observed = (id, version, source) => {
+          try {
+            scope();
+            if (!source) return "unconfirmed";
+            if (!ids().includes(id)) return "absent";
+            const current = read(id, version);
+            return current.source === source ? "present" : "unconfirmed";
+          } catch { return "unconfirmed"; }
+        };
+        const errorMessage = error => typeof error?.message === "string" && error.message ? error.message : String(error);
+        try {
+          guarded();
+          assertList(originals);
+          assertOld();
+          let expected = originals;
+          let migration = null;
+          if (replacementVersion) {
+            inTime();
+            addAttempted = true;
+            const returnedId = await chart.createStudy({ type: "pine", pineId, version: replacementVersion });
+            if (typeof returnedId !== "string" || !studyPattern.test(returnedId) || originals.includes(returnedId)) {
+              throw new Error("creation did not acknowledge a new study ID");
+            }
+            newStudyId = returnedId;
+            expected = [...originals, newStudyId].sort();
+            const initial = await waitForNew(expected);
+            const priorById = new Map(old.inputs.map(input => [input.id, input]));
+            const nextById = new Map(initial.inputs.map(input => [input.id, input]));
+            for (const prior of old.inputs) {
+              const next = nextById.get(prior.id);
+              if (!next || next.name !== prior.name || next.type !== prior.type ||
+                  (next.value !== null && prior.value !== null && typeof next.value !== typeof prior.value)) {
+                throw new Error("replacement input schema does not match: " + prior.id);
+              }
+            }
+            migration = initial.inputs.map(input => priorById.get(input.id) ?? input);
+            const changes = migration.filter((input, i) => !Object.is(input.value, initial.inputs[i].value))
+              .map(({id, value}) => ({id, value}));
+            if (changes.length) {
+              guarded();
+              assertList(expected);
+              assertOld();
+              const current = readNew();
+              if (!ready(current) || !equals(current.inputs, initial.inputs)) throw new Error("replacement settings changed before migration");
+              guarded();
+              inTime();
+              await current.study.setInputValues(changes);
+            }
+            await waitForNew(expected, migration);
+          }
+          guarded();
+          assertList(expected);
+          assertOld();
+          if (newStudyId) {
+            const current = readNew();
+            if (!ready(current) || !equals(current.inputs, migration)) throw new Error("replacement settings changed before removal");
+          }
+          inTime();
+          await removeAndReadBack(studyId, expected.filter(id => id !== studyId));
+          if (newStudyId) {
+            const current = readNew();
+            if (!ready(current) || !equals(current.inputs, migration)) throw new Error("replacement settings changed after removal");
+          }
+          return { status: "complete", dryRun: false, plan, planSha256, removedStudyId: studyId, newStudyId };
+        } catch (error) {
+          let cleanupError = null;
+          // Once the old removal was dispatched, preserve the replacement even
+          // when the reply is lost. The old instance may already be gone.
+          if (newStudyId && !oldRemovalAttempted) {
+            try {
+              guarded();
+              if (!newSource) throw new Error("replacement study identity was never verified");
+              // The original must still be the same instance. A user's input
+              // edits may have stopped the upgrade, but do not reassign the new ID.
+              if (read(studyId, pineVersion).source !== old.source) throw new Error("original study identity could not be verified for cleanup");
+              readNew();
+              await removeAndReadBack(newStudyId, originals);
+            } catch (cleanup) {
+              cleanupError = errorMessage(cleanup);
+            }
+          }
+          return { status: "held", dryRun: false, plan, planSha256, newStudyId, error: errorMessage(error), cleanupError,
+            oldStudyState: observed(studyId, pineVersion, old.source),
+            newStudyState: newStudyId ? observed(newStudyId, replacementVersion, newSource)
+              : addAttempted ? "unconfirmed" : "absent" };
+        }
       })()
     `);
   }
