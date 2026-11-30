@@ -1393,6 +1393,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "stop_chart_replay",
       "stress_test_strategy",
       "summarize_backtest_ledger",
+      "sweep_strategy_inputs",
       "validate_research_protocol",
       "validate_trade_plan",
     ],
@@ -1763,7 +1764,7 @@ async function nativeMcpFixture(t, hooks = {}) {
 test("105-3 MCP exposes nine gated tools, strict no-import inputs and accurate side-effect hints", async (t) => {
   const client = await connectedClient(makeDeps()); t.after(() => client.close());
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 140);
+  assert.equal(tools.length, 141);
   for (const name of ["prepare_native_bar_recording", "get_native_bar_recording_status", "get_native_bar_history",
     "get_native_bar_history_as_of", "prepare_native_bar_history_prune", "prepare_native_bar_clock_recovery"]) {
     assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
@@ -6363,6 +6364,41 @@ test("run_strategy_experiment preserves baseline evidence when the candidate fai
   assert.match(result.candidate.error, /candidate calculation failed/);
   assert.deepEqual(removed, [baselineId, candidateId]);
   assert.equal(result.chartState.restored, true);
+});
+
+test("sweep_strategy_inputs previews without chart access and runs under one shared lock", async () => {
+  const events = [];
+  const client = await connectedClient(makeDeps({
+    chartOperationLock: { acquire: async () => {
+      events.push("acquire");
+      return async () => { events.push("release"); };
+    } },
+    tv: { sweepStrategyInputs: async (options) => {
+      events.push("sweep");
+      assert.deepEqual(options, {
+        chartIndex: 1, symbol: "OANDA:EURUSD", resolution: "5",
+        pineId: "USER;abcdef12", pineVersion: "6.0",
+        cases: [{ label: "fast", inputs: { Length: 7 } }], minimumTrades: 30, maxRuntimeSeconds: 120,
+      });
+      return { status: "complete", chartRestored: true };
+    } },
+  }));
+  const args = {
+    chart_index: 1, expected_symbol: "OANDA:EURUSD", expected_timeframe: "5",
+    pine_id: "USER;abcdef12", pine_version: "6.0", cases: [{ label: "fast", inputs: { Length: 7 } }],
+  };
+  const call = arguments_ => client.callTool({ name: "sweep_strategy_inputs", arguments: arguments_ });
+  const preview = JSON.parse((await call(args)).content[0].text);
+  assert.equal(preview.status, "preview");
+  assert.deepEqual(events, []);
+  assert.equal((await call({ ...args, confirm: true, cases: [args.cases[0], args.cases[0]] })).isError, true);
+  assert.equal((await call({ ...args, confirm: true,
+    cases: [{ label: "reserved", inputs: JSON.parse('{"__proto__":true}') }],
+  })).isError, true);
+  assert.deepEqual(events, []);
+  const result = JSON.parse((await call({ ...args, confirm: true })).content[0].text);
+  assert.equal(result.status, "complete");
+  assert.deepEqual(events, ["acquire", "sweep", "release"]);
 });
 
 test("run_backtest_matrix previews, runs serial jobs, isolates failures, and restores the chart", async () => {

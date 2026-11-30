@@ -1119,6 +1119,218 @@ test("getStrategyReport with studyId reads only the specified pane and study", a
   await assert.rejects(run(), /changed during the direct read/);
 });
 
+function strategySweepFixture(mode) {
+  const events = [];
+  const values = new Map([["pineId", "USER;abcdef12"], ["pineVersion", "6.0"], ["in_0", 5], ["in_1", true]]);
+  const info = [{ id: "in_0", localizedName: "Length" }, { id: "in_1", name: "Filter" },
+    { id: "pineId", name: "Pine ID" }];
+  const bars = [{ value: [10] }, { value: [20] }];
+  const series = { bars: () => ({ _items: bars }) };
+  let clock = 0;
+  let added = false;
+  let createdAt = null;
+  let updateAt = null;
+  let deferredFilter;
+  let generation = 0;
+  let layout = "fixed-layout";
+  let raw;
+  const updateReport = () => {
+    raw = {
+      currency: "USD",
+      settings: { dateRange: { backtest: { from: 1000, to: 2000 } } },
+      performance: { initialCapital: 10000, all: { totalTrades: values.get("in_1") ? 35 : 15,
+        netProfit: values.get("in_0") * 10 } },
+    };
+  };
+  const study = {
+    getInputValues: () => {
+      if (mode === "starting" && clock - createdAt < 300) return [];
+      if (deferredFilter !== undefined && clock - updateAt >= 600) {
+        values.set("in_1", deferredFilter);
+        deferredFilter = undefined;
+        if (mode === "intermediate-then-final") updateReport();
+      }
+      return [...values].map(([id, value]) => ({ id, value }));
+    },
+    getInputsInfo: () => info,
+    isLoading: () => updateAt !== null && mode !== "no-loading" &&
+      clock - updateAt >= (mode === "early-report" ? 400 : 0) && clock - updateAt < 600,
+    setInputValues: (delta) => {
+      events.push(["write", delta.map(({ id, value }) => [id, value])]);
+      for (const {id, value} of delta) {
+        if (mode?.startsWith("intermediate") && id === "in_1") deferredFilter = value;
+        else if (mode !== "wrong-input") values.set(id, value);
+      }
+      updateAt = clock;
+      generation++;
+      if (mode === "layout-change") layout = "other-layout";
+      if (mode === "series-change") bars.push({ value: [30] });
+      if (mode === "early-report" || mode === "no-loading") updateReport();
+      if (mode === "slow-write") return Promise.resolve().then(() => { clock += 21000; });
+    },
+  };
+  let published = 0;
+  const source = {
+    id: () => "temporary",
+    reportData: () => {
+      if (updateAt !== null && generation !== published && mode !== "stale" && mode !== "both-fail" &&
+          mode !== "early-report" && mode !== "no-loading" &&
+          clock - updateAt >= (mode?.startsWith("intermediate") ? 300 : 600)) {
+        published = generation;
+        updateReport();
+      }
+      return raw;
+    },
+  };
+  const model = { mainSeries: () => series, dataSources: () => added ?
+    [{ id: "existing", reportData: () => assert.fail("read another strategy") }, source] : [] };
+  const chart = {
+    chartModel: () => model, symbol: () => "OANDA:EURUSD", resolution: () => "5",
+    getAllStudies: () => added ? [{ id: "existing", name: "Protected" }, { id: "temporary", name: "Strategy" }] :
+      [{ id: "existing", name: "Protected" }],
+    getStudyById: (id) => { assert.equal(id, "temporary"); return study; },
+    createStudy: async (options) => {
+      events.push(["create", options.pineId, options.version]);
+      added = true;
+      createdAt = clock;
+      if (mode === "late-create") clock += 200000;
+      updateReport();
+      return "temporary";
+    },
+    removeEntity: async (id) => {
+      assert.equal(id, "temporary");
+      events.push(["remove", id]);
+      if (mode === "cleanup-failure" || mode === "both-fail") throw new Error("remove failed");
+      added = false;
+    },
+  };
+  const api = {
+    chart: (index) => { assert.equal(index, 1); return chart; },
+    layoutName: () => layout, activeChartIndex: () => 0, chartsCount: () => 2,
+    replayApi: async () => ({ isReplayStarted: () => mode === "replay" }),
+    studyMetaIntoRepository: () => ({ findById: async () => ({ isTVScriptStrategy: true }) }),
+  };
+  const tv = new TradingView({ evaluate: async (expr) => vm.runInNewContext(expr, {
+    window: { TradingViewApi: api },
+    performance: { now: () => clock },
+    setTimeout: (fn, ms) => { clock += mode === "deadline" && updateAt !== null ? 20000 : ms; fn(); },
+  }) });
+  const run = async (cases) => JSON.parse(JSON.stringify(await tv.sweepStrategyInputs({
+    chartIndex: 1, pineId: "USER;abcdef12", pineVersion: "6.0", symbol: "OANDA:EURUSD", resolution: "5",
+    cases, maxRuntimeSeconds: mode === "deadline" ? 15 : 120, minimumTrades: 30,
+  })));
+  return { run, events, info };
+}
+
+test("strategy input sweep reuses one fixed study, applies only the delta and restores omitted inputs", async () => {
+  const fx = strategySweepFixture("starting");
+  const result = await fx.run([
+    { label: "fast", inputs: { Length: 7, Filter: false } },
+    { label: "long", inputs: { Length: 11 } },
+    { label: "default", inputs: {} },
+  ]);
+  assert.equal(result.status, "complete");
+  assert.equal(result.chartRestored, true);
+  assert.deepEqual(result.resolvedInputs, [{ label: "Length", id: "in_0" }, { label: "Filter", id: "in_1" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(fx.events)), [
+    ["create", "USER;abcdef12", "6.0"],
+    ["write", [["in_0", 7], ["in_1", false]]],
+    ["write", [["in_0", 11], ["in_1", true]]],
+    ["write", [["in_0", 5]]],
+    ["remove", "temporary"],
+  ]);
+  assert.deepEqual(result.results.map(({status, report}) => [status, report.summary.netProfit]), [
+    ["insufficient_sample", 70], ["complete", 110], ["complete", 50],
+  ]);
+});
+
+test("strategy input sweep withholds unconfirmed or expired recalculations and skips later cases", async () => {
+  for (const mode of ["stale", "no-loading", "early-report", "wrong-input", "deadline", "series-change"]) {
+    const fx = strategySweepFixture(mode);
+    const result = await fx.run([{ label: "fast", inputs: { Length: 7 } }, { label: "slow", inputs: { Length: 9 } }]);
+    assert.equal(result.status, "held", mode);
+    assert.equal(result.chartRestored, true, mode);
+    assert.deepEqual(result.results.map(({status, report}) => [status, report]), [
+      ["held", null], ["skipped", null],
+    ], mode);
+    assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "write", "remove"], mode);
+  }
+  const late = strategySweepFixture("late-create");
+  const result = await late.run([{ label: "fast", inputs: { Length: 7 } }]);
+  assert.equal(result.status, "held");
+  assert.match(result.error, /scoring deadline/);
+  assert.equal(result.chartRestored, true);
+  assert.deepEqual(late.events.map(([kind]) => kind), ["create", "remove"]);
+});
+
+test("strategy input sweep needs a new report after the full input set has taken effect", async () => {
+  const cases = [{ label: "fast", inputs: { Length: 7, Filter: false } }, { label: "slow", inputs: { Length: 9 } }];
+  const stale = strategySweepFixture("intermediate");
+  const held = await stale.run(cases);
+  assert.equal(held.status, "held");
+  assert.deepEqual(held.results.map(({status, report}) => [status, report]), [
+    ["held", null], ["skipped", null],
+  ]);
+  assert.deepEqual(stale.events.map(([kind]) => kind), ["create", "write", "remove"]);
+
+  const confirmed = await strategySweepFixture("intermediate-then-final").run(cases);
+  assert.equal(confirmed.status, "complete");
+  assert.equal(confirmed.results[0].report.totalTrades, 15);
+});
+
+test("strategy input sweep counts input application against the recalculation deadline", async () => {
+  const fx = strategySweepFixture("slow-write");
+  const result = await fx.run([{ label: "fast", inputs: { Length: 7 } }, { label: "slow", inputs: { Length: 9 } }]);
+  assert.equal(result.status, "held");
+  assert.match(result.error, /recalculation could not be verified/);
+  assert.equal(result.chartRestored, true);
+  assert.deepEqual(result.results.map(({status, report}) => [status, report]), [
+    ["held", null], ["skipped", null],
+  ]);
+  assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "write", "remove"]);
+});
+
+test("strategy input sweep rejects ambiguous or hidden labels and duplicate effective settings before writing", async () => {
+  for (const [cases, duplicateLabel, error] of [
+    [[{ label: "one", inputs: { Length: 7 } }], true, /ambiguous/],
+    [[{ label: "one", inputs: { "Pine ID": "other" } }], false, /unknown/],
+    [[{ label: "one", inputs: {} }, { label: "two", inputs: { Length: 5 } }], false, /duplicate effective/],
+  ]) {
+    const fx = strategySweepFixture();
+    if (duplicateLabel) fx.info.push({ id: "in_1", name: "Length" });
+    const result = await fx.run(cases);
+    assert.equal(result.status, "held");
+    assert.equal(result.chartRestored, true);
+    assert.match(result.error, error);
+    assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "remove"]);
+  }
+});
+
+test("strategy input sweep keeps Replay untouched and withholds results if cleanup fails", async () => {
+  const cases = [{ label: "fast", inputs: { Length: 7 } }];
+  const replay = strategySweepFixture("replay");
+  const blocked = await replay.run(cases);
+  assert.equal(blocked.status, "held");
+  assert.match(blocked.error, /Replay is active/);
+  assert.deepEqual(replay.events, []);
+  const cleanup = strategySweepFixture("cleanup-failure");
+  const result = await cleanup.run(cases);
+  assert.equal(result.status, "held");
+  assert.equal(result.chartRestored, false);
+  assert.match(result.cleanupError, /remove failed/);
+  assert.equal(result.results[0].report, null);
+  const both = await strategySweepFixture("both-fail").run(cases);
+  assert.match(both.error, /recalculation could not be verified/);
+  assert.match(both.cleanupError, /remove failed/);
+  const moved = strategySweepFixture("layout-change");
+  const stopped = await moved.run([...cases, { label: "second", inputs: {} }]);
+  assert.equal(stopped.chartRestored, false);
+  assert.match(stopped.error, /chart identity changed/);
+  assert.match(stopped.cleanupError, /chart identity changed/);
+  assert.deepEqual(moved.events.map(([kind]) => kind), ["create", "write"]);
+  assert.deepEqual(stopped.results.map(({status}) => status), ["held", "skipped"]);
+});
+
 test("getStrategyReport reads compact trade rows and marks the live position open", async () => {
   const cdp = fakeCdp({});
   const tv = new TradingView(cdp);

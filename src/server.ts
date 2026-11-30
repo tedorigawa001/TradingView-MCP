@@ -225,6 +225,7 @@ export interface ServerDeps {
     | "getStrategyTradeLedger"
     | "diagnoseReplayStrategyBar"
     | "runBacktest"
+    | "sweepStrategyInputs"
     | "listAlerts"
     | "createPriceAlert"
     | "getWatchlists"
@@ -6687,6 +6688,72 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           return errorResult(err);
         }
       }),
+  );
+
+  server.registerTool(
+    "sweep_strategy_inputs",
+    {
+      description:
+        "Compare up to 24 sets of Pine input values by exact display label on one explicitly bound pane. " +
+        "Uses one temporary instance of a fixed saved strategy, waits for that instance to recalculate, " +
+        "and verifies cleanup. An omitted input uses the newly added strategy's original value. " +
+        "By default returns a preview without touching the chart. Confirmed runs require Replay to be off.",
+      inputSchema: {
+        chart_index: z.number().int().nonnegative(),
+        expected_symbol: SYMBOL_SCHEMA,
+        expected_timeframe: z.string().regex(/^(?:[1-9]\d*|[1-9]\d*[SDWM]|[SDWM])$/i),
+        pine_id: z.string().regex(/^USER;[\w]{8,64}$/),
+        pine_version: z.string().regex(/^[0-9]{1,6}(?:\.[0-9]{1,3})?$/),
+        cases: z.array(z.object({
+          label: z.string().trim().min(1).max(128),
+          inputs: z.preprocess((raw, ctx) => {
+            if (raw !== null && typeof raw === "object" && Object.hasOwn(raw, "__proto__")) {
+              ctx.addIssue({ code: "custom", message: "reserved strategy input label" });
+            }
+            return raw;
+          }, z.record(z.string().min(1).max(128), z.union([z.number(), z.string().max(256), z.boolean()]))),
+        })).min(1).max(24),
+        minimum_trades: z.number().int().min(1).max(100_000).optional().describe("Closed trades required. Default: 30"),
+        max_runtime_seconds: z.number().int().min(15).max(600).optional()
+          .describe("Scoring deadline in seconds. Default: 120. Verified cleanup may continue after it."),
+        confirm: z.boolean().optional().describe("Must be true to run; the default is a read-only preview"),
+      },
+    },
+    async ({ chart_index, expected_symbol, expected_timeframe, pine_id, pine_version, cases, minimum_trades,
+      max_runtime_seconds, confirm }) => {
+      try {
+        if (new Set(cases.map(({ label }) => label)).size !== cases.length) throw new Error("duplicate sweep case label");
+        if (new Set(cases.flatMap(({ inputs }) => Object.keys(inputs))).size > 20) {
+          throw new Error("a sweep can vary at most 20 different inputs");
+        }
+        const plan = {
+          chartIndex: chart_index, symbol: expected_symbol, resolution: expected_timeframe,
+          pineId: pine_id, pineVersion: pine_version, cases,
+          minimumTrades: minimum_trades ?? 30, maxRuntimeSeconds: max_runtime_seconds ?? 120,
+        };
+        if (confirm !== true) return jsonResult({ dryRun: true, status: "preview", plan });
+        return await chartOperations.run(async () => {
+          try {
+            const execution = await tv.sweepStrategyInputs(plan);
+            return jsonResult({
+              dryRun: false, plan, ...execution,
+              error: execution.error === null || execution.error === undefined ? null : redactSecrets(execution.error),
+              cleanupError: execution.cleanupError === null || execution.cleanupError === undefined
+                ? null : redactSecrets(execution.cleanupError),
+            });
+          } catch (err) {
+            return jsonResult({
+              dryRun: false, plan, status: "held", chartRestored: false,
+              error: redactSecrets(err instanceof Error ? err.message : String(err)),
+              cleanupError: "execution did not return cleanup evidence; inspect the pane before another sweep",
+              results: cases.map(({ label }) => ({ label, status: "held", report: null })),
+            });
+          }
+        });
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
   );
 
   server.registerTool(

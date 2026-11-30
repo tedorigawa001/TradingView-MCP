@@ -288,6 +288,7 @@ export class CdpClient {
   async send(
     method: string,
     params: Record<string, unknown> = {},
+    timeoutMs = this.timeoutMs,
   ): Promise<Record<string, unknown>> {
     const { ws, pending } = await this.ensureConnected();
     const id = this.nextId++;
@@ -295,9 +296,9 @@ export class CdpClient {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(
-          new Error(`CDP call ${method} timed out after ${this.timeoutMs}ms`),
+          new Error(`CDP call ${method} timed out after ${timeoutMs}ms`),
         );
-      }, this.timeoutMs);
+      }, timeoutMs);
       pending.set(id, {
         resolve: (m) => {
           clearTimeout(timer);
@@ -318,12 +319,12 @@ export class CdpClient {
    * Evaluate a JS expression in the chart page. The expression must produce
    * a JSON-serializable value (promises are awaited).
    */
-  async evaluate<T>(expression: string): Promise<T> {
+  async evaluate<T>(expression: string, timeoutMs?: number): Promise<T> {
     const result = (await this.send("Runtime.evaluate", {
       expression,
       returnByValue: true,
       awaitPromise: true,
-    })) as {
+    }, timeoutMs)) as {
       result?: { value?: T };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
     };

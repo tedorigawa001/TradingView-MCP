@@ -432,6 +432,31 @@ export interface StrategyReport {
   replayAlignment?: ReplayReportAlignment;
 }
 
+export interface StrategyInputSweepOptions {
+  chartIndex: number;
+  symbol: string;
+  resolution: string;
+  pineId: string;
+  pineVersion: string;
+  cases: Array<{ label: string; inputs: Record<string, string | number | boolean> }>;
+  minimumTrades: number;
+  maxRuntimeSeconds: number;
+}
+
+interface StrategyInputSweepResult {
+  status: "complete" | "held";
+  studyId: string | null;
+  chartRestored: boolean;
+  error: string | null;
+  cleanupError: string | null;
+  resolvedInputs: Array<{ label: string; id: string }>;
+  results: Array<{
+    label: string;
+    status: "complete" | "insufficient_sample" | "held" | "skipped";
+    report: StrategyReport | null;
+  }>;
+}
+
 interface ReplayReportAlignment {
   chartIndex: number;
   studyId: string;
@@ -638,8 +663,9 @@ const FORMAT_REPORT_SNIPPET = `
     const lastExit = rawTrades.length > 0 ? (rawTrades[rawTrades.length - 1].exit ?? rawTrades[rawTrades.length - 1].x) : null;
     const markedOpenIndex = closedCount !== null && rawTrades.length === closedCount + 1 && lastExit &&
       (lastExit.id ?? lastExit.c) === "" ? rawTrades.length - 1 : -1;
-    const trades = rawTrades.map((t, index) => ({ t, index })).slice(-tradesLimit).map(({ t, index }) => {
-      const exit = index === markedOpenIndex ? null : side(t.exit ?? t.x);
+    const firstTrade = Math.max(0, rawTrades.length - tradesLimit);
+    const trades = rawTrades.slice(firstTrade).map((t, index) => {
+      const exit = firstTrade + index === markedOpenIndex ? null : side(t.exit ?? t.x);
       const profit = t.profit ?? t.tp;
       return {
         number: num(t.tradeNumber ?? t.number),
@@ -3357,6 +3383,294 @@ export class TradingView {
         return out;
       })()
     `);
+  }
+
+  /** One owned, fixed Pine instance for a serial sweep on an unchanged pane. */
+  sweepStrategyInputs(options: StrategyInputSweepOptions): Promise<StrategyInputSweepResult> {
+    const { chartIndex, pineId, pineVersion, cases, maxRuntimeSeconds } = options;
+    assertChartIndex(chartIndex);
+    if (chartIndex === undefined || !PINE_ID_PATTERN.test(pineId) ||
+        pineVersion === "last" || !PINE_VERSION_PATTERN.test(pineVersion)) {
+      throw new Error("a pane and a fixed owned Pine version are required for a sweep");
+    }
+    if (!Number.isInteger(maxRuntimeSeconds) || maxRuntimeSeconds < 15 || maxRuntimeSeconds > 600 ||
+        cases.length < 1 || cases.length > 24 || new Set(cases.map(({ label }) => label)).size !== cases.length) {
+      throw new Error("invalid sweep cases or runtime");
+    }
+    return this.cdp.evaluate<StrategyInputSweepResult>(`
+      (async () => {
+        const plan = JSON.parse(${JSON.stringify(JSON.stringify(options))});
+        const { chartIndex, pineId, pineVersion } = plan;
+        const api = window.TradingViewApi;
+        const deadline = performance.now() + plan.maxRuntimeSeconds * 1000;
+        const checkDeadline = () => {
+          if (performance.now() >= deadline) throw new Error("sweep scoring deadline reached");
+        };
+        const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const message = (err) => err?.message || String(err);
+        ${BACKTESTING_API_SNIPPET}
+        ${FORMAT_REPORT_SNIPPET}
+        ${REPLAY_CLOCK_SNIPPET}
+        const hidden = new Set(${JSON.stringify([...HIDDEN_INPUT_IDS])});
+        const inputIdPattern = ${INPUT_ID_PATTERN};
+        const normalizeResolution = (value) => /^[SDWM]$/i.test(value) ? "1" + value.toUpperCase() : value.toUpperCase();
+        const chart = api.chart(chartIndex);
+        const model = chart.chartModel();
+        const series = model.mainSeries();
+        const symbol = chart.symbol();
+        const resolution = chart.resolution();
+        const layout = api.layoutName();
+        const activeIndex = api.activeChartIndex();
+        const paneCount = api.chartsCount();
+        const readStudies = () => chart.getAllStudies().map(({id, name}) => [id, name])
+          .sort((a, b) => a[0].localeCompare(b[0]));
+        const originalStudies = readStudies();
+        const originalKey = JSON.stringify(originalStudies);
+        if (symbol.toUpperCase() !== plan.symbol.toUpperCase() ||
+            normalizeResolution(resolution) !== normalizeResolution(plan.resolution) ||
+            typeof layout !== "string" || !Number.isInteger(activeIndex)) {
+          throw new Error("sweep pane does not match the expected chart");
+        }
+        const readBarWindow = () => {
+          const bars = series.bars()._items;
+          const first = bars?.[0]?.value?.[0];
+          const last = bars?.[bars.length - 1]?.value?.[0];
+          if (!Number.isFinite(first) || !Number.isFinite(last)) throw new Error("chart history is unavailable");
+          return JSON.stringify([bars.length, first, last]);
+        };
+        const barWindow = readBarWindow();
+        const replay = typeof api.replayApi === "function" ? await api.replayApi() : null;
+        const checkChart = () => {
+          if (window.TradingViewApi !== api || api.layoutName() !== layout || api.chartsCount() !== paneCount ||
+              api.chart(chartIndex) !== chart || chart.chartModel() !== model ||
+              chart.symbol() !== symbol || chart.resolution() !== resolution) {
+            throw new Error("sweep chart identity changed");
+          }
+        };
+        const checkReplay = () => {
+          if (unwrapReplay(replay?.isReplayStarted?.()) !== false) throw new Error("Replay is active or unconfirmed");
+        };
+        let studyId = null;
+        let ownedId = null;
+        let source = null;
+        let error = null;
+        let cleanupError = null;
+        const resolvedInputs = [];
+        const results = plan.cases.map(({label}) => ({label, status: "skipped", report: null}));
+        const checkSweepState = () => {
+          checkDeadline();
+          checkChart();
+          checkReplay();
+          if (api.activeChartIndex() !== activeIndex ||
+              JSON.stringify(readStudies().filter(([id]) => id !== ownedId)) !== originalKey ||
+              model.mainSeries() !== series || readBarWindow() !== barWindow) {
+            throw new Error("chart history, focus or existing studies changed during the sweep");
+          }
+        };
+        const readOwned = (allowPending = false) => {
+          const matches = chart.getAllStudies().filter(({id}) => id === ownedId);
+          if (allowPending && matches.length === 0) return null;
+          if (!ownedId || matches.length !== 1) {
+            throw new Error("temporary strategy is missing or ambiguous");
+          }
+          const study = chart.getStudyById(ownedId);
+          const rows = study?.getInputValues?.();
+          if (allowPending && (!Array.isArray(rows) || rows.length === 0)) return null;
+          if (!Array.isArray(rows)) throw new Error("temporary strategy inputs are unavailable");
+          const values = new Map(rows.map(({id, value}) => [id, value]));
+          if (values.size !== rows.length) throw new Error("temporary strategy input identity changed");
+          if (allowPending && (!values.has("pineId") || !values.has("pineVersion"))) return null;
+          if (values.get("pineId") !== pineId || values.get("pineVersion") !== pineVersion) {
+            throw new Error("temporary strategy Pine version or input identity changed");
+          }
+          for (const id of hidden) values.delete(id);
+          return { study, values };
+        };
+        const resolveSource = () => {
+          const matches = model.dataSources().filter((item) => strategyStudyId(item) === ownedId);
+          if (matches.length > 1 ||
+              (matches.length === 1 && typeof matches[0].reportData !== "function")) {
+            throw new Error("temporary strategy report source is ambiguous or unsupported");
+          }
+          return matches[0] ?? null;
+        };
+        const inputKey = (values) => JSON.stringify([...values].sort(([id], [other]) => id.localeCompare(other)));
+        const seenReports = new WeakSet();
+        const nextCaseDeadline = () => Math.min(deadline, performance.now() + 20000);
+        const waitReport = async (expectedInputs, caseDeadline, observedLoading = false) => {
+          let stableSince = null;
+          let lastFingerprint = null;
+          let previous = null;
+          let fresh = false;
+          while (performance.now() < caseDeadline) {
+            checkSweepState();
+            const owned = readOwned(expectedInputs === null && source === null);
+            if (!owned) {
+              await pause(100);
+              continue;
+            }
+            const { study, values } = owned;
+            const currentSource = resolveSource();
+            if (source && currentSource !== source) throw new Error("temporary strategy report source changed");
+            source = currentSource;
+            const loading = study.isLoading();
+            if (typeof loading !== "boolean") throw new Error("strategy loading state is unavailable");
+            observedLoading ||= loading;
+            const valuesKey = inputKey(values);
+            const inputsMatch = expectedInputs === null || valuesKey === expectedInputs;
+            const candidate = source?.reportData() ?? null;
+            if (candidate !== previous) {
+              fresh = candidate !== null && typeof candidate === "object" && !seenReports.has(candidate) &&
+                inputsMatch && (expectedInputs === null || observedLoading);
+              if (candidate !== null && typeof candidate === "object") seenReports.add(candidate);
+              previous = candidate;
+              stableSince = null;
+            }
+            if (!inputsMatch) fresh = false;
+            if (!loading && fresh && candidate?.performance) {
+              const readReport = () => formatReport({
+                activeStrategy: { value: () => source },
+                activeStrategyReportData: { value: () => candidate },
+                activeStrategyMetaInfo: { value: () => source.metaInfo?.() },
+              }, 1);
+              const report = readReport();
+              const fingerprint = JSON.stringify([report, valuesKey]);
+              if (stableSince === null || fingerprint !== lastFingerprint) {
+                stableSince = performance.now();
+                lastFingerprint = fingerprint;
+              }
+              if (performance.now() - stableSince >= 1000) {
+                checkSweepState();
+                const final = readOwned();
+                if (resolveSource() !== source || source.reportData() !== candidate || final.study.isLoading() !== false ||
+                    JSON.stringify([readReport(), inputKey(final.values)]) !== fingerprint || performance.now() >= caseDeadline) {
+                  throw new Error("strategy report changed during verification or exceeded the recalculation deadline");
+                }
+                return { report, raw: candidate, values, valuesKey };
+              }
+            } else {
+              stableSince = null;
+            }
+            await pause(100);
+          }
+          checkDeadline();
+          throw new Error("strategy recalculation could not be verified within 20s");
+        };
+        let currentCase = -1;
+        try {
+          checkSweepState();
+          const meta = await api.studyMetaIntoRepository().findById({ type: "pine", pineId, version: pineVersion });
+          checkSweepState();
+          if (meta?.isTVScriptStrategy !== true) throw new Error("fixed saved Pine strategy is unavailable");
+          studyId = await chart.createStudy({ type: "pine", pineId, version: pineVersion });
+          if (typeof studyId !== "string" || !studyId || originalStudies.some(([id]) => id === studyId)) {
+            throw new Error("temporary strategy did not return a new study ID");
+          }
+          ownedId = studyId;
+          let current = await waitReport(null, nextCaseDeadline());
+          const baseline = current.values;
+          const { study } = readOwned();
+          const info = study.getInputsInfo();
+          const requestedLabels = new Set(plan.cases.flatMap(({inputs}) => Object.keys(inputs)));
+          if (requestedLabels.size > 20) throw new Error("a sweep can vary at most 20 different inputs");
+          const ids = new Map();
+          for (const label of requestedLabels) {
+            const matches = info.filter((input) => (input.localizedName || input.name) === label &&
+              !hidden.has(input.id) && input.isHidden !== true && input.hidden !== true);
+            if (matches.length !== 1 || !inputIdPattern.test(matches[0].id) || !baseline.has(matches[0].id)) {
+              throw new Error("unknown or ambiguous strategy input label: " + label);
+            }
+            const id = matches[0].id;
+            if ([...ids.values()].includes(id)) throw new Error("multiple labels resolve to the same strategy input");
+            ids.set(label, id);
+            resolvedInputs.push({ label, id });
+          }
+          const configurations = plan.cases.map(({inputs}) => {
+            const target = new Map(baseline);
+            for (const [label, value] of Object.entries(inputs)) {
+              const id = ids.get(label);
+              if (typeof value !== typeof baseline.get(id)) throw new Error("strategy input type mismatch: " + label);
+              target.set(id, value);
+            }
+            return { target, key: inputKey(target) };
+          });
+          if (new Set(configurations.map(({key}) => key)).size !== configurations.length) {
+            throw new Error("sweep cases resolve to duplicate effective inputs");
+          }
+          const reportContext = ({ dateRange, currency, initialCapital }) => JSON.stringify([dateRange, currency, initialCapital]);
+          const originalReportContext = reportContext(current.report);
+          for (let i = 0; i < configurations.length; i++) {
+            currentCase = i;
+            checkSweepState();
+            const { study, values } = readOwned();
+            if (inputKey(values) !== current.valuesKey || resolveSource() !== source ||
+                source.reportData() !== current.raw || study.isLoading() !== false) {
+              throw new Error("strategy report or inputs changed before the next sweep case");
+            }
+            const { target, key } = configurations[i];
+            const delta = [...ids.values()].filter((id) => !Object.is(values.get(id), target.get(id)))
+              .map((id) => ({ id, value: target.get(id) }));
+            if (delta.length > 0) {
+              checkSweepState();
+              const caseDeadline = nextCaseDeadline();
+              const applied = study.setInputValues(delta);
+              const loading = study.isLoading() === true;
+              await applied;
+              current = await waitReport(key, caseDeadline, loading);
+            }
+            const { dateRange, currency, initialCapital } = current.report;
+            if (!dateRange?.from || !dateRange?.to || dateRange.from > dateRange.to ||
+                typeof currency !== "string" || currency.length === 0 || !(initialCapital > 0) ||
+                reportContext(current.report) !== originalReportContext ||
+                !Number.isSafeInteger(current.report.totalTrades) || current.report.totalTrades < 0) {
+              throw new Error("strategy report period, capital, currency or closed-trade count could not be verified");
+            }
+            checkSweepState();
+            results[i].report = current.report;
+            results[i].status = current.report.totalTrades >= plan.minimumTrades ? "complete" : "insufficient_sample";
+          }
+        } catch (err) {
+          error = message(err);
+          if (currentCase >= 0) results[currentCase].status = "held";
+        } finally {
+          try {
+            checkChart();
+            if (ownedId) {
+              checkReplay();
+              readOwned();
+              if (source && resolveSource() !== source) throw new Error("temporary strategy identity changed before cleanup");
+              checkChart();
+              checkReplay();
+              await chart.removeEntity(ownedId);
+              const cleanupDeadline = performance.now() + 5000;
+              while (chart.getAllStudies().some(({id}) => id === ownedId) && performance.now() < cleanupDeadline) {
+                checkChart();
+                await pause(100);
+              }
+            }
+            checkChart();
+            if (api.activeChartIndex() !== activeIndex || JSON.stringify(readStudies()) !== originalKey) {
+              throw new Error("original pane focus or study list was not restored");
+            }
+          } catch (err) {
+            cleanupError = message(err);
+            for (const result of results) {
+              if (result.report) result.status = "held";
+              result.report = null;
+            }
+          }
+        }
+        return {
+          status: error || cleanupError ? "held" : "complete",
+          studyId,
+          chartRestored: cleanupError === null,
+          error,
+          cleanupError,
+          resolvedInputs,
+          results,
+        };
+      })()
+    `, maxRuntimeSeconds * 1000 + 10000);
   }
 
   /**
