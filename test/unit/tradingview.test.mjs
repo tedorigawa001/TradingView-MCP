@@ -918,6 +918,52 @@ test("getPineSource accepts only own USER;… ids and validates before the page"
   assert.ok(!/\/save|\/delete|\/new|method:/i.test(expr), "must stay read-only GET");
 });
 
+test("ordinary fixed Pine source reads refuse a different script, version, or partial response", async () => {
+  const cdp = fakeCdp({});
+  const tv = new TradingView(cdp);
+  const pineId = "USER;12345678abcdef12";
+  const version = "4.0";
+  const source = "//@version=6\r\n";
+  const updated = "2026-11-30T00:00:00.000Z";
+  await tv.getPineSource(pineId, version);
+  const requests = [];
+  const run = (detail, status = 200, headers = {}) => vm.runInNewContext(cdp.calls.at(-1), {
+    TextDecoder, TextEncoder,
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      return new Response(Buffer.isBuffer(detail) ? detail : JSON.stringify(detail), { status, headers });
+    },
+  });
+  const accepted = await run({ scriptIdPart: pineId, version, updated, source });
+  assert.equal(accepted.source, source);
+  assert.equal(accepted.version, version);
+  assert.equal(accepted.updated, updated);
+  assert.equal(accepted.scriptIdEvidence, "response_field");
+  assert.equal(requests.length, 1);
+  assert.match(requests[0].url, /\/USER%3B12345678abcdef12\/4\.0$/);
+  assert.equal(requests[0].options.redirect, "error");
+  const withoutId = await run({ version, source });
+  assert.equal(withoutId.scriptIdEvidence, "request_url_only");
+  assert.equal(withoutId.updated, null);
+  for (const detail of [{ version: "4.1", source }, { version: 4, source }, { source }]) {
+    await assert.rejects(run(detail), /source response version does not match/);
+  }
+  await assert.rejects(run({ scriptIdPart: "USER;otherScript1234", version, source }), /names a different script/);
+  await assert.rejects(run({ version, source }, 206), /not a complete HTTP 200/);
+  await assert.rejects(run({ version, source }, 200, { "content-range": "bytes 0-9/10" }), /not a complete HTTP 200/);
+  const invalidUtf8 = Buffer.concat([
+    Buffer.from('{"version":"4.0","source":"'), Buffer.from([0xff]), Buffer.from('"}'),
+  ]);
+  await assert.rejects(run(invalidUtf8), /not complete UTF-8 JSON/);
+  await assert.rejects(run({ version, source: "\ud800" }), /not representable as UTF-8/);
+  assert.equal((await run({ version, source: "\uFEFF\uFFFD" })).source, "\uFEFF\uFFFD");
+
+  await tv.getPineSource(pineId);
+  const latest = await run({ version: "5.0", source, updated: 1764460800000 });
+  assert.equal(latest.version, "5.0");
+  assert.equal(latest.updated, 1764460800000);
+});
+
 test("fixed Pine hashes bind the response identity and preserve original and LF-normalized text", async () => {
   const pineId = "USER;12345678abcdef12";
   const version = "4.0";

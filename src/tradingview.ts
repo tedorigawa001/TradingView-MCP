@@ -318,6 +318,7 @@ export interface PineSource {
   kind: string | null;
   version: string | null;
   updated: string | number | null;
+  scriptIdEvidence: "response_field" | "request_url_only";
   sourceLength: number;
   /** Full Pine source, e.g. starting with "//@version=5". */
   source: string;
@@ -2266,9 +2267,10 @@ export class TradingView {
     return this.cdp.evaluate<PineSource>(`
       (async () => {
         const pineId = ${JSON.stringify(pineId)};
+        const version = ${JSON.stringify(version)};
         const res = await fetch(
-          "https://pine-facade.tradingview.com/pine-facade/get/" + encodeURIComponent(pineId) + "/" + ${JSON.stringify(version)},
-          { credentials: "include" },
+          "https://pine-facade.tradingview.com/pine-facade/get/" + encodeURIComponent(pineId) + "/" + version,
+          { credentials: "include", redirect: "error", cache: "no-store" },
         );
         if (res.status === 403 || res.status === 404) {
           throw new Error("pine-facade returned HTTP " + res.status + " for " + pineId + " — not one of your saved scripts?");
@@ -2276,16 +2278,37 @@ export class TradingView {
         if (!res.ok) {
           throw new Error("pine-facade API returned HTTP " + res.status + " — is the app logged in?");
         }
-        const detail = await res.json();
+        if (res.status !== 200 || res.headers.has("content-range")) {
+          throw new Error("Pine source response is not a complete HTTP 200 response");
+        }
+        const body = await res.arrayBuffer();
+        let detail;
+        try {
+          detail = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+        } catch {
+          throw new Error("Pine source response is not complete UTF-8 JSON");
+        }
         if (!detail || typeof detail.source !== "string") {
           throw new Error("unexpected pine-facade response: no source field");
+        }
+        const namedScript = Object.hasOwn(detail, "scriptIdPart");
+        if (namedScript && detail.scriptIdPart !== pineId) {
+          throw new Error("Pine source response names a different script");
+        }
+        if (version !== "last" && detail.version !== version) {
+          throw new Error("Pine source response version does not match the requested version");
+        }
+        const utf8 = new TextEncoder().encode(detail.source);
+        if (new TextDecoder("utf-8", { ignoreBOM: true }).decode(utf8) !== detail.source) {
+          throw new Error("Pine source is not representable as UTF-8");
         }
         return {
           pineId,
           name: String(detail.scriptName ?? ""),
           kind: (detail.extra && detail.extra.kind) ?? null,
           version: detail.version ?? null,
-          updated: detail.updated ?? null,
+          updated: typeof detail.updated === "string" || Number.isFinite(detail.updated) ? detail.updated : null,
+          scriptIdEvidence: namedScript ? "response_field" : "request_url_only",
           sourceLength: detail.source.length,
           source: detail.source,
         };

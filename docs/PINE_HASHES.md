@@ -38,6 +38,25 @@ SHA-256(UTF-8(source.replace(/\r\n/g, "\n")))
 
 `get_pine_source` の `source`・`sourceLength`・`version` は従来の値を保持し、ハッシュを計算するために再取得しない。ハッシュは正規化後の本文に対する値なので、CRLFを含む返却文字列をそのままハッシュした値とは異なる場合がある。既定の `version:"last"` と、番号で指定した版の取得方法も維持する。
 
+## クラウド保存版とローカル本文の照合
+
+1. `list_pine_scripts` で自分のスクリプトの `pineId` と番号付きの保存版を確認する。チャートに載っている版を調べる場合は、該当ペインとスタディの `usedBy[].version` を参照する。
+2. `get_pine_source` に `pine_id` と番号付きの `version` を渡す。例は `{"pine_id":"USER;12345678abcdef12","version":"4.0"}`。応答の `pineId`・`version`・`updated`・`sourceHashSchema`・`sourceSha256` を控える。`updated` は同じ取得応答が返した値で、省略時や文字列・数値として読めない場合は `null`。
+3. ローカルのUTF-8本文にも `pine_source_lf_v1` を適用し、`sourceSha256` と比較する。照合時はBOMや末尾改行も保持する。
+
+```sh
+node --input-type=module - /absolute/path/strategy.pine <<'NODE'
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+  .decode(readFileSync(process.argv[2]));
+const sha = createHash("sha256").update(source.replace(/\r\n/g, "\n"), "utf8").digest("hex");
+console.log(`sha256:${sha}`);
+NODE
+```
+
+通常の本文取得は、HTTP 200の完全なUTF-8 JSON応答と、文字置換なしでUTF-8にできる本文を要求する。番号を指定した場合は版の完全一致を必須とする。応答に `scriptIdPart` があれば一致時に `scriptIdEvidence:"response_field"`、省略時は要求URLに基づく `"request_url_only"` を返す。異なるID・版や部分応答は拒否する。最新確認の `version:"last"` は更新で指す先が変わるため、再現用の照合には番号を控える。実行中の戦略レポートと本文を結び付ける場合は、下記の台帳を使う固定版の照合を行う。
+
 ## 保存の投入本文と読戻し
 
 `save_pine_script` は引き続き既定でプレビュー。`confirm:true` の呼出しでだけ、従来どおり新規スクリプトまたは新バージョンを保存する。

@@ -3431,7 +3431,8 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       description:
         "Get the full Pine source code of one of the user's OWN saved scripts, for " +
         "review or improvement suggestions. Only 'USER;...' ids from list_pine_scripts " +
-        "are accepted; published/protected third-party scripts are refused. Read-only — " +
+        "are accepted; published/protected third-party scripts are refused. Includes the returned " +
+        "version, update metadata when available, and the LF-normalized source SHA-256. Read-only — " +
         "editing or saving scripts is not supported. With bounded_hash_ledger_id and " +
         "bounded_hash_report_state_sha256 from a get_strategy_trade_ledger identity read, it " +
         "returns only byte counts and SHA-256 hashes of that fixed version (no source text, " +

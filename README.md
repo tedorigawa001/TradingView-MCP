@@ -412,7 +412,7 @@ Use `--real-yield-history PATH` for an isolated store. If the snapshot has no co
 | Tool | Description |
 |---|---|
 | `list_pine_scripts` | Lists saved user-owned Pine scripts and the chart indicators that use them |
-| `get_pine_source` | Retrieves full source for a user-owned script, optionally by version, with a CRLF-to-LF canonical source SHA-256. After a ledger identity read, can instead return only the byte counts and hashes of that fixed version, once. [Hash contract](docs/PINE_HASHES.md) |
+| `get_pine_source` | Retrieves an owned script's full source, saved version, update metadata when available, and LF-normalized source SHA-256. A numbered request checks the returned version. After a ledger identity read, can return only byte counts and hashes, once. [Local comparison](docs/PINE_HASHES.md#クラウド保存版とローカル本文の照合) |
 | `save_pine_script` | **Dry-run without confirmation**; creates only a new script or version. Returns separate submitted-source and verified-readback hashes; unverified saved-source hashes are null. [Hash contract](docs/PINE_HASHES.md) |
 | `add_pine_to_chart` | Adds a user-owned script to the chart; removal is separate |
 | `remove_owned_study` | Verifies `USER;` Pine ID, chart, and internal study ID before removing one instance; **dry-run without confirmation** |
