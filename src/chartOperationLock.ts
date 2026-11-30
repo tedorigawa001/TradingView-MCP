@@ -1,12 +1,49 @@
 import { randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, unlink } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { attemptLockFile, lockBeingReleased, noFollowFlag, nonBlockingFlag, posixModeEnforced } from "./fsDurability.js";
 
 const LOCK_WAIT_MS = 30_000;
-const STALE_LOCK_MS = 10 * 60_000;
+const OWNER_RECORD_BYTES = 64;
+const MAX_RECOVERY_CLAIMS = 16;
+const OWNER_RECORD = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) ([1-9]\d{0,9})\n$/i;
+
+type Owner = { token: string; pid: number };
+type Recovery = { kind: "retry" } | { kind: "wait"; reason: string; cause?: NodeJS.ErrnoException };
+
+const sameEntry = (a: Stats, b: Stats) => a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino &&
+  a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+
+async function readOwner(path: string, observed: Stats): Promise<{ owner: Owner | null; changed: boolean }> {
+  if (!observed.isFile() || (typeof process.getuid === "function" && observed.uid !== process.getuid())) {
+    throw new Error(`chart operation lock path is unsafe: ${path}`);
+  }
+  if (observed.size === 0 || observed.size > OWNER_RECORD_BYTES) return { owner: null, changed: false };
+  const handle = await open(path, constants.O_RDONLY | noFollowFlag() | nonBlockingFlag());
+  try {
+    if (!sameEntry(await handle.stat(), observed)) return { owner: null, changed: true };
+    const bytes = Buffer.alloc(observed.size);
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+    if (bytesRead !== bytes.length || !sameEntry(await handle.stat(), observed)) return { owner: null, changed: true };
+    // latin1 preserves invalid and high-bit bytes for the strict ASCII pattern to reject.
+    const record = bytes.toString("latin1");
+    const match = OWNER_RECORD.exec(record);
+    const pid = Number(match?.[2]);
+    return { owner: match && match[0] === record && pid <= 0x7fffffff ? { token: match[1], pid } : null, changed: false };
+  } finally { await handle.close(); }
+}
+
+function checkProcess(pid: number): "absent" | "owner_identity_unconfirmed" | "owner_probe_unconfirmed" {
+  try { process.kill(pid, 0); return "owner_identity_unconfirmed"; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "absent" : "owner_probe_unconfirmed"; }
+}
+
+async function removeIfPresent(path: string) {
+  try { await unlink(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+}
 
 export const resolveChartOperationLockPath = (
   configuredPath = process.env.TRADINGVIEW_MCP_CHART_OPERATION_LOCK_PATH,
@@ -28,83 +65,115 @@ export class ChartOperationLock {
     }
   }
 
-  /** true: look again at once; false: wait; a Windows refusal: wait, and name it if the deadline passes (BACKLOG 102-39). */
-  private async reclaimStaleLock(observed: Awaited<ReturnType<typeof lstat>>): Promise<boolean | NodeJS.ErrnoException> {
-    if (Date.now() - Number(observed.mtimeMs) <= STALE_LOCK_MS) return false;
-    if (typeof process.getuid === "function" && observed.uid !== process.getuid()) {
-      throw new Error(`chart operation lock must be owned by the current user: ${this.filePath}`);
-    }
-    let handle;
+  /** Claim one generation before unlinking it. A dead claimant can be superseded without replacing its name. */
+  private async reclaimStaleLock(observed: Stats, deadline: number): Promise<Recovery> {
     try {
-      handle = await open(this.filePath, constants.O_RDONLY | noFollowFlag() | nonBlockingFlag());
-      const opened = await handle.stat();
-      if (!opened.isFile() || opened.ino !== observed.ino) return true;
-      const contents = await handle.readFile("utf8");
-      // Closed before the unlink: on Windows an open handle keeps a deleted name taken.
-      await handle.close();
-      handle = undefined;
-      const ownerPid = contents.match(/^[0-9a-f-]{36}\s+(\d+)\n$/i)?.[1];
-      if (ownerPid) {
-        try { process.kill(Number(ownerPid), 0); return false; }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
+      const { owner, changed } = await readOwner(this.filePath, observed);
+      if (changed) return { kind: "retry" };
+      if (!owner) return { kind: "wait", reason: "owner_record_unconfirmed" };
+      const verdict = checkProcess(owner.pid);
+      if (verdict !== "absent") return { kind: "wait", reason: verdict };
+
+      const directory = dirname(this.filePath);
+      const token = randomUUID();
+      const temporary = join(directory, `.${token}.chart-lock-staging`);
+      const predecessors: string[] = [];
+      let predecessor = "root";
+      let staged = false;
+      try {
+        for (let depth = 0; depth < MAX_RECOVERY_CLAIMS && performance.now() < deadline; depth += 1) {
+          const claim = join(directory, `.${owner.token}.chart-lock-recovery-${predecessor}`);
+          const existing = await lstat(claim).catch((error) => {
+            if (error.code === "ENOENT") return null;
+            throw error;
+          });
+          if (existing) {
+            const previous = await readOwner(claim, existing);
+            if (previous.changed) return { kind: "retry" };
+            if (!previous.owner || checkProcess(previous.owner.pid) !== "absent") {
+              return { kind: "wait", reason: "recovery_claim_unconfirmed" };
+            }
+            predecessors.push(claim);
+            predecessor = previous.owner.token;
+            continue;
+          }
+          if (!staged) {
+            if (!(await attemptLockFile(temporary, "chart operation recovery staging", `${token} ${process.pid}\n`)).taken) {
+              throw new Error("chart operation recovery staging path already exists");
+            }
+            staged = true;
+          }
+          try {
+            // Publish a complete record atomically. An interrupted staging write cannot block another claimant.
+            await link(temporary, claim);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+            return { kind: "retry" };
+          }
+          try {
+            // Recheck after winning the claim. Other participants can take the main lock as soon as unlink returns.
+            if (!sameEntry(await lstat(this.filePath), observed)) return { kind: "retry" };
+            if (performance.now() >= deadline) return { kind: "wait", reason: "recovery_deadline" };
+            const finalVerdict = checkProcess(owner.pid);
+            if (finalVerdict !== "absent") return { kind: "wait", reason: finalVerdict };
+            await unlink(this.filePath);
+            // An ancestor must remain in place for as long as the original lock could still be reclaimed.
+            for (const old of predecessors.reverse()) await removeIfPresent(old);
+            return { kind: "retry" };
+          } finally { await removeIfPresent(claim); }
+        }
+        return { kind: "wait", reason: performance.now() >= deadline ? "recovery_deadline" : "recovery_chain_limit" };
+      } finally {
+        if (staged) await removeIfPresent(temporary);
       }
-      const current = await lstat(this.filePath);
-      if (current.ino !== opened.ino || current.mtimeMs !== opened.mtimeMs) return true;
-      await unlink(this.filePath);
-      return true;
     } catch (error) {
-      // Gone since it was found: look again at once. Being deleted on Windows: wait for it, within the deadline.
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-      if (lockBeingReleased(error)) return error as NodeJS.ErrnoException;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "retry" };
+      if (lockBeingReleased(error)) return { kind: "wait", reason: "lock_release_unconfirmed", cause: error as NodeJS.ErrnoException };
       throw error;
-    } finally { await handle?.close(); }
+    }
   }
 
   async acquire(): Promise<() => Promise<void>> {
     await this.ensureDirectory();
     const token = randomUUID();
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    const timedOut = (cause: NodeJS.ErrnoException | null) => new Error(
-      `timed out acquiring chart operation lock at ${this.filePath}`,
-      { cause: cause ?? undefined },
-    );
+    const deadline = performance.now() + LOCK_WAIT_MS;
     // The deadline is checked before every attempt but the first, an immediate retry included, and no two retries in a
     // row skip the sleep: a lock that kept vanishing or being recreated would otherwise be retried for good (BACKLOG
     // 102-39).
     let refusal: NodeJS.ErrnoException | null = null;
+    let reason = "lock_contention";
     let retriedAtOnce = false;
     for (let attempted = false; ; attempted = true) {
-      if (attempted && Date.now() >= deadline) throw timedOut(refusal);
+      if (attempted && performance.now() >= deadline) {
+        throw new Error(`timed out acquiring chart operation lock at ${this.filePath} (${reason})`, { cause: refusal ?? undefined });
+      }
       const attempt = await attemptLockFile(this.filePath, "chart operation lock", `${token} ${process.pid}\n`);
       if (attempt.taken) {
         return async () => {
-          // The read handle is closed before the unlink: on Windows an open handle keeps a deleted name taken, which
-          // makes the next owner wait (BACKLOG 102-39).
-          let owner;
           try {
-            owner = await open(this.filePath, constants.O_RDONLY | noFollowFlag() | nonBlockingFlag());
-            const before = await owner.stat();
-            const contents = await owner.readFile("utf8");
-            await owner.close();
-            owner = undefined;
-            const current = await lstat(this.filePath);
-            if (!before.isFile() || current.ino !== before.ino || !contents.startsWith(`${token} `)) {
+            const before = await lstat(this.filePath);
+            const { owner } = await readOwner(this.filePath, before);
+            // The read handle is closed before the check and unlink (BACKLOG 102-39).
+            if (owner?.token !== token || owner.pid !== process.pid || !sameEntry(await lstat(this.filePath), before)) {
               throw new Error("chart operation lock ownership was lost");
             }
             await unlink(this.filePath);
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          } finally { await owner?.close(); }
+          }
         };
       }
       // Held by another process, or being deleted on Windows: waited for alike (BACKLOG 102-39).
       refusal = attempt.refusal;
+      reason = refusal ? "lock_release_unconfirmed" : "lock_contention";
       let again = false;
       if (attempt.held) {
-        if (!attempt.held.isFile() || attempt.held.isSymbolicLink()) throw new Error("chart operation lock path is unsafe");
-        const reclaimed = await this.reclaimStaleLock(attempt.held);
-        if (reclaimed === true) again = true;
-        else if (reclaimed !== false) refusal = reclaimed;
+        const recovery = await this.reclaimStaleLock(attempt.held, deadline);
+        if (recovery.kind === "retry") again = true;
+        else {
+          reason = recovery.reason;
+          refusal = recovery.cause ?? refusal;
+        }
       }
       if (again && !retriedAtOnce) {
         retriedAtOnce = true;
