@@ -921,6 +921,46 @@ test("summarize_backtest_ledger persists slice counts across MCP calls", async (
   assert.equal(tooLong.isError, true);
 });
 
+test("ledger MCP records fixed split conditions and bounded comment or week grouping", async (t) => {
+  const { BacktestLedgerStore } = await import("../../build/backtestLedger.js");
+  const { BacktestSliceJournalStore } = await import("../../build/backtestSliceJournal.js");
+  const dir = await mkdtemp(join(tmpdir(), "holdout-ledger-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ledger = JSON.parse(await readFile(new URL("../fixtures/backtest-ledger.json", import.meta.url), "utf8"));
+  ledger.trades[0].entry_comment = "ORB / SAR";
+  const store = new BacktestLedgerStore(join(dir, "ledgers"));
+  const { artifact_id } = await store.register(ledger);
+  const journalFile = join(dir, "slices.jsonl");
+  const client = await connectedClient(makeDeps({ backtestLedgers: store,
+    backtestSliceJournal: new BacktestSliceJournalStore(journalFile),
+    tv: { getChartContext: async () => assert.fail("ledger holdout must not read the chart") } }));
+  t.after(() => client.close());
+  const base = { artifact_id, round_trip_cost_bps: 2, research_id: "holdout",
+    from: "2024-01-01T00:00:00.000Z", to: "2024-03-01T00:00:00.000Z" };
+  const run = async (args) => {
+    const reply = await client.callTool({ name: "summarize_backtest_ledger", arguments: { ...base, ...args } });
+    assert.ok(!reply.isError, reply.content[0].text);
+    return JSON.parse(reply.content[0].text);
+  };
+  const older = await run({ group_by: "month" });
+  assert.equal(older.is_oos, undefined);
+  const split = "2024-01-10T00:00:00.000Z";
+  const first = await run({ group_by: "entry_comment", is_oos_split_at: split });
+  assert.equal(first.is_oos.out_of_sample.records, 1);
+  assert.ok(first.groups.some(g => g.entry_comment === "ORB / SAR"));
+  const later = await run({ group_by: "entry_comment", is_oos_split_at: "2024-02-01T00:00:00.000Z" });
+  assert.notEqual(later.exploration.condition_hash, first.exploration.condition_hash);
+  assert.equal(later.is_oos.spanning_split.records, 1);
+  const weekly = await run({ group_by: "week", is_oos_split_at: split });
+  assert.deepEqual(weekly.groups.map(g => g.key), ["2024-01-01", "2024-01-29"]);
+  assert.equal(weekly.exploration.call_count, 4);
+  assert.equal(weekly.exploration.distinct_conditions, 4);
+  assert.equal(weekly.candidateEligible, false);
+  const journal = await readFile(journalFile, "utf8");
+  assert.ok(!journal.includes("ORB / SAR"));
+  assert.equal(JSON.parse(journal.split("\n")[0]).condition_hash, older.exploration.condition_hash);
+});
+
 test('ledger automatic usage records the full envelope, retries safely and fails before metrics',async t=>{
   const {BacktestLedgerStore}=await import('../../build/backtestLedger.js');
   const {ResearchPeriodUsageStore}=await import('../../build/researchPeriodUsage.js');

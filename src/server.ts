@@ -5879,7 +5879,9 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     "summarize_backtest_ledger",
     {
       description: "Summarize a locally registered immutable backtest ledger by SHA-256 artifact ID. " +
-        "Filter exact symbols, direction, and exit timestamps (UTC, from inclusive/to exclusive); group by symbol/year/month. " +
+        "Filter exact symbols, direction, and exit timestamps (UTC, from inclusive/to exclusive); group by symbol, year, month, " +
+        "UTC week (Monday start), or exact entry comment. An optional fixed is_oos_split_at between from and to " +
+        "splits contained trades and reports boundary-crossing trades separately, without selecting parameters. " +
         "Requires explicit flat round-trip cost in bps. Recomputes PF from trade-level net wins/losses, never averages PFs. " +
         "Reports sample break-even flat round-trip cost and signed cost headroom for each population; not an execution guarantee or confidence bound. " +
         "Returns the entire-ledger baseline, selected subset and excluded complement at the same cost, with complete-case common-opportunity deltas. " +

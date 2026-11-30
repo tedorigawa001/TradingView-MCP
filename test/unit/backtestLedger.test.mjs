@@ -131,11 +131,82 @@ test('ledger filters and groups by UTC exit, includes from, excludes to',()=>{
   assert.equal(empty.status,'empty');assert.equal(empty.overall.mean_net_bps,null);
   assert.equal(empty.overall.profit_factor_status,'no_closed_trades');
 });
+test('ledger groups exact entry comments without splitting mixed tags and retains untagged trades',()=>{
+  const comments=['ORB','ORB / SAR','SAR',null,'untagged'];
+  const ledger={...fixture,trades:fixture.trades.map((row,i)=>({...row,entry_comment:comments[i]}))};
+  const result=summarizeBacktestLedger(ledger,options({artifact_id:id(ledger),group_by:'entry_comment'}));
+  const byComment=new Map(result.groups.map(group=>[group.entry_comment,group]));
+  assert.equal(byComment.size,5);
+  assert.equal(byComment.get('ORB / SAR').records,1);
+  assert.equal(byComment.get('ORB').records,1);
+  assert.equal(byComment.get('SAR').records,1);
+  assert.equal(byComment.get(null).key,'untagged');
+  assert.notEqual(byComment.get('untagged').key,'untagged');
+  assert.equal(result.groups.reduce((sum,group)=>sum+group.net_sum_bps,0),result.overall.net_sum_bps);
+  const legacy=summarizeBacktestLedger(fixture,options({group_by:'entry_comment'}));
+  assert.deepEqual(legacy.groups.map(group=>[group.entry_comment,group.records]),[[null,fixture.trades.length]]);
+});
+
+test('entry comment groups have a deterministic order for reproducible summaries',()=>{
+  const comments=['z','a','A','ä','Z'];
+  const ledger={...fixture,trades:fixture.trades.map((row,i)=>({...row,entry_comment:comments[i]}))};
+  const result=summarizeBacktestLedger(ledger,options({artifact_id:id(ledger),group_by:'entry_comment'}));
+  assert.deepEqual(result.groups.map(group=>group.entry_comment),['A','Z','a','z','ä']);
+});
+
+test('ledger groups by the UTC Monday of the exit week across the year boundary',()=>{
+  const exitTimes=['2023-12-31T23:59:59.999Z','2024-01-01T00:00:00.000Z','2024-01-08T00:00:00.000Z'];
+  const ledger={...fixture,trades:exitTimes.map((exit_at,i)=>({...fixture.trades[i],
+    entry_at:'2023-12-25T01:00:00.000Z',exit_at}))};
+  const r=summarizeBacktestLedger(ledger,options({artifact_id:id(ledger),group_by:'week'}));
+  assert.deepEqual(r.groups.map(g=>[g.key,g.records,g.net_sum_bps]),[
+    ['2023-12-25',1,8],['2024-01-01',1,-4],['2024-01-08',1,98],
+  ]);
+});
+
+test('fixed IS/OOS partitions selected exits and separates positions carried over boundaries',()=>{
+  const from='2024-01-01T00:00:00.000Z';
+  const split='2024-01-08T00:00:00.000Z';
+  const to='2024-01-15T00:00:00.000Z';
+  const make=(trade_id,entry_at,exit_at,gross_return_bps)=>({...fixture.trades[0],
+    trade_id,entry_at,exit_at,gross_return_bps});
+  const ledger={...fixture,trades:[
+    make('from-edge',from,from,10),
+    make('last-is',from,'2024-01-07T23:59:59.999Z',0),
+    make('on-split-exit',from,split,100),
+    make('on-split-entry',split,split,6),
+    make('missing-oos',split,'2024-01-14T23:59:59.999Z',null),
+    make('carry-in','2023-12-31T23:59:59.999Z',split,-4),
+    make('carry-out',split,to,50),
+    make('outside',to,to,90),
+    {...make('other-symbol',split,to,14),symbol:'GBPUSD'},
+  ]};
+  const opts=options({artifact_id:id(ledger),include_symbols:['EURUSD'],from,to,is_oos_split_at:split});
+  const result=summarizeBacktestLedger(ledger,opts);
+  const holdout=result.is_oos;
+  assert.equal(holdout.contract,'contained_trade_utc_holdout_v1');
+  assert.deepEqual([holdout.from,holdout.split_at,holdout.to],[from,split,to]);
+  assert.deepEqual([holdout.in_sample.records,holdout.in_sample.net_sum_bps,holdout.in_sample.profit_factor],[2,6,4]);
+  assert.deepEqual([holdout.out_of_sample.records,holdout.out_of_sample.net_sum_bps,holdout.out_of_sample.missing_outcomes],[2,4,1]);
+  assert.deepEqual([holdout.spanning_split.records,holdout.spanning_split.net_sum_bps],[1,98]);
+  assert.deepEqual([holdout.carry_in.records,holdout.carry_in.net_sum_bps],[1,-6]);
+  assert.equal(holdout.carry_out_records,1);
+  const groups=[holdout.in_sample,holdout.out_of_sample,holdout.spanning_split,holdout.carry_in];
+  for (const field of ['records','closed_trades','net_sum_bps','missing_outcomes']) {
+    assert.equal(groups.reduce((sum,g)=>sum+g[field],0),result.overall[field]);
+  }
+  assert.equal(result.candidateEligible,false);
+  for (const patch of [{from:undefined},{to:undefined},{is_oos_split_at:from},{is_oos_split_at:to}]) {
+    assert.throws(()=>summarizeBacktestLedger(ledger,{...opts,...patch}),/from < is_oos_split_at < to/);
+  }
+});
+
 test('ledger rejects wrong units, duplicate IDs, timestamps, unknown fields and nonfinite returns',()=>{
   for(const patch of [{return_unit:'net_bps'},{extra:true},{trades:[fixture.trades[0],fixture.trades[0]]}])
     assert.throws(()=>backtestLedgerSchema.parse({...fixture,...patch}));
   for(const patch of [{gross_return_bps:NaN},{gross_return_bps:Infinity},{entry_at:'bad'},
-    {entry_at:'2025-01-01T00:00:00.000Z'},{exit_at:'2024-02-01T09:00:00+09:00'}])
+    {entry_at:'2025-01-01T00:00:00.000Z'},{exit_at:'2024-02-01T09:00:00+09:00'},
+    {entry_comment:'x'.repeat(129)}])
     assert.throws(()=>backtestLedgerSchema.parse({...fixture,trades:[{...fixture.trades[0],...patch}]}));
   for(const opt of [{round_trip_cost_bps:undefined},{round_trip_cost_bps:-1},{from:'2025-01-01T00:00:00.000Z',to:'2024-01-01T00:00:00.000Z'},
     {include_symbols:['TYPO']},{include_symbols:['EURUSD'],exclude_symbols:['EURUSD']},{artifact_id:'sha256:'+'a'.repeat(64)}])

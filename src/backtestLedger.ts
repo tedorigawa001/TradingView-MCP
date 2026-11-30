@@ -18,6 +18,7 @@ const tradeSchema = z.object({
   entry_at: timeSchema,
   exit_at: timeSchema,
   gross_return_bps: z.number().min(-1_000_000).max(1_000_000).nullable(),
+  entry_comment: z.string().max(128).nullable().optional(),
 }).strict().refine((r) => r.exit_at >= r.entry_at, "exit must not precede entry");
 
 export const backtestLedgerSchema = z.object({
@@ -42,9 +43,22 @@ export const backtestLedgerSummarySchema = z.object({
   direction: z.enum(["long", "short"]).optional(),
   from: timeSchema.optional(),
   to: timeSchema.optional(),
-  group_by: z.enum(["none", "symbol", "year", "month"]).default("none"),
+  group_by: z.enum(["none", "symbol", "year", "month", "entry_comment", "week"]).default("none"),
+  is_oos_split_at: timeSchema.optional().describe("UTC split strictly between from and to"),
   round_trip_cost_bps: z.number().min(0).max(1000),
-}).strict().refine((v) => !v.from || !v.to || v.from < v.to, "from must be before to");
+}).strict()
+  .refine((v) => !v.from || !v.to || v.from < v.to, "from must be before to")
+  .refine((v) => v.is_oos_split_at === undefined ||
+    (v.from !== undefined && v.to !== undefined && v.from < v.is_oos_split_at && v.is_oos_split_at < v.to),
+  "IS/OOS requires from < is_oos_split_at < to");
+
+/** Monday in UTC, even at year boundaries. */
+function utcWeekStart(timestamp: string): string {
+  const date = new Date(timestamp);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  return date.toISOString().split("T")[0];
+}
 
 const digest = (body: Buffer) => `sha256:${createHash("sha256").update(body).digest("hex")}`;
 export const resolveBacktestLedgerDirectory = () => process.env.TRADINGVIEW_MCP_BACKTEST_LEDGER_DIRECTORY?.trim()
@@ -149,9 +163,12 @@ export function summarizeBacktestLedger(input: unknown, options: unknown) {
   for (const s of [...request.include_symbols ?? [], ...request.exclude_symbols ?? []])
     if (!symbols.has(s)) throw new Error(`symbol is not in ledger: ${s}`);
   if (request.include_symbols?.some((s) => request.exclude_symbols?.includes(s))) throw new Error("include/exclude symbols overlap");
-  const rows = ledger.trades.filter((r) => (!request.include_symbols || request.include_symbols.includes(r.symbol))
-    && !request.exclude_symbols?.includes(r.symbol) && (!request.direction || r.direction === request.direction)
-    && (!request.from || r.exit_at >= request.from) && (!request.to || r.exit_at < request.to));
+  const matchesTrade = (r: BacktestLedger["trades"][number]) =>
+    (!request.include_symbols || request.include_symbols.includes(r.symbol))
+    && !request.exclude_symbols?.includes(r.symbol) && (!request.direction || r.direction === request.direction);
+  const { from, to, is_oos_split_at: splitAt } = request;
+  const rows = ledger.trades.filter((r) => matchesTrade(r) &&
+    (!from || r.exit_at >= from) && (!to || r.exit_at < to));
   const metrics = (group: typeof rows) => {
     const gross = group.flatMap((r) => r.gross_return_bps === null ? [] : [r.gross_return_bps]);
     const grossSum = gross.reduce((sum, value) => sum + value, 0);
@@ -177,11 +194,37 @@ export function summarizeBacktestLedger(input: unknown, options: unknown) {
   };
   const groups = new Map<string, typeof rows>();
   if (request.group_by !== "none") for (const r of rows) {
-    const key = request.group_by === "symbol" ? r.symbol : r.exit_at.slice(0, request.group_by === "year" ? 4 : 7);
+    const key = request.group_by === "entry_comment" ? r.entry_comment ?? ""
+      : request.group_by === "week" ? utcWeekStart(r.exit_at)
+        : request.group_by === "symbol" ? r.symbol : r.exit_at.slice(0, request.group_by === "year" ? 4 : 7);
     const group = groups.get(key) ?? [];
     group.push(r); groups.set(key, group);
     if (groups.size > 500) throw new Error("too many groups; narrow the date filters");
   }
+  const split = from && to && splitAt ? (() => {
+    const inSample: typeof rows = [];
+    const outOfSample: typeof rows = [];
+    const spanningSplit: typeof rows = [];
+    const carryIn: typeof rows = [];
+    for (const row of rows) {
+      if (row.entry_at < from) carryIn.push(row);
+      else if (row.exit_at < splitAt) inSample.push(row);
+      else if (row.entry_at >= splitAt) outOfSample.push(row);
+      else spanningSplit.push(row);
+    }
+    const carryOutRecords = ledger.trades.reduce((count, row) =>
+      count + (matchesTrade(row) && row.entry_at < to && row.exit_at >= to ? 1 : 0), 0);
+    return {
+      contract: "contained_trade_utc_holdout_v1",
+      from, split_at: splitAt, to,
+      in_sample: metrics(inSample),
+      out_of_sample: metrics(outOfSample),
+      spanning_split: metrics(spanningSplit),
+      carry_in: metrics(carryIn),
+      carry_out_records: carryOutRecords,
+      limitations: ["descriptive_holdout_without_parameter_selection", "prespecification_and_price_history_coverage_unverified"],
+    };
+  })() : null;
   const overall = metrics(rows);
   const selectedIds = new Set(rows.map((row) => row.trade_id));
   const excluded = metrics(ledger.trades.filter((row) => !selectedIds.has(row.trade_id)));
@@ -206,12 +249,19 @@ export function summarizeBacktestLedger(input: unknown, options: unknown) {
       "selected_policy_skips_excluded_known_opportunities_without_replacement",
       "not_a_causal_effect_or_funded_portfolio_return", "no_selection_bias_correction_or_significance_test"],
   };
+  const fixedGroupOrder = request.group_by === "entry_comment" || request.group_by === "week";
+  const sortedGroups = [...groups].sort(([a], [b]) => fixedGroupOrder ? (a < b ? -1 : a > b ? 1 : 0) : a.localeCompare(b));
   return { artifact_id: request.artifact_id, source_id: ledger.source_id, source_sha256: ledger.source_sha256,
     evidence_tier: ledger.evidence_tier, status: !rows.length ? "empty" : overall.missing_outcomes ? "partial" : "complete",
     candidateEligible: false, time_basis: "exit_at_utc_from_inclusive_to_exclusive", return_unit: "bps",
     cost_basis: "one_flat_round_trip_cost_per_closed_trade", filters: request,
     ledger_records: ledger.trades.length, selected_fraction: rows.length / ledger.trades.length, overall, comparison,
-    groups: [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([key, group]) => ({ key, ...metrics(group) })),
+    groups: sortedGroups.map(([key, group]) => {
+      if (request.group_by !== "entry_comment") return { key, ...metrics(group) };
+      const commentKey = key ? `comment:${createHash("sha256").update(JSON.stringify(key)).digest("base64url")}` : "untagged";
+      return { key: commentKey, entry_comment: key || null, ...metrics(group) };
+    }),
+    ...(split ? { is_oos: split } : {}),
     limitations: ["content_hash_is_integrity_not_source_authentication", "source_metadata_is_importer_supplied",
       "content_hash_does_not_prove_prespecified_slice_selection", "slice_search_count_is_not_tracked",
       "missing_outcomes_are_not_zero_returns", "bps_sums_are_not_portfolio_returns", "not_a_statistical_candidate_test",

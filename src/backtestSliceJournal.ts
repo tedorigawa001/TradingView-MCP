@@ -18,6 +18,7 @@ const conditionsSchema = z.object({
   to: requestFields.to.unwrap().nullable(),
   group_by: requestFields.group_by.removeDefault(),
   round_trip_cost_bps: requestFields.round_trip_cost_bps,
+  is_oos_split_at: requestFields.is_oos_split_at,
 }).strict();
 
 export type BacktestSliceConditions = z.infer<typeof conditionsSchema>;
@@ -39,6 +40,7 @@ export function normalizeBacktestSliceConditions(filters: unknown): BacktestSlic
     to: request.to ?? null,
     group_by: request.group_by,
     round_trip_cost_bps: request.round_trip_cost_bps === 0 ? 0 : request.round_trip_cost_bps,
+    ...(request.is_oos_split_at !== undefined ? { is_oos_split_at: request.is_oos_split_at } : {}),
   };
 }
 
@@ -72,7 +74,7 @@ function validateRecord(value: unknown): SliceRecord {
     include_symbols: c.include_symbols.length ? c.include_symbols : undefined,
     exclude_symbols: c.exclude_symbols.length ? c.exclude_symbols : undefined,
     direction: c.direction ?? undefined, from: c.from ?? undefined, to: c.to ?? undefined,
-    group_by: c.group_by, round_trip_cost_bps: c.round_trip_cost_bps,
+    group_by: c.group_by, round_trip_cost_bps: c.round_trip_cost_bps, is_oos_split_at: c.is_oos_split_at,
   });
   if (JSON.stringify(c) !== JSON.stringify(normalized) || record.condition_hash !== conditionHash(c)) {
     throw new Error("invalid slice journal canonical conditions or condition hash");
@@ -89,10 +91,26 @@ function validateRecord(value: unknown): SliceRecord {
     throw new Error("invalid slice journal group keys");
   }
   for (const key of keys) {
-    const valid = c.group_by === "symbol"
-      ? /^[A-Za-z0-9_.!:&/-]{1,64}$/.test(key)
-        && (!c.include_symbols.length || c.include_symbols.includes(key)) && !c.exclude_symbols.includes(key)
-      : c.group_by === "year" ? /^\d{4}$/.test(key) : /^\d{4}-(0[1-9]|1[0-2])$/.test(key);
+    let valid: boolean;
+    switch (c.group_by) {
+      case "symbol":
+        valid = /^[A-Za-z0-9_.!:&/-]{1,64}$/.test(key)
+          && (!c.include_symbols.length || c.include_symbols.includes(key)) && !c.exclude_symbols.includes(key);
+        break;
+      case "year":
+        valid = /^\d{4}$/.test(key);
+        break;
+      case "entry_comment":
+        valid = key === "untagged" || /^comment:[A-Za-z0-9_-]{43}$/.test(key);
+        break;
+      case "week": {
+        const date = new Date(`${key}T00:00:00.000Z`);
+        valid = date.getUTCDay() === 1 && date.toISOString().split("T")[0] === key;
+        break;
+      }
+      default:
+        valid = /^\d{4}-(0[1-9]|1[0-2])$/.test(key);
+    }
     if (!valid) throw new Error("invalid slice journal group key for grouping");
   }
   return record;

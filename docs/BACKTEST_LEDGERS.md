@@ -61,7 +61,8 @@ and MCP process. Changing the server environment requires a restart.
       "direction": "long",
       "entry_at": "2024-01-01T00:00:00.000Z",
       "exit_at": "2024-01-01T04:00:00.000Z",
-      "gross_return_bps": 10
+      "gross_return_bps": 10,
+      "entry_comment": "ORB"
     }
   ]
 }
@@ -72,6 +73,12 @@ Replace the illustrative source hash with the hash of your source artifact.
 It is importer-supplied metadata, not authenticated by this tool. Version 1 does
 not import private Python formats or Strategy Tester cash PnL automatically.
 Use an explicit producer-side normalization; never rename net PnL to gross.
+
+`entry_comment` is optional and accepts up to 128 characters or null. When
+normalizing a Strategy Tester export, copy the entry comment only when the
+producer can establish its identity. A reported entry label may be an order
+identifier. Keep the source hash and use null or omit the field when the comment
+is unavailable. Existing artifacts without this field keep their IDs.
 
 `gross_return_bps` must already include trade direction, but exclude all costs.
 Positive means favorable to the trade, including shorts. One bp is 0.01%, not
@@ -84,13 +91,24 @@ gross return at most 1,000,000bps. Trade IDs must be globally unique in a ledger
 
 Call with the returned `artifact_id` and an explicit `round_trip_cost_bps`.
 Optional fields: `include_symbols`, `exclude_symbols`, `direction` (`long` or
-`short`), `from`, `to`, and `group_by` (`none`, `symbol`, `year`, `month`).
+`short`), `from`, `to`, and `group_by` (`none`, `symbol`, `year`, `month`,
+`week`, `entry_comment`).
 Symbols match exactly, including any venue prefix. Unknown symbols and overlapping
 include/exclude lists are rejected rather than silently ignored.
 
 Dates are canonical UTC (`YYYY-MM-DDTHH:mm:ss.sssZ`), filtered by **exit** time:
-`from` inclusive, `to` exclusive. Year/month groups use the same UTC exit time.
+`from` inclusive, `to` exclusive. Year, month and week groups use the UTC exit time.
+Week keys are the Monday date for each observed exit week. Weeks without selected
+exits are omitted, and the first or last group may cover only part of a week.
+Weekly net sums describe realized trade outcomes in the selected slice.
 At most 500 groups are returned; narrow the date range if that limit is exceeded.
+
+Comment grouping preserves the exact nonempty comment. A composite comment such
+as `ORB / SAR` contributes once to that group. Null, omitted and empty comments
+share the `untagged` group. Each group has an `entry_comment` field and a stable
+`key`. Tagged keys use the SHA-256 of the JSON-encoded comment. Groups are
+ordered by the original comment in Unicode code-unit order for reproducibility. The optional
+exploration journal stores group keys and the requested split, when supplied.
 
 For each closed outcome, `net = gross_return_bps - round_trip_cost_bps`.
 `gross_profit_bps` is the sum of positive **net** outcomes, `gross_loss_bps` the
@@ -114,6 +132,30 @@ does not establish that filters were specified before inspecting outcomes.
 not prove source coverage or profitability. `low_sample` warns below 30 trades,
 not an independent-sample or significance threshold. No candidate is approved.
 Bps sums across trades/symbols are not a funded portfolio return.
+
+## Fixed IS/OOS Split
+
+Supply all three canonical UTC timestamps with `from < is_oos_split_at < to`.
+For example, set `from` to `2024-01-01T00:00:00.000Z`, `is_oos_split_at` to
+`2024-07-01T00:00:00.000Z`, and `to` to `2025-01-01T00:00:00.000Z`.
+The response includes `is_oos` alongside any requested grouping.
+
+- `in_sample` contains trades with entry and exit inside `[from, split)`.
+- `out_of_sample` contains trades with entry and exit inside `[split, to)`.
+- `spanning_split` includes trades entered during IS that exit at or after the
+  split and before `to`. An exit exactly at the split belongs here when the entry
+  was in IS.
+- `carry_in` includes selected exits from trades opened before `from`, even if
+  those trades also span the split. These four populations partition `overall`.
+- `carry_out_records` counts trades matching the symbol and direction filters
+  that entered before `to` and exited at or after `to`. Their exit outcomes are
+  outside the selected population.
+
+Each split population uses the same per-trade gross-bps input and flat
+round-trip cost. The tool computes descriptive PF, win rate and net bps on the
+supplied ledger. It does not optimize parameters, carry forward a funded
+account or compound equity. Predeclaring the dates and verifying the underlying
+price history and calculation provenance remain the caller's responsibility.
 
 ## Same-Ledger Control Comparison
 
