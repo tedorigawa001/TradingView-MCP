@@ -1047,6 +1047,78 @@ test("getStrategyReport is read-only and refuses stale reports", async () => {
   assert.ok(!expr.includes("createStudy") && !expr.includes("removeEntity"), "must not touch the chart");
 });
 
+test("getStrategyReport with studyId reads only the specified pane and study", async () => {
+  const cdp = fakeCdp({});
+  const tv = new TradingView(cdp);
+  assert.throws(() => tv.getStrategyReport({ studyId: "target" }), /requires chart_index/);
+  assert.throws(() => tv.getStrategyReport({ chartIndex: 1, studyId: "target", expectedStudyId: "target" }),
+    /cannot be combined/);
+  assert.throws(() => tv.getStrategyReport({ chartIndex: 1, studyId: "target", requireReplayAlignment: true }),
+    /cannot be combined/);
+  assert.equal(cdp.calls.length, 0);
+
+  await tv.getStrategyReport({ chartIndex: 1, studyId: "target", tradesLimit: 1 });
+  const raw = {
+    performance: {
+      all: { netProfit: 200, profitFactor: 2, percentProfitable: 0.6, commissionPaid: 12, avgBarsInTrade: 7 },
+      maxStrategyDrawDown: 40, sharpeRatio: 1.2, sortinoRatio: 1.5,
+    },
+  };
+  const target = { id: () => "target", reportData: () => raw, metaInfo: () => ({ description: "Target" }) };
+  const other = { id: () => "other", reportData: () => assert.fail("read another strategy's report") };
+  const study = { isLoading: () => false };
+  const replay = { isReplayStarted: () => false };
+  let sources = [other, target];
+  let studies = [{ id: "other" }, { id: "target" }];
+  const chart = {
+    symbol: () => "OANDA:EURUSD",
+    resolution: () => "5",
+    chartModel: () => ({ dataSources: () => sources }),
+    getAllStudies: () => studies,
+    getStudyById: (id) => { assert.equal(id, "target"); return study; },
+  };
+  const api = {
+    chart: (index) => { assert.equal(index, 1); return chart; },
+    activeChart: () => assert.fail("read the active pane"),
+    backtestingStrategyApi: () => assert.fail("read the active report"),
+    replayApi: async () => replay,
+  };
+  const run = () => vm.runInNewContext(cdp.calls.at(-1), { window: { TradingViewApi: api } });
+  const report = await run();
+  assert.deepEqual({ ...report.target }, { chartIndex: 1, studyId: "target", symbol: "OANDA:EURUSD", resolution: "5" });
+  assert.equal(report.strategy, "Target");
+  for (const [key, value] of Object.entries({
+    netProfit: 200, profitFactor: 2, percentProfitable: 0.6, commissionPaid: 12, avgBarsInTrade: 7,
+    maxDrawdown: 40, sharpeRatio: 1.2, sortinoRatio: 1.5,
+  })) assert.equal(report.summary[key], value);
+  assert.equal("replayAlignment" in report, false);
+
+  for (const candidates of [[other], [target, { ...target }]]) {
+    sources = candidates;
+    await assert.rejects(run(), /strategy report source.*missing or ambiguous/);
+  }
+  sources = [other, target];
+  studies = [{ id: "other" }];
+  await assert.rejects(run(), /strategy study.*missing or ambiguous/);
+  studies = [{ id: "target" }];
+  study.isLoading = () => true;
+  await assert.rejects(run(), /not ready/);
+  study.isLoading = () => false;
+  replay.isReplayStarted = () => true;
+  await assert.rejects(run(), /Replay is active or unconfirmed/);
+  replay.isReplayStarted = () => false;
+  const replayApi = api.replayApi;
+  delete api.replayApi;
+  await assert.rejects(run(), /Replay is active or unconfirmed/);
+  api.replayApi = replayApi;
+
+  target.reportData = () => { sources = [other, { ...target }]; return raw; };
+  await assert.rejects(run(), /changed during the direct read/);
+  sources = [other, target];
+  target.reportData = () => { raw.performance.all.netProfit++; return raw; };
+  await assert.rejects(run(), /changed during the direct read/);
+});
+
 test("getStrategyReport reads compact trade rows and marks the live position open", async () => {
   const cdp = fakeCdp({});
   const tv = new TradingView(cdp);

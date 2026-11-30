@@ -419,6 +419,7 @@ export interface FixedPineSourceHashes {
 }
 
 export interface StrategyReport {
+  target?: { chartIndex: number; studyId: string; symbol: string; resolution: string };
   strategy: string | null;
   currency: string | null;
   initialCapital: number | null;
@@ -2653,15 +2654,79 @@ export class TradingView {
   }
 
   /**
-   * Backtest report of the strategy currently on the active chart (the
-   * Strategy Tester data): performance summary, date range, recent trades.
-   * Read-only — fails if no strategy is on the chart.
+   * Read the active Strategy Tester report or, with studyId and chartIndex,
+   * the report on a specific strategy source without activating its pane.
    */
-  getStrategyReport(options: StrategyReadBinding & { tradesLimit?: number } = {}): Promise<StrategyReport> {
-    const { tradesLimit = 20, chartIndex, expectedStudyId, requireReplayAlignment } = options;
+  getStrategyReport(options: StrategyReadBinding & { tradesLimit?: number; studyId?: string } = {}): Promise<StrategyReport> {
+    const { tradesLimit = 20, chartIndex, expectedStudyId, requireReplayAlignment, studyId } = options;
+    if (studyId !== undefined) {
+      if (typeof studyId !== "string" || !/^[\w.-]{1,128}$/.test(studyId)) throw new Error("invalid strategy study id");
+      if (chartIndex === undefined) throw new Error("study_id requires chart_index");
+      if (expectedStudyId !== undefined || requireReplayAlignment) {
+        throw new Error("study_id cannot be combined with expected_study_id or require_replay_alignment");
+      }
+    }
     assertStrategyReadBinding(options);
     if (!Number.isInteger(tradesLimit) || tradesLimit < 1 || tradesLimit > 500) {
       throw new Error(`tradesLimit must be an integer between 1 and 500, got ${tradesLimit}`);
+    }
+    if (studyId !== undefined) {
+      return this.cdp.evaluate<StrategyReport>(`
+        (async () => {
+          const api = window.TradingViewApi;
+          const chartIndex = ${chartIndex};
+          const studyId = ${JSON.stringify(studyId)};
+          const replay = typeof api.replayApi === "function" ? await api.replayApi() : null;
+          ${REPLAY_CLOCK_SNIPPET}
+          const assertOutsideReplay = () => {
+            if (unwrapReplay(replay?.isReplayStarted?.()) !== false) {
+              throw new Error("Replay is active or unconfirmed; use the Replay-aligned report path");
+            }
+          };
+          assertOutsideReplay();
+          const chart = api.chart?.(chartIndex);
+          if (!chart) throw new Error("requested strategy chart is unavailable");
+          const symbol = chart.symbol();
+          const resolution = chart.resolution();
+          if (typeof symbol !== "string" || !symbol || typeof resolution !== "string" || !resolution) {
+            throw new Error("requested strategy chart identity is unavailable");
+          }
+          ${BACKTESTING_API_SNIPPET}
+          ${FORMAT_REPORT_SNIPPET}
+          const readSource = () => {
+            const studies = chart.getAllStudies?.();
+            if (!Array.isArray(studies) || studies.filter((study) => study?.id === studyId).length !== 1) {
+              throw new Error("requested strategy study is missing or ambiguous on the pane");
+            }
+            const sources = chart.chartModel?.()?.dataSources?.();
+            const matches = Array.isArray(sources) ? sources.filter((source) => strategyStudyId(source) === studyId) : [];
+            if (matches.length !== 1 || typeof matches[0].reportData !== "function") {
+              throw new Error("requested strategy report source is missing or ambiguous on the pane");
+            }
+            if (chart.getStudyById?.(studyId)?.isLoading?.() !== false) {
+              throw new Error("requested strategy report is not ready");
+            }
+            return matches[0];
+          };
+          const source = readSource();
+          const readReport = (raw) => formatReport({
+            activeStrategy: { value: () => source },
+            activeStrategyReportData: { value: () => raw },
+            activeStrategyMetaInfo: { value: () => source.metaInfo?.() },
+          }, ${tradesLimit});
+          const raw = source.reportData();
+          const report = readReport(raw);
+          if (!report) throw new Error("no strategy report available for the requested study");
+          const fingerprint = JSON.stringify(report);
+          const current = source.reportData();
+          if (api.chart(chartIndex) !== chart || chart.symbol() !== symbol || chart.resolution() !== resolution ||
+              current !== raw || JSON.stringify(readReport(current)) !== fingerprint || readSource() !== source) {
+            throw new Error("strategy report changed during the direct read");
+          }
+          assertOutsideReplay();
+          return { ...report, target: { chartIndex, studyId, symbol, resolution } };
+        })()
+      `);
     }
     return this.cdp.evaluate<StrategyReport>(`
       (async () => {

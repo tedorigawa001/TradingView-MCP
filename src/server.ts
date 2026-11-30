@@ -5607,14 +5607,17 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     "get_strategy_report",
     {
       description:
-        "Read the backtest report (Strategy Tester) of the strategy currently on the " +
-        "active TradingView chart: net profit, win rate, profit factor, drawdown, Sharpe/" +
+        "Read the active Strategy Tester report, or specify chart_index and study_id to read " +
+        "a specific strategy without activating its pane. Returns net profit, win rate, profit factor, drawdown, Sharpe/" +
         "Sortino, and the most recent trades with entry/exit details. A live position is " +
         "the last trade with status 'open' and no exit. Percent-style " +
         "fields are fractions (0.33 = 33%). Fails if no strategy is on the chart — use " +
         "run_backtest to test a saved strategy without leaving it on the chart.",
       inputSchema: {
-        chart_index: z.number().int().nonnegative().optional().describe("Require this chart index to be active"),
+        chart_index: z.number().int().nonnegative().optional()
+          .describe("Pane to read with study_id. Without study_id, requires this pane to be active"),
+        study_id: z.string().regex(/^[\w.-]{1,128}$/).optional()
+          .describe("Read this study directly outside Replay. Requires chart_index and excludes expected_study_id and require_replay_alignment"),
         expected_study_id: z.string().regex(/^[\w.-]{1,128}$/).optional()
           .describe("Require the active Strategy Tester report to belong to this study"),
         require_replay_alignment: z.literal(true).optional()
@@ -5628,12 +5631,19 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           .describe("Max most-recent trades to include. Default: 20"),
       },
     },
-    async ({ trades_limit, chart_index, expected_study_id, require_replay_alignment }) =>
+    async ({ trades_limit, chart_index, study_id, expected_study_id, require_replay_alignment }) =>
       chartOperations.run(async () => {
         try {
+          if (study_id !== undefined) {
+            if (chart_index === undefined) throw new Error("study_id requires chart_index");
+            if (expected_study_id !== undefined || require_replay_alignment) {
+              throw new Error("study_id cannot be combined with expected_study_id or require_replay_alignment");
+            }
+          }
           return jsonResult(await tv.getStrategyReport({
             tradesLimit: trades_limit ?? 20,
             ...(chart_index === undefined ? {} : { chartIndex: chart_index }),
+            ...(study_id === undefined ? {} : { studyId: study_id }),
             ...(expected_study_id === undefined ? {} : { expectedStudyId: expected_study_id }),
             ...(require_replay_alignment ? { requireReplayAlignment: true } : {}),
           }));

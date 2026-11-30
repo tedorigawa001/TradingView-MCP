@@ -5868,6 +5868,25 @@ test("get_strategy_report and run_backtest expose the strategy tester", async ()
   });
 });
 
+test("get_strategy_report routes study_id to a specific pane and rejects mixed report modes", async () => {
+  const calls = [];
+  const client = await connectedClient(makeDeps({ tv: {
+    getStrategyReport: async (options) => { calls.push(options); return { options }; },
+  } }));
+  const call = args => client.callTool({ name: "get_strategy_report", arguments: args });
+  for (const args of [
+    { study_id: "target" },
+    { chart_index: 1, study_id: "target", expected_study_id: "target" },
+    { chart_index: 1, study_id: "target", require_replay_alignment: true },
+  ]) assert.equal((await call(args)).isError, true);
+  assert.deepEqual(calls, []);
+
+  const result = await call({ chart_index: 1, study_id: "target", trades_limit: 3 });
+  const options = { chartIndex: 1, studyId: "target", tradesLimit: 3 };
+  assert.deepEqual(JSON.parse(result.content[0].text).options, options);
+  assert.deepEqual(calls, [options]);
+});
+
 test("get_strategy_trade_ledger exposes stable bounded pages", async () => {
   const client = await connectedClient(makeDeps());
   const ledgerId = `sha256:${"a".repeat(64)}`;
