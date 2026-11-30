@@ -11170,7 +11170,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "Change one TradingView chart to a different symbol, e.g. 'BTCUSD', " +
         "'OANDA:EURUSD', 'NASDAQ:AAPL'. A symbol without an exchange prefix takes the exchange TradingView " +
         "resolves it to, and the result reports that resolved symbol. chart_index selects a pane in multi-chart " +
-        "layouts; the active chart is used by default. The target pane is read back and failures are rolled back.",
+        "layouts; the active chart is used by default. Waits for the target main series to load before returning.",
       inputSchema: {
         symbol: z
           .string()
@@ -11178,17 +11178,22 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           .describe("Symbol to display, optionally exchange-prefixed; with a prefix it must resolve exactly"),
         chart_index: z.number().int().min(0).optional()
           .describe("Chart index in a multi-chart layout. Default: active chart"),
+        wait_for_data: z.boolean().optional()
+          .describe("Wait for verified native main-series data. Default: true. False verifies display only."),
       },
     },
-    async ({ symbol, chart_index }) =>
+    async ({ symbol, chart_index, wait_for_data }) =>
       chartOperations.run(async () => {
         try {
           const context = await tv.getChartContext();
           const selectedIndex = chart_index ?? context.activeChartIndex;
           if (selectedIndex === null) throw new Error("no active chart; provide chart_index explicitly");
           // A change the user asks for, not a research binding: an unprefixed symbol may resolve to any exchange.
-          const result = await changeChartState(tv, selectedIndex, { symbol }, { exchangeOptional: true });
-          return jsonResult({ ...result.current, changed: result.changed, bars: result.bars, transaction: result });
+          const result = await changeChartState(tv, selectedIndex, { symbol }, {
+            exchangeOptional: true, verifyCurrent: true, waitForData: wait_for_data,
+          });
+          return jsonResult({ ...result.current, changed: result.changed, bars: result.bars,
+            dataReady: result.dataReady, transaction: result });
         } catch (err) {
           return errorResult(err);
         }
@@ -11201,21 +11206,26 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       description:
         "Change one TradingView chart's timeframe. Examples: '1', '5', '15', '60', " +
         "'240' (minutes), '1D', '1W', '1M'. chart_index selects a pane in multi-chart " +
-        "layouts; the target pane is read back and failures are rolled back.",
+        "layouts; waits for the target main series to load before returning.",
       inputSchema: {
         resolution: z.string().min(1).describe("Timeframe/resolution string"),
         chart_index: z.number().int().min(0).optional()
           .describe("Chart index in a multi-chart layout. Default: active chart"),
+        wait_for_data: z.boolean().optional()
+          .describe("Wait for verified native main-series data. Default: true. False verifies display only."),
       },
     },
-    async ({ resolution, chart_index }) =>
+    async ({ resolution, chart_index, wait_for_data }) =>
       chartOperations.run(async () => {
         try {
           const context = await tv.getChartContext();
           const selectedIndex = chart_index ?? context.activeChartIndex;
           if (selectedIndex === null) throw new Error("no active chart; provide chart_index explicitly");
-          const result = await changeChartState(tv, selectedIndex, { resolution });
-          return jsonResult({ ...result.current, changed: result.changed, bars: result.bars, transaction: result });
+          const result = await changeChartState(tv, selectedIndex, { resolution }, {
+            verifyCurrent: true, waitForData: wait_for_data,
+          });
+          return jsonResult({ ...result.current, changed: result.changed, bars: result.bars,
+            dataReady: result.dataReady, transaction: result });
         } catch (err) {
           return errorResult(err);
         }

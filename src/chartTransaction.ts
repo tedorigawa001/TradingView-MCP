@@ -1,7 +1,8 @@
-import type { ChartInfo, TradingView } from "./tradingview.js";
+import { ChartSwitchError, type ChartInfo, type TradingView } from "./tradingview.js";
 
 type ChartStateApi = Pick<TradingView, "getChartContext" | "setSymbol" | "setResolution">;
 type ChartReadApi = Pick<TradingView, "getChartContext">;
+type SwitchResult = Awaited<ReturnType<TradingView["setSymbol"]>>;
 type ChartTarget = { symbol?: string; resolution?: string };
 /**
  * `exchangeOptional` lets a requested symbol without an exchange prefix ("EURUSD") stand for a listing of that ticker
@@ -9,7 +10,7 @@ type ChartTarget = { symbol?: string; resolution?: string };
  * Only a change the user asks for takes it. Research evidence is bound to the exact symbol it names, so every other
  * caller leaves it unset, and a requested symbol that names its exchange is matched exactly either way.
  */
-type ChartTargetOptions = { resolutionFirst?: boolean; exchangeOptional?: boolean };
+type ChartTargetOptions = { resolutionFirst?: boolean; exchangeOptional?: boolean; waitForData?: boolean; verifyCurrent?: boolean };
 
 const normalizeResolution = (value: string) => {
   const upper = value.trim().toUpperCase();
@@ -51,13 +52,24 @@ export async function assertChartState(
   expected: { symbol: string; resolution: string },
 ): Promise<ChartInfo> {
   const chart = await readChartState(api, chartIndex);
+  assertChartMatches(chart, expected);
+  return chart;
+}
+
+function assertChartMatches(chart: ChartInfo, expected: { symbol: string; resolution: string }): void {
   if (!sameSymbol(chart.symbol, expected.symbol)) {
-    throw new Error(`chart ${chartIndex} symbol ${chart.symbol} does not match expected ${expected.symbol}`);
+    throw new Error(`chart ${chart.index} symbol ${chart.symbol} does not match expected ${expected.symbol}`);
   }
   if (!sameResolution(chart.resolution, expected.resolution)) {
-    throw new Error(`chart ${chartIndex} timeframe ${chart.resolution} does not match expected ${expected.resolution}`);
+    throw new Error(`chart ${chart.index} timeframe ${chart.resolution} does not match expected ${expected.resolution}`);
   }
-  return chart;
+}
+
+function assertReadyBinding(result: SwitchResult | null, chart: ChartInfo): void {
+  if (result?.dataReady === true &&
+      (!sameSymbol(result.symbol, chart.symbol) || !sameResolution(result.resolution, chart.resolution))) {
+    throw new ChartSwitchError(`chart ${chart.index} data readiness no longer matches the pane during readback`, false);
+  }
 }
 
 async function applyChartTarget(
@@ -66,20 +78,29 @@ async function applyChartTarget(
   target: { symbol: string; resolution: string },
   options: ChartTargetOptions = {},
 ) {
-  const operations: Array<{ kind: "symbol" | "timeframe"; result: unknown }> = [];
+  const operations: Array<{ kind: "symbol" | "timeframe"; result: SwitchResult }> = [];
+  const switchOptions = options.waitForData === false ? { waitForData: false } : undefined;
   const exchangeOptional = options.exchangeOptional === true;
   let current = await readChartState(api, chartIndex);
   let symbol = target.symbol;
   const setResolution = async () => {
     if (!sameResolution(current.resolution, target.resolution)) {
-      operations.push({ kind: "timeframe", result: await api.setResolution(target.resolution, chartIndex) });
+      const result = switchOptions
+        ? await api.setResolution(target.resolution, chartIndex, switchOptions)
+        : await api.setResolution(target.resolution, chartIndex);
+      operations.push({ kind: "timeframe", result });
       current = await readChartState(api, chartIndex);
+      assertReadyBinding(result, current);
     }
   };
   const setSymbol = async () => {
     if (!symbolSatisfies(current.symbol, symbol, exchangeOptional)) {
-      operations.push({ kind: "symbol", result: await api.setSymbol(symbol, chartIndex) });
+      const result = switchOptions
+        ? await api.setSymbol(symbol, chartIndex, switchOptions)
+        : await api.setSymbol(symbol, chartIndex);
+      operations.push({ kind: "symbol", result });
       current = await readChartState(api, chartIndex);
+      assertReadyBinding(result, current);
       if (!symbolSatisfies(current.symbol, symbol, exchangeOptional)) {
         throw new Error(`chart ${chartIndex} symbol change did not verify: requested ${symbol}, chart shows ${current.symbol}`);
       }
@@ -89,8 +110,16 @@ async function applyChartTarget(
   };
   if (options.resolutionFirst) { await setResolution(); await setSymbol(); }
   else { await setSymbol(); await setResolution(); }
-  const verified = await assertChartState(api, chartIndex, { symbol, resolution: target.resolution });
-  return { operations, verified };
+  const checkedCurrent = operations.length === 0 && options.verifyCurrent && !switchOptions
+    ? await api.setResolution(current.resolution, chartIndex, {
+      verifyOnly: { symbol: current.symbol, resolution: current.resolution },
+    })
+    : null;
+  const lastResult = operations.at(-1)?.result ?? checkedCurrent;
+  const verified = await readChartState(api, chartIndex);
+  assertReadyBinding(lastResult, verified);
+  assertChartMatches(verified, { symbol, resolution: target.resolution });
+  return { operations, verified, lastResult };
 }
 
 export async function restoreChartState(
@@ -114,19 +143,17 @@ export async function changeChartState(
   };
   try {
     const applied = await applyChartTarget(api, chartIndex, requested, options);
-    const lastResult = applied.operations.at(-1)?.result;
-    const bars = lastResult && typeof lastResult === "object" && !Array.isArray(lastResult) &&
-      typeof (lastResult as { bars?: unknown }).bars === "number"
-      ? (lastResult as { bars: number }).bars
-      : null;
+    const { lastResult } = applied;
     return {
       original: { symbol: original.symbol, resolution: original.resolution },
       current: { symbol: applied.verified.symbol, resolution: applied.verified.resolution },
       changed: applied.operations.length > 0,
-      bars,
+      bars: typeof lastResult?.bars === "number" ? lastResult.bars : null,
+      dataReady: options.waitForData === false ? false : lastResult?.dataReady ?? null,
       operations: applied.operations,
     };
   } catch (err) {
+    if (err instanceof ChartSwitchError && !err.rollbackVerified) throw err;
     try {
       await restoreChartState(api, chartIndex, original);
     } catch (restoreErr) {
@@ -156,10 +183,14 @@ export async function withTemporaryChartState<T>(
   } catch (err) {
     operationError = err;
   } finally {
-    try {
-      await restoreChartState(api, chartIndex, original);
-    } catch (err) {
-      restoreError = err;
+    if (operationError instanceof ChartSwitchError && !operationError.rollbackVerified) {
+      restoreError = operationError;
+    } else {
+      try {
+        await restoreChartState(api, chartIndex, original);
+      } catch (err) {
+        restoreError = err;
+      }
     }
   }
   return {

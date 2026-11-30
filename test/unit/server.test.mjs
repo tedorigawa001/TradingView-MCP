@@ -10447,6 +10447,35 @@ test("set_symbol takes a symbol without its exchange and refuses one resolved to
   assert.equal(charts[0].symbol, "OANDA:EURUSD");
 });
 
+test("chart setters expose verified readiness by default and an explicit display-only result", async () => {
+  const chart = { index: 1, symbol: "OANDA:EURUSD", resolution: "60", studies: [] };
+  const calls = [];
+  const typed = (options) => options?.waitForData === false ? { dataReady: false, bars: null } : { dataReady: true, bars: 14 };
+  const client = await connectedClient(makeDeps({ tv: {
+    getChartContext: async () => ({ layoutName: "fixture", activeChartIndex: 1, chartsCount: 2, charts: [chart] }),
+    setSymbol: async (symbol, index, options) => {
+      calls.push([index, options]);
+      chart.symbol = symbol;
+      return { ...chart, changed: true, ...typed(options) };
+    },
+    setResolution: async (resolution, index, options) => {
+      calls.push([index, options]);
+      return { ...chart, resolution, changed: false, ...typed(options) };
+    },
+  } }));
+  const symbol = await client.callTool({ name: "set_symbol",
+    arguments: { symbol: "OANDA:GBPUSD", wait_for_data: false } });
+  assert.deepEqual(JSON.parse(symbol.content[0].text).dataReady, false);
+  assert.equal(JSON.parse(symbol.content[0].text).bars, null);
+  const current = await client.callTool({ name: "set_timeframe", arguments: { resolution: "60" } });
+  const result = JSON.parse(current.content[0].text);
+  assert.deepEqual([result.changed, result.bars, result.dataReady], [false, 14, true]);
+  assert.deepEqual(calls, [
+    [1, { waitForData: false }],
+    [1, { verifyOnly: { symbol: "OANDA:GBPUSD", resolution: "60" } }],
+  ]);
+});
+
 test("dependency failures come back as isError results, not crashes", async () => {
   const client = await connectedClient(
     makeDeps({

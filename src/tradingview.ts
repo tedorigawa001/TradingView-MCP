@@ -22,6 +22,26 @@ export interface ChartContext {
   charts: ChartInfo[];
 }
 
+interface ChartSwitchOptions {
+  waitForData?: boolean;
+  verifyOnly?: { symbol: string; resolution: string };
+}
+
+interface ChartSwitchResult {
+  symbol: string;
+  resolution: string;
+  changed: boolean;
+  bars: number | null;
+  dataReady: boolean;
+  note?: string;
+}
+
+export class ChartSwitchError extends Error {
+  constructor(message: string, readonly rollbackVerified: boolean) {
+    super(message);
+  }
+}
+
 export interface ExecutionQuote {
   chartIndex: number;
   symbol: string;
@@ -3713,202 +3733,215 @@ export class TradingView {
     `);
   }
 
-  /**
-   * Change one chart's symbol (e.g. "OANDA:EURUSD", "BTCUSD").
-   * Rejects if the change does not take effect (e.g. invalid symbol) rather
-   * than silently returning the old state.
-   */
-  setSymbol(symbol: string, chartIndex?: number): Promise<{
-    symbol: string;
-    resolution: string;
-    changed: boolean;
-    bars: number | null;
-    note?: string;
-  }> {
-    if (typeof symbol !== "string" || symbol.trim() === "") {
-      throw new Error("symbol must be a non-empty string");
-    }
-    assertChartIndex(chartIndex);
-    const chartExpr =
-      chartIndex === undefined ? "window.TradingViewApi.activeChart()" : `window.TradingViewApi.chart(${chartIndex})`;
-    return this.cdp.evaluate(`
-      new Promise((resolve, reject) => {
-        const requested = ${JSON.stringify(symbol)};
-        const chart = ${chartExpr};
-        const before = chart.symbol();
-        const state = () => ({ symbol: chart.symbol(), resolution: chart.resolution() });
-        // "EURUSD" resolves to e.g. "OANDA:EURUSD", so match with or without prefix
-        const matches = (actual) => {
-          const a = String(actual).toUpperCase();
-          const r = requested.trim().toUpperCase();
-          return a === r || a.endsWith(":" + r);
-        };
-        const barCount = () => {
-          try { return chart.chartModel().mainSeries().bars()._items.length; }
-          catch (e) { return null; }
-        };
-        // On failure the chart must not be left on a broken symbol: roll it
-        // back to the previous one before rejecting, and report the outcome.
-        const fail = (message) => {
-          if (state().symbol === before) {
-            reject(new Error(message));
-            return;
-          }
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            clearTimeout(rt);
-            const restored = state().symbol === before;
-            reject(new Error(message + (restored
-              ? " — the chart was restored to " + before
-              : " — WARNING: the chart could not be restored and may show " + state().symbol)));
-          };
-          const rt = setTimeout(finish, 8000);
-          try { chart.setSymbol(before, finish); } catch (e) { finish(); }
-        };
-        let settled = false;
-        const deadline = Date.now() + 8000;
-        let retry = null;
-        // Used on BOTH paths: even a fired callback is only trusted if the
-        // chart shows the requested symbol AND actually has data.
-        const settle = (viaCallback) => {
-          if (settled) return;
-          const s = state();
-          if (!matches(s.symbol)) {
-            settled = true;
-            clearTimeout(timer);
-            if (retry !== null) clearTimeout(retry);
-            fail("symbol change to " + requested + " did not take effect" +
-              (viaCallback ? " (callback fired but chart shows " + s.symbol + ")" : " within 8s (chart still shows " + s.symbol + ")") +
-              " — the symbol may be invalid");
-            return;
-          }
-          const bars = barCount();
-          if (bars === 0) {
-            if (Date.now() < deadline) {
-              if (retry === null) retry = setTimeout(() => { retry = null; settle(viaCallback); }, 100);
-              return;
-            }
-            settled = true;
-            clearTimeout(timer);
-            fail("symbol was set to " + s.symbol + " but no data loaded (0 bars) — likely an invalid symbol");
-            return;
-          }
-          settled = true;
-          clearTimeout(timer);
-          if (retry !== null) clearTimeout(retry);
-          const result = { ...s, changed: s.symbol !== before, bars };
-          if (!viaCallback) result.note = "data-ready callback did not fire within 8s";
-          resolve(result);
-        };
-        const timer = setTimeout(() => settle(false), 8000);
-        try {
-          chart.setSymbol(requested, () => settle(true));
-        } catch (e) {
-          settled = true;
-          clearTimeout(timer);
-          reject(e);
-        }
-      })
-    `);
+  /** Change the selected pane's symbol and verify its newly loaded native data. */
+  setSymbol(symbol: string, chartIndex?: number, options: ChartSwitchOptions = {}): Promise<ChartSwitchResult> {
+    if (typeof symbol !== "string" || symbol.trim() === "") throw new Error("symbol must be a non-empty string");
+    return this.switchChartSeries("symbol", symbol, chartIndex, options);
   }
 
-  /**
-   * Change the active chart's timeframe (e.g. "1", "15", "60", "240", "1D", "1W").
-   * Rejects if the change does not take effect rather than silently returning
-   * the old state.
-   */
-  setResolution(resolution: string, chartIndex?: number): Promise<{
-    symbol: string;
-    resolution: string;
-    changed: boolean;
-    bars: number | null;
-    note?: string;
-  }> {
+  /** Change the selected pane's timeframe and verify its newly loaded native data. */
+  setResolution(resolution: string, chartIndex?: number, options: ChartSwitchOptions = {}): Promise<ChartSwitchResult> {
     if (typeof resolution !== "string" || !/^[0-9]*[SDWM]?$/i.test(resolution) || resolution === "") {
       throw new Error(`resolution must look like "15", "240", "1D", "1W" — got ${JSON.stringify(resolution)}`);
     }
+    return this.switchChartSeries("resolution", resolution, chartIndex, options);
+  }
+
+  private switchChartSeries(
+    field: "symbol" | "resolution", requested: string, chartIndex: number | undefined, options: ChartSwitchOptions,
+  ): Promise<ChartSwitchResult> {
     assertChartIndex(chartIndex);
-    const chartExpr =
-      chartIndex === undefined ? "window.TradingViewApi.activeChart()" : `window.TradingViewApi.chart(${chartIndex})`;
-    return this.cdp.evaluate(`
-      new Promise((resolve, reject) => {
-        const requested = ${JSON.stringify(resolution)};
+    const chartExpr = chartIndex === undefined
+      ? "window.TradingViewApi.activeChart()" : `window.TradingViewApi.chart(${chartIndex})`;
+    return this.cdp.evaluate<ChartSwitchResult | { failure: string; rollbackVerified: boolean }>(`
+      (async () => {
+        const api = window.TradingViewApi;
         const chart = ${chartExpr};
-        const before = chart.resolution();
+        const index = ${chartIndex ?? "api.activeChartIndex()"};
+        const field = ${JSON.stringify(field)};
+        const requested = ${JSON.stringify(requested)}.trim();
+        const waitForData = ${options.waitForData !== false};
+        const verifyOnly = ${JSON.stringify(options.verifyOnly ?? null)};
+        const method = field === "symbol" ? "setSymbol" : "setResolution";
+        const layout = api.layoutName?.();
         const state = () => ({ symbol: chart.symbol(), resolution: chart.resolution() });
-        // Normalize "D"/"1D", "W"/"1W", "M"/"1M", "S"/"1S" before comparing
-        const normalize = (r) => {
-          const u = String(r).toUpperCase();
-          return /^[SDWM]$/.test(u) ? "1" + u : u;
+        const before = state();
+        const upper = (s) => s.toUpperCase();
+        const resolution = (s) => /^[SDWM]$/.test(upper(s)) ? "1" + upper(s) : upper(s);
+        const equals = (key, a, b) => key === "symbol" ? upper(a) === upper(b) : resolution(a) === resolution(b);
+        const unchanged = field === "symbol" ? "resolution" : "symbol";
+        const matches = (current, target, exact) => {
+          if (equals(field, current[field], target)) return true;
+          if (exact || field !== "symbol" || target.includes(":")) return false;
+          const ticker = /^[A-Z0-9_]+:(.+)$/i.exec(current.symbol)?.[1];
+          return ticker !== undefined && equals(field, ticker, target);
         };
-        const matches = (actual) => normalize(actual) === normalize(requested);
-        const barCount = () => {
-          try { return chart.chartModel().mainSeries().bars()._items.length; }
-          catch (e) { return null; }
-        };
-        // Roll the chart back to the previous timeframe before rejecting.
-        const fail = (message) => {
-          if (state().resolution === before) {
-            reject(new Error(message));
-            return;
+        const verifyPane = () => {
+          if (!Number.isInteger(index) || window.TradingViewApi !== api || api.chart(index) !== chart ||
+              api.layoutName?.() !== layout) throw new Error("target chart pane or layout changed");
+          if (!equals(unchanged, state()[unchanged], before[unchanged])) {
+            throw new Error("the chart's other setting changed during the switch");
           }
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            clearTimeout(rt);
-            const restored = state().resolution === before;
-            reject(new Error(message + (restored
-              ? " — the chart was restored to " + before
-              : " — WARNING: the chart could not be restored and may show " + state().resolution)));
+        };
+        // The desktop series source owns both the bar store and the feed's turnaround.
+        const readNative = (series, source) => {
+          if (!source || typeof source._instanceId !== "string" || !source._instanceId ||
+              typeof source.turnaround !== "function") return null;
+          const turnaround = source.turnaround();
+          if (typeof turnaround !== "string" || !turnaround) return null;
+          const store = series.bars?.();
+          if (!store || store !== source.data?.()?.bars?.()) return null;
+          const count = store.size?.();
+          return {
+            generation: JSON.stringify([source._instanceId, turnaround]),
+            store,
+            symbol: series.symbolInfo?.()?.full_name,
+            resolution: source._resolution,
+            interval: series.interval?.(),
+            completed: series.isCompleted?.() === true && series.isLoading?.() === false,
+            bars: Number.isSafeInteger(count) && count >= 0 ? count : null,
           };
-          const rt = setTimeout(finish, 8000);
-          try { chart.setResolution(before, finish); } catch (e) { finish(); }
         };
-        let settled = false;
-        const deadline = Date.now() + 8000;
-        let retry = null;
-        const settle = (viaCallback) => {
-          if (settled) return;
-          const s = state();
-          if (!matches(s.resolution)) {
-            settled = true;
-            clearTimeout(timer);
-            if (retry !== null) clearTimeout(retry);
-            fail("timeframe change to " + requested + " did not take effect" +
-              (viaCallback ? " (callback fired but chart shows " + s.resolution + ")" : " within 8s (chart still shows " + s.resolution + ")"));
-            return;
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const message = (error) => error?.message || String(error);
+        const attempt = async (target, exact, strict, write) => {
+          verifyPane();
+          const initial = state();
+          const needsWrite = !matches(initial, target, exact);
+          if (verifyOnly && (needsWrite || !equals("symbol", initial.symbol, verifyOnly.symbol) ||
+              !equals("resolution", initial.resolution, verifyOnly.resolution))) {
+            throw new Error("target chart changed before readiness verification");
           }
-          const bars = barCount();
-          if (bars === 0) {
-            if (Date.now() < deadline) {
-              if (retry === null) retry = setTimeout(() => { retry = null; settle(viaCallback); }, 100);
-              return;
+          if (!needsWrite && !strict) return { ...initial, bars: null, dataReady: false };
+          const deadline = performance.now() + 8000;
+          const series = strict ? chart.chartModel()?.mainSeries?.() : null;
+          const source = series?._seriesSource;
+          const native = () => {
+            if (!strict) return null;
+            if (chart.chartModel()?.mainSeries?.() !== series || series?._seriesSource !== source) {
+              throw new Error("target main series source changed");
             }
-            settled = true;
-            clearTimeout(timer);
-            fail("timeframe was set to " + s.resolution + " but no data loaded (0 bars)");
-            return;
+            return readNative(series, source);
+          };
+          const baseline = native()?.generation;
+          if (strict && !baseline) throw new Error("native series generation or bar store is unavailable");
+          const subscriptions = [];
+          const owner = {};
+          let cleared = null;
+          let completed = null;
+          let observing = true;
+          let failure = null;
+          const observe = (event, fn) => {
+            if (typeof event?.subscribe !== "function" || typeof event.unsubscribe !== "function") {
+              throw new Error("native series change notifications are unavailable");
+            }
+            const listen = () => {
+              if (!observing || !write.started) return;
+              try { fn(); } catch (error) { write.error = message(error); }
+            };
+            subscriptions.push([event, listen]);
+            event.subscribe(owner, listen);
+          };
+          try {
+            if (needsWrite) {
+              if (strict) {
+                const events = series.dataEvents?.();
+                observe(events?.cleared?.(), () => {
+                  const snapshot = native();
+                  if (snapshot && snapshot.generation !== baseline && snapshot.bars === 0) {
+                    cleared = snapshot;
+                    completed = null;
+                  }
+                });
+                observe(events?.completed?.(), () => {
+                  const snapshot = native();
+                  if (snapshot && snapshot.generation === cleared?.generation && snapshot.store === cleared.store) {
+                    completed = snapshot.bars > 0 ? snapshot : null;
+                  }
+                });
+              }
+              verifyPane();
+              if (performance.now() >= deadline) throw new Error("chart switch deadline reached before the write");
+              write.started = true;
+              let outcome;
+              try {
+                outcome = chart[method](target, { doNotActivateChart: true });
+              } catch (err) {
+                write.done = true;
+                throw err;
+              }
+              Promise.resolve(outcome).then(
+                value => { write.done = true; if (value === false) write.error = "TradingView declined the switch"; },
+                error => { write.done = true; write.error = message(error); },
+              );
+            }
+            while (performance.now() < deadline) {
+              verifyPane();
+              if (write.error) throw new Error(write.error);
+              const current = state();
+              if (matches(current, target, exact)) {
+                if (!strict) return { ...current, bars: null, dataReady: false };
+                const data = native();
+                if (data?.completed && data.bars > 0 && typeof data.symbol === "string" &&
+                    typeof data.resolution === "string" && typeof data.interval === "string" &&
+                    equals("symbol", current.symbol, data.symbol) &&
+                    equals("resolution", current.resolution, data.resolution) &&
+                    equals("resolution", current.resolution, data.interval) &&
+                    (!needsWrite || (write.done && data.generation === completed?.generation && data.store === completed.store))) {
+                  verifyPane();
+                  if (performance.now() >= deadline) break;
+                  const final = state();
+                  if (equals("symbol", current.symbol, final.symbol) && equals("resolution", current.resolution, final.resolution)) {
+                    return { ...final, bars: data.bars, dataReady: true };
+                  }
+                }
+              }
+              await wait(100);
+            }
+            if (!matches(state(), target, exact)) throw new Error("chart change did not take effect within 8s");
+            throw new Error("target main series data readiness could not be verified within 8s");
+          } catch (error) {
+            failure = error;
+            throw error;
+          } finally {
+            observing = false;
+            let cleanupError = null;
+            for (const [event, fn] of subscriptions) {
+              try { event.unsubscribe(owner, fn); } catch (error) { cleanupError ??= error; }
+            }
+            if (cleanupError) throw new Error((failure ? message(failure) + " — " : "") +
+              "native series observer cleanup failed: " + message(cleanupError));
           }
-          settled = true;
-          clearTimeout(timer);
-          if (retry !== null) clearTimeout(retry);
-          const result = { ...s, changed: s.resolution !== before, bars };
-          if (!viaCallback) result.note = "data-ready callback did not fire within 8s";
-          resolve(result);
         };
-        const timer = setTimeout(() => settle(false), 8000);
+        const write = { started: false, done: false, error: null };
         try {
-          chart.setResolution(requested, () => settle(true));
-        } catch (e) {
-          settled = true;
-          clearTimeout(timer);
-          reject(e);
+          const current = await attempt(requested, false, waitForData, write);
+          return { ...current, changed: !equals(field, current[field], before[field]) };
+        } catch (error) {
+          let rollbackVerified = false;
+          let rollbackError = null;
+          if (write.started) {
+            try {
+              await attempt(before[field], true, true, { started: false, done: false, error: null });
+              if (!write.done) throw new Error("the original write is still pending");
+              rollbackVerified = true;
+            } catch (err) {
+              rollbackError = message(err);
+            }
+          }
+          return {
+            failure: message(error) + (rollbackVerified ? " — the chart and its data were restored to " + before[field]
+              : rollbackError ? " — WARNING: chart restoration could not be verified (" + rollbackError + ")" : ""),
+            rollbackVerified,
+          };
         }
-      })
-    `);
+      })()
+    `).then(result => {
+      if ("failure" in result) throw new ChartSwitchError(result.failure, result.rollbackVerified);
+      return result;
+    }, error => {
+      throw new ChartSwitchError(error instanceof Error ? error.message : String(error), false);
+    });
   }
 
   /**

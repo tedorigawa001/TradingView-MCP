@@ -216,13 +216,15 @@ issue. Collection or restoration failures continue to fail as errors.
 
 | Tool | Description |
 |---|---|
-| `set_symbol` | Changes the selected pane's symbol; defaults to the active pane and rolls back on failure. A symbol without an exchange prefix takes the exchange TradingView resolves it to, and the result reports the resolved symbol |
-| `set_timeframe` | Changes the selected pane's timeframe with the same rollback behavior |
+| `set_symbol` | Changes the selected pane's symbol and waits for its native main series. Defaults to the active pane. An unprefixed symbol uses the exchange TradingView resolves. |
+| `set_timeframe` | Changes the selected pane's timeframe and waits for its native main series. |
 | `set_indicator_input` | Temporarily changes indicator or strategy inputs without saving them |
 | `get_replay_status` | Reads Bar Replay availability, state, and historical cursor time |
 | `start_chart_replay` | Verifies symbol/timeframe and starts Replay after dry-run and confirmation |
 | `step_chart_replay` | Advances a paused Replay by 1-100 bars and verifies time advancement |
 | `stop_chart_replay` | Stops Replay after dry-run and confirmation and returns to real time |
+
+Chart switches return `dataReady: true` after the requested pane and native series agree on the symbol and timeframe, the previous data has been cleared for the new series generation, and the completion notification for that generation arrives with a positive bar count. The final pane readback must still match the resolved exchange listing and timeframe. An already-selected target verifies the current series without writing. If readiness cannot be verified within eight seconds, the operation fails and attempts to restore the previous setting on the same pane, including its data. `wait_for_data: false` explicitly opts into display-only switching and returns `dataReady: false` with `bars: null`.
 
 **Data outside the chart**
 

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { assertChartState, changeChartState, withTemporaryChartState } from "../../build/chartTransaction.js";
+import { ChartSwitchError } from "../../build/tradingview.js";
 
 function fakeCharts() {
   const charts = [
@@ -71,6 +72,34 @@ test("withTemporaryChartState restores after operation failure and reports resto
   assert.equal(restoreFailed.value, "ok");
   assert.equal(restoreFailed.restored, false);
   assert.match(restoreFailed.restoreError.message, /restore failed/);
+});
+
+test("a temporary chart transaction cannot verify or retry restoration after the pane binding is lost", async () => {
+  const { charts, api } = fakeCharts();
+  let writes = 0;
+  const error = new ChartSwitchError("target chart pane changed", false);
+  api.setSymbol = async () => { writes++; charts[1].symbol = "OANDA:EURUSD"; throw error; };
+  const run = await withTemporaryChartState(api, 1, { symbol: "OANDA:EURUSD" }, async () => {
+    assert.fail("ran a dependent operation without series readiness");
+  });
+  assert.equal(run.operationError, error);
+  assert.equal(run.restoreError, error);
+  assert.equal(run.restored, false);
+  assert.equal(writes, 1);
+});
+
+test("an exchange-optional request cannot transfer readiness to a different listing during readback", async () => {
+  const { charts, api } = fakeCharts();
+  let writes = 0;
+  api.setSymbol = async (_symbol, index) => {
+    writes++;
+    charts[index].symbol = "FXCM:EURUSD";
+    return { symbol: "OANDA:EURUSD", resolution: "60", changed: true, bars: 100, dataReady: true };
+  };
+  await assert.rejects(changeChartState(api, 1, { symbol: "EURUSD" }, { exchangeOptional: true }),
+    /data readiness no longer matches/);
+  assert.equal(writes, 1);
+  assert.equal(charts[1].symbol, "FXCM:EURUSD");
 });
 
 // BACKLOG 102-21: TradingView resolves a symbol requested without its exchange to a default one.

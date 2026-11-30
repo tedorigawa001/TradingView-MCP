@@ -122,56 +122,197 @@ test("setSymbol targets an explicit chart index", async () => {
   assert.ok(cdp.calls[0].includes("window.TradingViewApi.chart(2)"));
 });
 
-test("setSymbol/setResolution never report a non-matching state as success", async () => {
-  const cdp = fakeCdp({});
-  const tv = new TradingView(cdp);
-  await tv.setSymbol("BTCUSD");
-  await tv.setResolution("240");
-  for (const expr of cdp.calls) {
-    assert.ok(expr.includes("clearTimeout(timer)"), "callback must cancel the timeout");
-    assert.ok(expr.includes("did not take effect"), "non-matching state must reject");
-    assert.ok(expr.includes("changed:") || expr.includes("changed "), "result must carry a changed flag");
-    // both the callback and the timeout path must go through the same check
-    assert.ok(expr.includes("settle(true)") && expr.includes("settle(false)"),
-      "callback and timeout must share the verifying settle path");
-    assert.ok(expr.includes("callback fired but chart shows"),
-      "a callback with a non-matching state must reject too");
+function chartSwitchFixture(mode = "ready") {
+  const original = { symbol: "OANDA:EURUSD", resolution: "60" };
+  let visible = { ...original };
+  let native = { ...original };
+  let turnaround = 0;
+  let loading = false;
+  let complete = true;
+  let count = 4;
+  let clock = 0;
+  let replaced = false;
+  const calls = [];
+  const tasks = [];
+  const schedule = (fn, delay) => {
+    const entry = { fn, at: clock + delay, cancelled: false };
+    tasks.push(entry);
+    return entry;
+  };
+  const delegate = () => {
+    const listeners = new Map();
+    return {
+      subscribe: (key, fn) => listeners.set(key, fn),
+      unsubscribe: (key) => listeners.delete(key),
+      fire: () => { for (const fn of listeners.values()) fn(); },
+      count: () => listeners.size,
+    };
+  };
+  const cleared = delegate();
+  const completed = delegate();
+  const events = { cleared: () => cleared, completed: () => completed };
+  const bars = { size: () => count, get _items() { return count === null ? undefined : Array(count).fill({ value: [1] }); } };
+  const source = {
+    _instanceId: "series-1",
+    turnaround: () => "run-" + turnaround,
+    get _resolution() { return native.resolution; },
+    data: () => ({ bars: () => bars }),
+  };
+  const series = {
+    _seriesSource: source, bars: () => bars, dataEvents: () => events,
+    interval: () => native.resolution, symbolInfo: () => ({ full_name: native.symbol }),
+    isCompleted: () => complete, isLoading: () => loading,
+  };
+  const model = { mainSeries: () => series };
+  const apply = (kind, requested, options) => {
+    calls.push([kind, requested]);
+    if (typeof options === "object") assert.equal(options.doNotActivateChart, true);
+    const dataReady = typeof options === "function" ? options : options.dataReady;
+    const rollback = requested === original[kind];
+    visible[kind] = kind === "symbol" && !requested.includes(":") ? "OANDA:" + requested.toUpperCase() : requested;
+    if (!rollback && mode === "wrong-symbol") visible.symbol = "OTHER:USDJPY";
+    turnaround++;
+    const latest = turnaround;
+    if (mode !== "no-callback") dataReady?.();
+    if (!rollback && mode === "replaced") {
+      replaced = true;
+      return Promise.resolve(true);
+    }
+    if (!rollback && (mode === "stale" || mode === "rollback-empty")) return Promise.resolve(true);
+    loading = true;
+    complete = false;
+    if (rollback || mode !== "no-clear") schedule(() => {
+      if (latest !== turnaround) return;
+      count = 0;
+      cleared.fire();
+    }, 200);
+    schedule(() => {
+      if (latest !== turnaround) return;
+      native = { ...visible };
+      if (!rollback && mode === "wrong-series") native[kind] = original[kind];
+      count = !rollback && mode === "unknown" ? null
+        : (!rollback && (mode === "empty" || mode === "completion-before-bars")) ||
+          (rollback && mode === "rollback-empty") ? 0 : 7;
+      loading = false;
+      complete = true;
+      completed.fire();
+    }, 400);
+    if (!rollback && mode === "completion-before-bars") schedule(() => {
+      if (latest === turnaround) count = 7;
+    }, 500);
+    return Promise.resolve(true);
+  };
+  const chart = {
+    symbol: () => visible.symbol, resolution: () => visible.resolution, chartModel: () => model,
+    setSymbol: (...args) => apply("symbol", ...args), setResolution: (...args) => apply("resolution", ...args),
+  };
+  const api = { chart: (index) => { assert.equal(index, 1); return replaced ? {} : chart; },
+    activeChart: () => chart, activeChartIndex: () => 1, layoutName: () => "workspace" };
+  if (mode === "current-loading") {
+    loading = true;
+    complete = false;
+    schedule(() => { loading = false; complete = true; count = 7; }, 400);
   }
-  // symbol matching must tolerate exchange prefixes the page adds
-  assert.ok(cdp.calls[0].includes('a.endsWith(":" + r)'));
-  // resolution matching must normalize D/1D, W/1W, M/1M
-  assert.ok(cdp.calls[1].includes('/^[SDWM]$/.test(u) ? "1" + u : u'));
+  const evaluate = async (expr) => {
+    let settled = false;
+    const outcome = Promise.resolve(vm.runInNewContext(expr, {
+      window: { TradingViewApi: api },
+      performance: { now: () => clock },
+      Date: { now: () => clock },
+      setTimeout: schedule,
+      clearTimeout: (task) => { if (task) task.cancelled = true; },
+    }));
+    outcome.then(() => { settled = true; }, () => { settled = true; });
+    for (let i = 0; i < 500 && !settled; i++) {
+      for (let n = 0; n < 10; n++) await Promise.resolve();
+      if (settled) break;
+      tasks.sort((a, b) => a.at - b.at);
+      const next = tasks.shift();
+      if (next && !next.cancelled) { clock = next.at; next.fn(); }
+    }
+    assert.equal(settled, true, "the switch must settle within the test clock");
+    return await outcome;
+  };
+  return { tv: new TradingView({ evaluate }), calls, clock: () => clock,
+    listeners: () => cleared.count() + completed.count(), display: () => ({ ...visible }) };
+}
+
+test("switch waits for the new native generation even when an early callback sees old positive bars", async () => {
+  for (const [method, target, field, resolved] of [
+    ["setSymbol", "GBPUSD", "symbol", "OANDA:GBPUSD"],
+    ["setResolution", "D", "resolution", "D"],
+  ]) {
+    const fx = chartSwitchFixture();
+    const out = await fx.tv[method](target, 1);
+    assert.equal(out[field], resolved);
+    assert.equal(out.changed, true);
+    assert.equal(out.bars, 7);
+    assert.equal(out.dataReady, true);
+    assert.ok(fx.clock() >= 400);
+    assert.equal(fx.listeners(), 0);
+  }
 });
 
-test("setSymbol/setResolution wait for a transient empty series, then reject if it remains empty", async () => {
-  const cdp = fakeCdp({});
-  const tv = new TradingView(cdp);
-  await tv.setSymbol("BTCUSD");
-  await tv.setResolution("240");
-  for (const expr of cdp.calls) {
-    assert.ok(expr.includes("no data loaded (0 bars)"), "zero bars must reject");
-    assert.ok(expr.includes("setTimeout(() => { retry = null; settle(viaCallback); }, 100)"), "zero bars must be retried before rejection");
-    assert.ok(expr.indexOf("const deadline = Date.now() + 8000") < expr.indexOf("const settle = (viaCallback)"), "retry state must share the settle closure");
-    assert.ok(expr.includes("bars"), "result must report the bar count");
+test("switch rejects and restores when the next native data is stale, empty, unreadable or unbound", async () => {
+  for (const mode of ["stale", "empty", "unknown", "wrong-series", "no-clear", "completion-before-bars"]) {
+    for (const [method, target, kind, original] of [
+      ["setSymbol", "GBPUSD", "symbol", "OANDA:EURUSD"],
+      ["setResolution", "15", "resolution", "60"],
+    ]) {
+      const fx = chartSwitchFixture(mode);
+      await assert.rejects(fx.tv[method](target, 1), err =>
+        /readiness could not be verified/.test(err.message) && err.rollbackVerified === true, mode);
+      assert.deepEqual(fx.calls, [[kind, target], [kind, original]], mode);
+      assert.deepEqual(fx.display(), { symbol: "OANDA:EURUSD", resolution: "60" }, mode);
+      assert.ok(fx.clock() >= 8400, mode);
+      assert.equal(fx.listeners(), 0, mode);
+    }
   }
 });
 
-test("setSymbol/setResolution roll the chart back before rejecting", async () => {
-  const cdp = fakeCdp({});
-  const tv = new TradingView(cdp);
-  await tv.setSymbol("BTCUSD");
-  await tv.setResolution("240");
-  const [symExpr, resExpr] = cdp.calls;
-  for (const expr of [symExpr, resExpr]) {
-    assert.ok(expr.includes("the chart was restored to"), "rollback success must be reported");
-    assert.ok(expr.includes("WARNING: the chart could not be restored"), "rollback failure must warn");
-    assert.ok(
-      expr.match(/fail\(/g).length >= 2,
-      "both failure branches must go through the rollback path",
-    );
-  }
-  assert.ok(symExpr.includes("chart.setSymbol(before, finish)"), "symbol rollback uses the previous symbol");
-  assert.ok(resExpr.includes("chart.setResolution(before, finish)"), "resolution rollback uses the previous timeframe");
+test("switch keeps 1440 minutes and 1D distinct and without the callback uses native completion", async () => {
+  const fx = chartSwitchFixture("no-callback");
+  assert.equal((await fx.tv.setResolution("1440", 1)).resolution, "1440");
+  const daily = await fx.tv.setResolution("D", 1);
+  assert.equal(daily.changed, true);
+  assert.equal(daily.dataReady, true);
+  assert.equal(daily.note, undefined);
+  const same = await fx.tv.setResolution("1D", 1);
+  assert.equal(same.changed, false);
+  assert.equal(same.dataReady, true);
+  assert.deepEqual(fx.calls, [["resolution", "1440"], ["resolution", "D"]]);
+});
+
+test("switch verifies a current loading pane without writing and offers display-only opt-out", async () => {
+  const loading = chartSwitchFixture("current-loading");
+  const ready = await loading.tv.setResolution("60", 1);
+  assert.equal(ready.changed, false);
+  assert.equal(ready.dataReady, true);
+  assert.equal(ready.bars, 7);
+  assert.deepEqual(loading.calls, []);
+
+  const display = chartSwitchFixture("stale");
+  const result = await display.tv.setSymbol("GBPUSD", 1, { waitForData: false });
+  assert.equal(result.symbol, "OANDA:GBPUSD");
+  assert.equal(result.dataReady, false);
+  assert.equal(result.bars, null);
+  assert.ok(display.clock() < 400);
+  assert.equal(display.listeners(), 0);
+});
+
+test("switch cannot verify restoration on a replaced pane or with an empty restored series", async () => {
+  const fx = chartSwitchFixture("replaced");
+  await assert.rejects(fx.tv.setSymbol("GBPUSD", 1), err =>
+    /pane or layout changed/.test(err.message) && err.rollbackVerified === false);
+  assert.deepEqual(fx.calls, [["symbol", "GBPUSD"]]);
+  assert.equal(fx.listeners(), 0);
+
+  const empty = chartSwitchFixture("rollback-empty");
+  await assert.rejects(empty.tv.setSymbol("GBPUSD", 1), err =>
+    /chart restoration could not be verified/.test(err.message) && err.rollbackVerified === false);
+  assert.deepEqual(empty.calls, [["symbol", "GBPUSD"], ["symbol", "OANDA:EURUSD"]]);
+  assert.equal(empty.display().symbol, "OANDA:EURUSD");
+  assert.equal(empty.listeners(), 0);
 });
 
 test("Bar Replay status is read-only and normalizes watched values", async () => {
