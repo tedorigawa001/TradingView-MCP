@@ -1,4 +1,6 @@
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +10,7 @@ import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../../build/server.js";
+import { ChartOperationLock } from "../../build/chartOperationLock.js";
 import { NativeBarHistory } from "../../build/nativeBarHistory.js";
 import { SMA_TEN_STUDY_ID } from "../../build/movingAverageContext.js";
 import { EconomicCalendar } from "../../build/calendar.js";
@@ -6471,6 +6474,148 @@ test("sweep_strategy_inputs previews without chart access and runs under one sha
   const result = JSON.parse((await call({ ...args, confirm: true })).content[0].text);
   assert.equal(result.status, "complete");
   assert.deepEqual(events, ["acquire", "sweep", "release"]);
+});
+
+test("backtest sandbox persists recovery intent before mutation and clears it under the lock after readback", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backtest-sandbox-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "pending.json");
+  const baseline = JSON.stringify({ clock: 1000, layout: "layout", active: 0, replayState: [false, false, false, false],
+    panes: [{ pane: "pane", model: "model", symbol: "OANDA:EURUSD", resolution: "5", studies: [
+      ["live", "Monitoring", [["input", "private-setting"]]],
+    ] }] });
+  let locked = false;
+  let captures = 0;
+  let writes = 0;
+  let failure = null;
+  let disturbed = false;
+  let runId;
+  const deps = { ...makeDeps({
+    chartOperationLock: { acquire: async () => {
+      assert.equal(locked, false);
+      locked = true;
+      return async () => { locked = false; };
+    } },
+    tv: {
+      runBacktest: async () => assert.fail("sandbox must use the fixed temporary strategy"),
+      captureBacktestSandbox: async (target) => {
+        assert.equal(locked, true);
+        captures++;
+        assert.deepEqual(target.protectedStudyIds, ["live"]);
+        return { ...target, state: disturbed ? baseline.replace('"model"', '"changed"') : baseline };
+      },
+      sweepStrategyInputs: async (plan) => {
+        assert.equal(locked, true);
+        writes++;
+        assert.equal(plan.sandbox.state, baseline);
+        assert.equal(plan.tradesLimit, 30);
+        const raw = await readFile(path, "utf8");
+        const record = JSON.parse(raw);
+        runId = record.runId;
+        assert.equal(record.baselineSha256, createHash("sha256").update(baseline).digest("hex"));
+        assert.deepEqual(record.panes[0].studyIds, ["live"]);
+        assert.equal(raw.includes("private-setting"), false);
+        if (failure === "transport") throw new Error("connection lost after request");
+        if (failure === "creation") return { status: "held", chartRestored: false, studyId: null,
+          error: "study creation result lost", cleanupError: "temporary strategy creation outcome is unconfirmed",
+          resolvedInputs: [], results: [{ label: "backtest", status: "skipped", report: null }] };
+        disturbed = failure === "readback";
+        return { status: "complete", chartRestored: true, studyId: "temporary", error: null, cleanupError: null,
+          resolvedInputs: [], results: [{ label: "backtest", status: "complete", report: { totalTrades: 35 } }] };
+      },
+    },
+  }), backtestSandboxPath: path };
+  const args = { chart_index: 0, pine_id: "USER;abcdef12", pine_version: "6.0", trades_limit: 30,
+    sandbox: { expected_symbol: "OANDA:EURUSD", expected_timeframe: "5", protected_study_ids: ["live"] } };
+  const client = await connectedClient(deps);
+  const call = (arguments_ = args, connection = client) => connection.callTool({ name: "run_backtest", arguments: arguments_ });
+
+  const invalid = await call({ ...args, keep_on_chart: true });
+  assert.equal(invalid.isError, true);
+  assert.equal(captures, 0);
+  const wrongMarket = await call({ ...args, sandbox: { ...args.sandbox, expected_symbol: "OANDA:AUDUSD" } });
+  assert.equal(wrongMarket.isError, true);
+  assert.equal(writes, 0);
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+
+  const complete = JSON.parse((await call()).content[0].text);
+  assert.equal(complete.totalTrades, 35);
+  assert.equal(complete.removedFromChart, true);
+  assert.deepEqual(complete.recovery, { runId, pending: false, verificationError: null });
+  assert.equal(captures, 3);
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+
+  failure = "readback";
+  const held = JSON.parse((await call()).content[0].text);
+  assert.equal(held.status, "held");
+  assert.equal(held.chartRestored, false);
+  assert.equal(held.totalTrades, undefined);
+  assert.match(held.recovery.verificationError, /readback differs/);
+  assert.equal(JSON.parse(await readFile(path, "utf8")).runId, runId);
+
+  const secondClient = await connectedClient(deps);
+  assert.equal((await call({ pine_id: args.pine_id }, secondClient)).isError, true);
+  const blocked = await secondClient.callTool({ name: "run_backtest_matrix", arguments: {
+    expected_symbol: "OANDA:EURUSD", expected_timeframe: "5", confirm: true,
+    jobs: [{ symbol: "OANDA:AUDUSD", timeframe: "60", pine_id: args.pine_id }],
+  } });
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.content[0].text, /sandbox recovery pending/);
+  assert.equal(writes, 2);
+
+  // Dispose only the synthetic record to exercise an independent transport failure.
+  await rm(path);
+  disturbed = false;
+  failure = "transport";
+  const interrupted = JSON.parse((await call()).content[0].text);
+  assert.equal(interrupted.status, "held");
+  assert.equal(interrupted.recovery.pending, true);
+  assert.match(interrupted.error, /connection lost/);
+  assert.equal(JSON.parse(await readFile(path, "utf8")).runId, runId);
+
+  await rm(path);
+  failure = "creation";
+  const capturesBeforeCreation = captures;
+  const creation = JSON.parse((await call()).content[0].text);
+  assert.equal(creation.status, "held");
+  assert.equal(creation.recovery.pending, true);
+  assert.equal(creation.studyId, null);
+  assert.match(creation.cleanupError, /creation outcome is unconfirmed/);
+  assert.equal(captures, capturesBeforeCreation + 1, "an unresolved creation cannot be cleared by another snapshot");
+  assert.equal(JSON.parse(await readFile(path, "utf8")).runId, runId);
+  assert.equal((await call()).isError, true);
+  assert.equal(writes, 4);
+});
+
+test("backtest sandbox remains blocked after recovering an exited process's chart lock", { timeout: 10000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "backtest-exit-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const lockPath = join(directory, "chart.lock");
+  const recoveryPath = lockPath + ".backtest-pending.json";
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    const { ChartOperationLock } = await import(process.argv[1]);
+    const { beginBacktestSandbox } = await import(process.argv[2]);
+    const [, , , lockPath, recoveryPath] = process.argv;
+    await new ChartOperationLock(lockPath).acquire();
+    const state = JSON.stringify({ clock: 1, layout: 'layout', active: 0, replayState: [false,false,false,false],
+      panes: [{ pane: 'pane', model: 'model', symbol: 'EURUSD', resolution: '5', studies: [] }] });
+    await beginBacktestSandbox(recoveryPath, { chartIndex: 0, protectedStudyIds: [], state },
+      { pineId: 'USER;abcdef12', pineVersion: '1.0' });
+    process.exit(0);
+  `, new URL("../../build/chartOperationLock.js", import.meta.url).href,
+  new URL("../../build/chartTransaction.js", import.meta.url).href, lockPath, recoveryPath], { stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  const pending = await readFile(recoveryPath);
+  await lstat(lockPath);
+  const client = await connectedClient({ ...makeDeps({ chartOperationLock: new ChartOperationLock(lockPath),
+    tv: { runBacktest: async () => assert.fail("pending sandbox must stop another backtest") } }),
+    backtestSandboxPath: recoveryPath });
+  const result = await client.callTool({ name: "run_backtest", arguments: { pine_id: "USER;abcdef12" } });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /sandbox recovery pending/);
+  assert.deepEqual(await readFile(recoveryPath), pending);
+  await assert.rejects(lstat(lockPath), { code: "ENOENT" });
 });
 
 test("run_backtest_matrix previews, runs serial jobs, isolates failures, and restores the chart", async () => {

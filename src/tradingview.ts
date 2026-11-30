@@ -489,6 +489,14 @@ export interface StrategyInputSweepOptions {
   cases: Array<{ label: string; inputs: Record<string, string | number | boolean> }>;
   minimumTrades: number;
   maxRuntimeSeconds: number;
+  tradesLimit?: number;
+  sandbox?: BacktestSandboxSnapshot;
+}
+
+export interface BacktestSandboxSnapshot {
+  chartIndex: number;
+  protectedStudyIds: string[];
+  state: string;
 }
 
 interface StrategyInputSweepResult {
@@ -802,6 +810,82 @@ const REPLAY_CLOCK_SNIPPET = `
     if (exact && !Number.isSafeInteger(milliseconds)) return null;
     const date = new Date(milliseconds);
     return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  };
+`;
+
+const BACKTEST_SANDBOX_SNIPPET = `
+  const sandboxReplayFlags = replay => [replay?.isReplayStarted?.(), replay?.isAutoplayStarted?.(),
+    replay?.isJumpToBarModeEnabled?.(), replay?.isReplayToolbarVisible?.()].map(unwrapReplay);
+  const sandboxReplayOff = flags => flags.slice(0, 3).every(value => value === false) && typeof flags[3] === "boolean";
+  const readSandbox = (api, chartIndex, protectedIds, replay, temporaryId = null) => {
+    const boundedId = value => typeof value === "string" && value.length > 0 && value.length <= 256;
+    const layout = api.layoutId?.();
+    const count = api.chartsCount();
+    const active = api.activeChartIndex();
+    const clock = performance.timeOrigin;
+    if (window.TradingViewApi !== api || !boundedId(layout) || !Number.isFinite(clock) || clock <= 0 ||
+        !Number.isInteger(count) || count < 1 || count > 8 || chartIndex >= count ||
+        !Number.isInteger(active) || active < 0 || active >= count) {
+      throw new Error("backtest sandbox layout or pane identity is unconfirmed");
+    }
+    const replayState = sandboxReplayFlags(replay);
+    if (!sandboxReplayOff(replayState)) {
+      throw new Error("Replay is active or unconfirmed in the backtest sandbox");
+    }
+    const requested = new Set(protectedIds);
+    const found = new Set();
+    const panes = [];
+    const paneIds = new Set();
+    let inputCount = 0;
+    for (let index = 0; index < count; index++) {
+      const chart = api.chart(index);
+      const pane = chart._chartWidget?.id?.();
+      const model = chart.chartModel().id?.();
+      const symbol = chart.symbol();
+      const resolution = chart.resolution();
+      const studies = chart.getAllStudies();
+      if (![pane, model, symbol, resolution].every(boundedId) || paneIds.has(pane) ||
+          !Array.isArray(studies) || studies.length > (index === chartIndex && temporaryId !== null ? 65 : 64)) {
+        throw new Error("backtest sandbox pane or study list is unconfirmed");
+      }
+      paneIds.add(pane);
+      const entries = [];
+      const ids = new Set();
+      for (const { id, name } of studies) {
+        if (!boundedId(id) || typeof name !== "string" || name.length > 256 || ids.has(id)) {
+          throw new Error("backtest sandbox study identity is unconfirmed");
+        }
+        ids.add(id);
+        if (index === chartIndex && id === temporaryId) continue;
+        let inputs = null;
+        if (index === chartIndex || requested.has(id)) {
+          const study = chart.getStudyById(id);
+          const values = study?.getInputValues?.();
+          if (study?.isLoading?.() === true || !Array.isArray(values) || values.length > 128 ||
+              (inputCount += values.length) > 512) {
+            throw new Error("backtest sandbox study settings are unconfirmed");
+          }
+          const inputIds = new Set();
+          inputs = values.map(({ id: inputId, value }) => {
+            if (!boundedId(inputId) || inputIds.has(inputId) ||
+                !(value === null || typeof value === "boolean" || Number.isFinite(value) ||
+                  (typeof value === "string" && value.length <= 256))) {
+              throw new Error("backtest sandbox study settings are unconfirmed");
+            }
+            inputIds.add(inputId);
+            return [inputId, value];
+          }).sort((a, b) => a[0].localeCompare(b[0]));
+        }
+        if (requested.has(id)) {
+          if (found.has(id)) throw new Error("backtest sandbox protected study is ambiguous");
+          found.add(id);
+        }
+        entries.push([id, name, inputs]);
+      }
+      panes.push({ pane, model, symbol, resolution, studies: entries.sort((a, b) => a[0].localeCompare(b[0])) });
+    }
+    if (found.size !== requested.size) throw new Error("backtest sandbox protected study is missing");
+    return { clock, layout, active, replayState, panes };
   };
 `;
 
@@ -3723,16 +3807,42 @@ export class TradingView {
     `);
   }
 
+  /** Read the exact pane and protected study settings before the recovery record is created. */
+  async captureBacktestSandbox(request: { chartIndex: number; protectedStudyIds: string[] }): Promise<BacktestSandboxSnapshot> {
+    const { chartIndex, protectedStudyIds } = request;
+    assertChartIndex(chartIndex);
+    if (protectedStudyIds.length > 64 || new Set(protectedStudyIds).size !== protectedStudyIds.length ||
+        !protectedStudyIds.every(id => STUDY_ID_PATTERN.test(id))) throw new Error("invalid protected study IDs");
+    const state = await this.cdp.evaluate<string>(`
+      (async () => {
+        const api = window.TradingViewApi;
+        ${REPLAY_CLOCK_SNIPPET}
+        ${BACKTEST_SANDBOX_SNIPPET}
+        const replay = await api.replayApi?.();
+        const read = () => JSON.stringify(readSandbox(api, ${JSON.stringify(chartIndex)}, ${JSON.stringify(protectedStudyIds)}, replay));
+        const state = read();
+        if (state !== read()) throw new Error("backtest sandbox changed during baseline read");
+        return state;
+      })()
+    `);
+    if (typeof state !== "string" || Buffer.byteLength(state) > 1024 * 1024) {
+      throw new Error("backtest sandbox baseline is unavailable or oversized");
+    }
+    return { chartIndex, protectedStudyIds, state };
+  }
+
   /** One owned, fixed Pine instance for a serial sweep on an unchanged pane. */
   sweepStrategyInputs(options: StrategyInputSweepOptions): Promise<StrategyInputSweepResult> {
-    const { chartIndex, pineId, pineVersion, cases, maxRuntimeSeconds } = options;
+    const { chartIndex, pineId, pineVersion, cases, maxRuntimeSeconds, tradesLimit, sandbox } = options;
     assertChartIndex(chartIndex);
     if (chartIndex === undefined || !PINE_ID_PATTERN.test(pineId) ||
         pineVersion === "last" || !PINE_VERSION_PATTERN.test(pineVersion)) {
       throw new Error("a pane and a fixed owned Pine version are required for a sweep");
     }
     if (!Number.isInteger(maxRuntimeSeconds) || maxRuntimeSeconds < 15 || maxRuntimeSeconds > 600 ||
-        cases.length < 1 || cases.length > 24 || new Set(cases.map(({ label }) => label)).size !== cases.length) {
+        cases.length < 1 || cases.length > 24 || new Set(cases.map(({ label }) => label)).size !== cases.length ||
+        (tradesLimit !== undefined && (!Number.isInteger(tradesLimit) || tradesLimit < 1 || tradesLimit > 500)) ||
+        (sandbox && sandbox.chartIndex !== chartIndex)) {
       throw new Error("invalid sweep cases or runtime");
     }
     return this.cdp.evaluate<StrategyInputSweepResult>(`
@@ -3749,6 +3859,7 @@ export class TradingView {
         ${BACKTESTING_API_SNIPPET}
         ${FORMAT_REPORT_SNIPPET}
         ${REPLAY_CLOCK_SNIPPET}
+        ${BACKTEST_SANDBOX_SNIPPET}
         const hidden = new Set(${JSON.stringify([...HIDDEN_INPUT_IDS])});
         const inputIdPattern = ${INPUT_ID_PATTERN};
         const normalizeResolution = (value) => /^[SDWM]$/i.test(value) ? "1" + value.toUpperCase() : value.toUpperCase();
@@ -3777,19 +3888,30 @@ export class TradingView {
           return JSON.stringify([bars.length, first, last]);
         };
         const barWindow = readBarWindow();
-        const replay = typeof api.replayApi === "function" ? await api.replayApi() : null;
+        let replay = typeof api.replayApi === "function" ? await api.replayApi() : null;
+        const sandbox = plan.sandbox;
+        const sandboxBaseline = sandbox ? JSON.parse(sandbox.state) : null;
+        const checkSandbox = (temporaryId = null) => {
+          if (sandbox && JSON.stringify(readSandbox(api, chartIndex, sandbox.protectedStudyIds, replay, temporaryId)) !== sandbox.state) {
+            throw new Error("backtest sandbox baseline differs: pane, market, focus, studies, settings or Replay changed");
+          }
+        };
         const checkChart = () => {
           if (window.TradingViewApi !== api || api.layoutName() !== layout || api.chartsCount() !== paneCount ||
               api.chart(chartIndex) !== chart || chart.chartModel() !== model ||
-              chart.symbol() !== symbol || chart.resolution() !== resolution) {
+              chart.symbol() !== symbol || chart.resolution() !== resolution || (sandboxBaseline && (
+                api.layoutId?.() !== sandboxBaseline.layout || performance.timeOrigin !== sandboxBaseline.clock ||
+                chart._chartWidget?.id?.() !== sandboxBaseline.panes[chartIndex].pane || model.id?.() !== sandboxBaseline.panes[chartIndex].model))) {
             throw new Error("sweep chart identity changed");
           }
         };
         const checkReplay = () => {
-          if (unwrapReplay(replay?.isReplayStarted?.()) !== false) throw new Error("Replay is active or unconfirmed");
+          if (sandbox ? !sandboxReplayOff(sandboxReplayFlags(replay)) : unwrapReplay(replay?.isReplayStarted?.()) !== false) {
+            throw new Error("Replay is active or unconfirmed");
+          }
         };
-        let studyId = null;
         let ownedId = null;
+        let creationUnconfirmed = false;
         let source = null;
         let error = null;
         let cleanupError = null;
@@ -3799,6 +3921,7 @@ export class TradingView {
           checkDeadline();
           checkChart();
           checkReplay();
+          checkSandbox(ownedId);
           if (api.activeChartIndex() !== activeIndex ||
               JSON.stringify(readStudies().filter(([id]) => id !== ownedId)) !== originalKey ||
               model.mainSeries() !== series || readBarWindow() !== barWindow) {
@@ -3870,7 +3993,7 @@ export class TradingView {
                 activeStrategy: { value: () => source },
                 activeStrategyReportData: { value: () => candidate },
                 activeStrategyMetaInfo: { value: () => source.metaInfo?.() },
-              }, 1);
+              }, plan.tradesLimit ?? 1);
               const report = readReport();
               const fingerprint = JSON.stringify([report, valuesKey]);
               if (stableSince === null || fingerprint !== lastFingerprint) {
@@ -3898,13 +4021,17 @@ export class TradingView {
         try {
           checkSweepState();
           const meta = await api.studyMetaIntoRepository().findById({ type: "pine", pineId, version: pineVersion });
+          if (sandbox) replay = await api.replayApi();
           checkSweepState();
           if (meta?.isTVScriptStrategy !== true) throw new Error("fixed saved Pine strategy is unavailable");
-          studyId = await chart.createStudy({ type: "pine", pineId, version: pineVersion });
-          if (typeof studyId !== "string" || !studyId || originalStudies.some(([id]) => id === studyId)) {
+          creationUnconfirmed = Boolean(sandbox);
+          const createdId = await chart.createStudy({ type: "pine", pineId, version: pineVersion });
+          if (typeof createdId !== "string" || !createdId || originalStudies.some(([id]) => id === createdId) ||
+              sandbox?.protectedStudyIds.includes(createdId)) {
             throw new Error("temporary strategy did not return a new study ID");
           }
-          ownedId = studyId;
+          ownedId = createdId;
+          creationUnconfirmed = false;
           let current = await waitReport(null, nextCaseDeadline());
           const baseline = current.values;
           const { study } = readOwned();
@@ -3939,6 +4066,7 @@ export class TradingView {
           const originalReportContext = reportContext(current.report);
           for (let i = 0; i < configurations.length; i++) {
             currentCase = i;
+            if (sandbox) replay = await api.replayApi();
             checkSweepState();
             const { study, values } = readOwned();
             if (inputKey(values) !== current.valuesKey || resolveSource() !== source ||
@@ -3972,6 +4100,8 @@ export class TradingView {
           if (currentCase >= 0) results[currentCase].status = "held";
         } finally {
           try {
+            if (creationUnconfirmed) throw new Error("temporary strategy creation outcome is unconfirmed");
+            if (sandbox) replay = await api.replayApi();
             checkChart();
             if (ownedId) {
               checkReplay();
@@ -3987,6 +4117,7 @@ export class TradingView {
               }
             }
             checkChart();
+            checkSandbox();
             if (api.activeChartIndex() !== activeIndex || JSON.stringify(readStudies()) !== originalKey) {
               throw new Error("original pane focus or study list was not restored");
             }
@@ -4000,7 +4131,7 @@ export class TradingView {
         }
         return {
           status: error || cleanupError ? "held" : "complete",
-          studyId,
+          studyId: ownedId,
           chartRestored: cleanupError === null,
           error,
           cleanupError,

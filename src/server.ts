@@ -126,13 +126,13 @@ import type { PolicyRateCollectionHeartbeatStore } from "./policyRateCollectionH
 import type { OfficialPolicyRateHistoryStore } from "./policyRateOfficialHistory.js";
 import { reconcileGoldOpenInterest } from "./openInterestReconciliation.js";
 import { evaluateStrategyByRegime } from "./strategyRegimeEvaluation.js";
-import { assertChartState, changeChartState, withTemporaryChartState } from "./chartTransaction.js";
+import { assertBacktestSandboxClear, assertChartState, beginBacktestSandbox, changeChartState, withTemporaryChartState } from "./chartTransaction.js";
 import { redactSecrets } from "./redact.js";
 import { describeErrorChain } from "./errorChain.js";
 import { computeDeflatedSharpe } from "./deflatedSharpe.js";
 import { computeBacktestOverfitting } from "./backtestOverfitting.js";
 import { computeRealityCheck } from "./realityCheck.js";
-import { ChartOperationLock, SerialOperationQueue } from "./chartOperationLock.js";
+import { ChartOperationLock, resolveChartOperationLockPath, SerialOperationQueue } from "./chartOperationLock.js";
 import {
   ANALYSIS_OVERLAY_INPUTS,
   ANALYSIS_OVERLAY_LEGACY_INPUTS,
@@ -234,7 +234,7 @@ export interface ServerDeps {
     | "getKeyLevels"
     | "setSymbol"
     | "setResolution"
-  > & Partial<Pick<TradingView, "getNativeBarSeriesContext">>;
+  > & Partial<Pick<TradingView, "getNativeBarSeriesContext" | "captureBacktestSandbox">>;
   nativeBarHistory?: NativeBarHistory;
   scanner: Pick<Scanner, "getQuotes" | "scanMarket" | "getMtfOverview">;
   calendar: Pick<EconomicCalendar, "getEvents">;
@@ -270,6 +270,7 @@ export interface ServerDeps {
   replayPublisher?: ReplayPublisherReader;
   /** Test seam; production uses the process-wide file lock by default. */
   chartOperationLock?: Pick<ChartOperationLock, "acquire">;
+  backtestSandboxPath?: string;
 }
 
 const FIELD_SCHEMA = z.string().regex(/^[\w.|]{1,64}$/);
@@ -278,6 +279,8 @@ const FIELD_SCHEMA = z.string().regex(/^[\w.|]{1,64}$/);
 // because a drift shared by both legs cancels in the ratio. Binding is unaffected: every tool still
 // requires the loaded chart symbol to equal this string exactly, so a wrong spread fails closed.
 const SYMBOL_SCHEMA = z.string().regex(/^[\w!.:&-]{1,48}(?:\/[\w!.:&-]{1,48})?$/);
+const PROTECTED_BACKTEST_STUDIES = z.array(z.string().regex(/^[\w$]{1,64}$/)).max(64)
+  .refine(ids => new Set(ids).size === ids.length, "protected study IDs must be unique");
 const STRATEGY_SESSION_SCHEMA = z.object({
   session_id: z.string().regex(/^[\w.:-]{1,80}$/),
   timezone: z.string().min(1).max(64),
@@ -462,8 +465,50 @@ const SERVER_VERSION: string = (() => {
   }
 })();
 
-export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher }: ServerDeps): McpServer {
+export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher }: ServerDeps): McpServer {
   const chartOperations = new SerialOperationQueue(chartOperationLock ?? new ChartOperationLock());
+  const sandboxPath = backtestSandboxPath ?? (chartOperationLock ? undefined : `${resolveChartOperationLockPath()}.backtest-pending.json`);
+  const backtestOperation = (operation: () => Promise<ToolResult>) => chartOperations.run(async () => {
+    try {
+      await assertBacktestSandboxClear(sandboxPath);
+      return await operation();
+    } catch (err) { return errorResult(err); }
+  });
+  async function runInBacktestSandbox(plan: Parameters<TradingView["sweepStrategyInputs"]>[0], protectedStudyIds: string[]) {
+    if (sandboxPath === undefined || !tv.captureBacktestSandbox) throw new Error("backtest sandbox is unavailable");
+    const target = { chartIndex: plan.chartIndex, protectedStudyIds };
+    const preflight = await tv.captureBacktestSandbox(target);
+    const pane = JSON.parse(preflight.state).panes[plan.chartIndex] as { symbol: string; resolution: string };
+    if (pane.symbol.toUpperCase() !== plan.symbol.toUpperCase() ||
+        normalizeResolution(pane.resolution) !== normalizeResolution(plan.resolution)) {
+      throw new Error("backtest sandbox pane does not match the expected symbol and timeframe");
+    }
+    const record = await beginBacktestSandbox(sandboxPath, preflight, { pineId: plan.pineId, pineVersion: plan.pineVersion });
+    let execution: Awaited<ReturnType<TradingView["sweepStrategyInputs"]>> | null = null;
+    let executionError: string | null = null;
+    let verificationError: string | null = null;
+    let cleared = false;
+    try { execution = await tv.sweepStrategyInputs({ ...plan, sandbox: preflight }); }
+    catch (err) { executionError = redactSecrets(err instanceof Error ? err.message : String(err)); }
+    if (execution?.chartRestored === true) {
+      try {
+        const after = await tv.captureBacktestSandbox(target);
+        if (after.state !== preflight.state) throw new Error("backtest sandbox final readback differs from the original state");
+        await record.clear();
+        cleared = true;
+      } catch (err) { verificationError = redactSecrets(err instanceof Error ? err.message : String(err)); }
+    }
+    return {
+      status: cleared && execution?.status === "complete" ? "complete" as const : "held" as const,
+      chartRestored: cleared,
+      studyId: execution?.studyId ?? null,
+      error: executionError ?? execution?.error ?? null,
+      cleanupError: execution?.cleanupError ?? (execution === null ? "page execution did not return cleanup evidence" : null),
+      recovery: { runId: record.runId, pending: !cleared, verificationError, ...(cleared ? {} : { path: record.recordPath }) },
+      resolvedInputs: execution?.resolvedInputs ?? [],
+      results: cleared && execution ? execution.results : plan.cases.map(({ label }) => ({ label, status: "held", report: null })),
+    };
+  }
   let fixedPineEvidence: StrategyPineIdentity | undefined;
   let pineIdentityReadInFlight = false;
   async function readStrategyCorrelationRegime(
@@ -2297,7 +2342,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       trend_lookback, atr_lookback, volatility_baseline_lookback, trend_efficiency_threshold,
       range_efficiency_threshold, directional_move_atr_threshold, high_volatility_ratio,
       low_volatility_ratio, minimum_classified_bars, minimum_group_trades, minimum_coverage_ratio,
-      max_regime_age_bars, sessions, session_match_policy, event_proximity, correlation_regime, confirm }) => chartOperations.run(async () => {
+      max_regime_age_bars, sessions, session_match_policy, event_proximity, correlation_regime, confirm }) => backtestOperation(async () => {
       try {
         const initialChart = chartFingerprint(await tv.getChartContext());
         if (initialChart.symbol.toUpperCase() !== expected_symbol.toUpperCase()) {
@@ -2554,7 +2599,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       directional_move_atr_threshold, high_volatility_ratio, low_volatility_ratio,
       minimum_classified_bars, minimum_group_trades, minimum_coverage_ratio,
       max_regime_age_bars, sessions, session_match_policy, event_proximity, correlation_regime,
-      max_runtime_seconds, confirm }) => chartOperations.run(async () => {
+      max_runtime_seconds, confirm }) => backtestOperation(async () => {
       try {
         const initialChart = chartFingerprint(await tv.getChartContext());
         if (initialChart.symbol.toUpperCase() !== expected_symbol.toUpperCase()) {
@@ -6529,7 +6574,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     },
     async ({ expected_symbol, expected_timeframe, baseline, candidate, minimum_trades, confirm,
       chart_index, fixed_period, allowed_input_differences, expected_experiment_id }) =>
-      chartOperations.run(async () => {
+      backtestOperation(async () => {
         try {
           const minimumTrades = minimum_trades ?? 30;
           const initialContext = await tv.getChartContext();
@@ -6778,11 +6823,13 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         minimum_trades: z.number().int().min(1).max(100_000).optional().describe("Closed trades required. Default: 30"),
         max_runtime_seconds: z.number().int().min(15).max(600).optional()
           .describe("Scoring deadline in seconds. Default: 120. Verified cleanup may continue after it."),
+        sandbox: z.object({ protected_study_ids: PROTECTED_BACKTEST_STUDIES }).strict().optional()
+          .describe("Capture the layout and protected studies and keep a recovery record until verified cleanup"),
         confirm: z.boolean().optional().describe("Must be true to run; the default is a read-only preview"),
       },
     },
     async ({ chart_index, expected_symbol, expected_timeframe, pine_id, pine_version, cases, minimum_trades,
-      max_runtime_seconds, confirm }) => {
+      max_runtime_seconds, sandbox, confirm }) => {
       try {
         if (new Set(cases.map(({ label }) => label)).size !== cases.length) throw new Error("duplicate sweep case label");
         if (new Set(cases.flatMap(({ inputs }) => Object.keys(inputs))).size > 20) {
@@ -6793,10 +6840,10 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           pineId: pine_id, pineVersion: pine_version, cases,
           minimumTrades: minimum_trades ?? 30, maxRuntimeSeconds: max_runtime_seconds ?? 120,
         };
-        if (confirm !== true) return jsonResult({ dryRun: true, status: "preview", plan });
-        return await chartOperations.run(async () => {
+        if (confirm !== true) return jsonResult({ dryRun: true, status: "preview", plan, ...(sandbox ? { sandbox } : {}) });
+        return await backtestOperation(async () => {
           try {
-            const execution = await tv.sweepStrategyInputs(plan);
+            const execution = sandbox ? await runInBacktestSandbox(plan, sandbox.protected_study_ids) : await tv.sweepStrategyInputs(plan);
             return jsonResult({
               dryRun: false, plan, ...execution,
               error: execution.error === null || execution.error === undefined ? null : redactSecrets(execution.error),
@@ -6850,7 +6897,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       },
     },
     async ({ expected_symbol, expected_timeframe, jobs, minimum_trades, max_runtime_seconds, confirm }) =>
-      chartOperations.run(async () => {
+      backtestOperation(async () => {
         try {
           const minimumTrades = minimum_trades ?? 30;
           const maxRuntimeSeconds = max_runtime_seconds ?? 600;
@@ -7102,7 +7149,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     },
     async ({ expected_symbol, expected_timeframe, candidates, folds, mode, embargo_bars,
       minimum_train_trades, minimum_test_trades, selection_metric, falsification_audit, max_runtime_seconds, confirm }) =>
-      chartOperations.run(async () => {
+      backtestOperation(async () => {
         try {
           const embargoBars = embargo_bars ?? 1;
           const minimumTrainTrades = minimum_train_trades ?? 30;
@@ -7386,7 +7433,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     },
     async ({ protocol_id, expected_symbol, expected_timeframe, pine_id, pine_version, inputs,
       evaluation_from, evaluation_to, minimum_trades, scenarios, rerun_scenarios, bootstrap, confirm }) =>
-      chartOperations.run(async () => {
+      backtestOperation(async () => {
         try {
           const initialChart = chartFingerprint(await tv.getChartContext());
           if (initialChart.symbol.toUpperCase() !== expected_symbol.toUpperCase()) {
@@ -7901,11 +7948,31 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           .boolean()
           .optional()
           .describe("Leave the strategy on the chart after the test. Default: false (auto-remove)"),
+        sandbox: z.object({
+          expected_symbol: SYMBOL_SCHEMA,
+          expected_timeframe: z.string().regex(/^(?:[1-9]\d*|[1-9]\d*[SDWM]|[SDWM])$/i),
+          protected_study_ids: PROTECTED_BACKTEST_STUDIES,
+        }).strict().optional().describe("Use a fixed sandbox pane with verified removal and a durable recovery record"),
       },
     },
-    async ({ pine_id, trades_limit, keep_on_chart, chart_index, pine_version }) =>
-      chartOperations.run(async () => {
+    async ({ pine_id, trades_limit, keep_on_chart, chart_index, pine_version, sandbox }) =>
+      backtestOperation(async () => {
         try {
+          if (sandbox) {
+            if (chart_index === undefined || pine_version === undefined || keep_on_chart === true) {
+              throw new Error("a backtest sandbox requires chart_index, pine_version and automatic removal");
+            }
+            const { results, ...execution } = await runInBacktestSandbox({
+              chartIndex: chart_index, pineId: pine_id, pineVersion: pine_version,
+              symbol: sandbox.expected_symbol, resolution: sandbox.expected_timeframe,
+              tradesLimit: trades_limit ?? 20, cases: [{ label: "backtest", inputs: {} }],
+              minimumTrades: 1, maxRuntimeSeconds: 120,
+            }, sandbox.protected_study_ids);
+            const report = execution.status === "complete" ? results[0].report : null;
+            return jsonResult({ ...report, ...execution, pineId: pine_id, keptOnChart: false,
+              studyId: execution.chartRestored ? null : execution.studyId,
+              removedFromChart: execution.chartRestored && execution.studyId !== null });
+          }
           return jsonResult(
             await tv.runBacktest({
               pineId: pine_id,

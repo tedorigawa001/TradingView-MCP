@@ -1489,6 +1489,10 @@ function strategySweepFixture(mode) {
   let deferredFilter;
   let generation = 0;
   let layout = "fixed-layout";
+  let sandboxPaneId = "sandbox-pane";
+  let protectedValue = 1;
+  let replayStarted = mode === "replay";
+  let finishLateCreate;
   let raw;
   const updateReport = () => {
     raw = {
@@ -1520,6 +1524,9 @@ function strategySweepFixture(mode) {
       updateAt = clock;
       generation++;
       if (mode === "layout-change") layout = "other-layout";
+      if (mode === "sandbox-protected-change") protectedValue++;
+      if (mode === "sandbox-pane-replaced") sandboxPaneId = "another-pane";
+      if (mode === "sandbox-replay-started") replayStarted = true;
       if (mode === "series-change") bars.push({ value: [30] });
       if (mode === "early-report" || mode === "no-loading") updateReport();
       if (mode === "slow-write") return Promise.resolve().then(() => { clock += 21000; });
@@ -1538,15 +1545,25 @@ function strategySweepFixture(mode) {
       return raw;
     },
   };
-  const model = { mainSeries: () => series, dataSources: () => added ?
+  const model = { id: () => "sandbox-model", mainSeries: () => series, dataSources: () => added ?
     [{ id: "existing", reportData: () => assert.fail("read another strategy") }, source] : [] };
   const chart = {
+    _chartWidget: { id: () => sandboxPaneId },
     chartModel: () => model, symbol: () => "OANDA:EURUSD", resolution: () => "5",
     getAllStudies: () => added ? [{ id: "existing", name: "Protected" }, { id: "temporary", name: "Strategy" }] :
       [{ id: "existing", name: "Protected" }],
-    getStudyById: (id) => { assert.equal(id, "temporary"); return study; },
+    getStudyById: (id) => {
+      if (id === "existing") return { getInputValues: () => [{ id: "length", value: 20 }] };
+      assert.equal(id, "temporary");
+      return study;
+    },
     createStudy: async (options) => {
       events.push(["create", options.pineId, options.version]);
+      if (mode?.startsWith("sandbox-create-")) {
+        finishLateCreate = () => { added = true; createdAt = clock; updateReport(); };
+        if (mode === "sandbox-create-rejected") throw new Error("study creation result lost");
+        return mode === "sandbox-create-protected-on-other-pane" ? "live" : "existing";
+      }
       added = true;
       createdAt = clock;
       if (mode === "late-create") clock += 200000;
@@ -1560,23 +1577,79 @@ function strategySweepFixture(mode) {
       added = false;
     },
   };
+  const monitoringModel = { id: () => "monitoring-model" };
+  const monitoring = {
+    _chartWidget: { id: () => "monitoring-pane" }, chartModel: () => monitoringModel,
+    symbol: () => "OANDA:AUDUSD", resolution: () => "60",
+    getAllStudies: () => [{ id: "live", name: "Monitoring" }],
+    getStudyById: () => ({ getInputValues: () => [{ id: "length", value: protectedValue }] }),
+    removeEntity: () => assert.fail("monitoring pane must never be changed"),
+  };
   const api = {
-    chart: (index) => { assert.equal(index, 1); return chart; },
-    layoutName: () => layout, activeChartIndex: () => 0, chartsCount: () => 2,
-    replayApi: async () => ({ isReplayStarted: () => mode === "replay" }),
+    chart: (index) => index === 1 ? chart : monitoring,
+    layoutId: () => layout, layoutName: () => layout, activeChartIndex: () => 0, chartsCount: () => 2,
+    replayApi: async () => ({ isReplayStarted: () => replayStarted, isAutoplayStarted: () => false,
+      isJumpToBarModeEnabled: () => false, isReplayToolbarVisible: () => false }),
     studyMetaIntoRepository: () => ({ findById: async () => ({ isTVScriptStrategy: true }) }),
   };
   const tv = new TradingView({ evaluate: async (expr) => vm.runInNewContext(expr, {
     window: { TradingViewApi: api },
-    performance: { now: () => clock },
+    performance: { now: () => clock, timeOrigin: 1000 },
     setTimeout: (fn, ms) => { clock += mode === "deadline" && updateAt !== null ? 20000 : ms; fn(); },
   }) });
-  const run = async (cases) => JSON.parse(JSON.stringify(await tv.sweepStrategyInputs({
+  const run = async (cases, sandbox) => JSON.parse(JSON.stringify(await tv.sweepStrategyInputs({
     chartIndex: 1, pineId: "USER;abcdef12", pineVersion: "6.0", symbol: "OANDA:EURUSD", resolution: "5",
-    cases, maxRuntimeSeconds: mode === "deadline" ? 15 : 120, minimumTrades: 30,
+    cases, maxRuntimeSeconds: mode === "deadline" ? 15 : 120, minimumTrades: 30, sandbox,
   })));
-  return { run, events, info };
+  const capture = (protectedStudyIds = ["live", "existing"]) => tv.captureBacktestSandbox({ chartIndex: 1, protectedStudyIds });
+  return { run, capture, events, info, finishLateCreate: () => finishLateCreate() };
 }
+
+test("backtest sandbox verifies an unchanged monitoring pane and removes only its temporary strategy", async () => {
+  const fx = strategySweepFixture();
+  const original = await fx.capture();
+  const result = await fx.run([{ label: "test", inputs: { Length: 7 } }], original);
+  assert.equal(result.status, "complete");
+  assert.equal(result.chartRestored, true);
+  assert.deepEqual(await fx.capture(), original);
+  assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "write", "remove"]);
+  await assert.rejects(fx.capture(["missing"]), /protected study is missing/);
+});
+
+test("backtest sandbox suppresses reports if protected settings, pane identity or Replay changes", async () => {
+  for (const [mode, expectedRemoval] of [["sandbox-protected-change", true], ["sandbox-pane-replaced", false],
+    ["sandbox-replay-started", false]]) {
+    const fx = strategySweepFixture(mode);
+    const original = await fx.capture();
+    const result = await fx.run([{ label: "first", inputs: {} }, { label: "second", inputs: { Length: 7 } },
+      { label: "third", inputs: { Length: 8 } }], original);
+    assert.equal(result.status, "held", mode);
+    assert.equal(result.chartRestored, false, mode);
+    assert.ok(result.results.every(row => row.report === null), mode);
+    assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "write", ...(expectedRemoval ? ["remove"] : [])], mode);
+  }
+  await assert.rejects(strategySweepFixture("replay").capture(), /Replay is active/);
+});
+
+test("backtest sandbox keeps restoration unconfirmed when an attempted creation may still take effect", async () => {
+  for (const [mode, explanation] of [["sandbox-create-rejected", /creation result lost/],
+    ["sandbox-create-invalid-id", /did not return a new study ID/],
+    ["sandbox-create-protected-on-other-pane", /did not return a new study ID/]]) {
+    const fx = strategySweepFixture(mode);
+    const original = await fx.capture();
+    const result = await fx.run([{ label: "first", inputs: {} }, { label: "next", inputs: { Length: 7 } }], original);
+    assert.equal(result.status, "held");
+    assert.equal(result.studyId, null);
+    assert.match(result.error, explanation);
+    assert.deepEqual(await fx.capture(), original, "the late study is still absent at readback");
+    assert.equal(result.chartRestored, false);
+    assert.match(result.cleanupError, /creation outcome is unconfirmed/);
+    assert.deepEqual(fx.events.map(([kind]) => kind), ["create"]);
+    assert.ok(result.results.every(({ status, report }) => status === "skipped" && report === null));
+    fx.finishLateCreate();
+    assert.notEqual((await fx.capture()).state, original.state);
+  }
+});
 
 test("strategy input sweep reuses one fixed study, applies only the delta and restores omitted inputs", async () => {
   const fx = strategySweepFixture("starting");

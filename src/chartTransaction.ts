@@ -1,4 +1,56 @@
-import { ChartSwitchError, type ChartInfo, type TradingView } from "./tradingview.js";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
+import { attemptLockFile, readRegularFileWithStat, syncDirectoryEntry } from "./fsDurability.js";
+import { ChartSwitchError, type BacktestSandboxSnapshot, type ChartInfo, type TradingView } from "./tradingview.js";
+
+/** Call with the shared chart lock held. An empty or unreadable record also blocks execution. */
+export async function assertBacktestSandboxClear(path: string | undefined): Promise<void> {
+  if (path === undefined) return;
+  try { await lstat(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  throw new Error(`backtest sandbox recovery pending: ${path}`);
+}
+
+/** Persist intent before giving the page permission to mutate. Only verified completion clears it. */
+export async function beginBacktestSandbox(
+  path: string,
+  snapshot: BacktestSandboxSnapshot,
+  pine: { pineId: string; pineVersion: string },
+) {
+  const runId = randomUUID();
+  const { clock, layout, active, replayState, panes } = JSON.parse(snapshot.state) as {
+    clock: number; layout: string; active: number; replayState: boolean[];
+    panes: Array<{ pane: string; model: string; symbol: string; resolution: string; studies: Array<[string]> }>;
+  };
+  const record = Buffer.from(JSON.stringify({ version: 1, runId, startedAt: new Date().toISOString(), ...pine,
+    chartIndex: snapshot.chartIndex, protectedStudyIds: snapshot.protectedStudyIds,
+    baselineSha256: createHash("sha256").update(snapshot.state).digest("hex"),
+    clock, layout, active, replayState, panes: panes.map(({ studies, ...pane }) => ({ ...pane,
+      studyIds: studies.map(([id]) => id),
+    })),
+  }) + "\n");
+  if (record.length > 64 * 1024) throw new Error("backtest sandbox recovery record exceeds 64 KiB");
+  if (!(await attemptLockFile(path, "backtest sandbox recovery record", record.toString("utf8"))).taken) {
+    throw new Error(`backtest sandbox recovery pending: ${path}`);
+  }
+  const readRecord = async () => {
+    const { bytes, stat } = await readRegularFileWithStat(path, "backtest sandbox recovery record", record.length);
+    if (!bytes.equals(record)) throw new Error("backtest sandbox recovery record changed");
+    return stat;
+  };
+  const written = await readRecord();
+  await syncDirectoryEntry(dirname(path));
+  return {
+    runId,
+    recordPath: path,
+    async clear() {
+      const current = await readRecord();
+      if (current.dev !== written.dev || current.ino !== written.ino) throw new Error("backtest sandbox recovery record was replaced");
+      await unlink(path);
+    },
+  };
+}
 
 type ChartStateApi = Pick<TradingView, "getChartContext" | "setSymbol" | "setResolution">;
 type ChartReadApi = Pick<TradingView, "getChartContext">;
