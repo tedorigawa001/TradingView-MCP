@@ -4,35 +4,35 @@ import {createHash} from 'node:crypto';
 import {WriteBudget,QuotaWriter,LIMITS,VERIFIER_INPUT_PATHS,RELEASE_VERSION,DISTRIBUTION_MANIFEST,validateManifest,MiB,sha,invariant} from './package-verifier-core.mjs';
 
 const KiB=1024;
-// 0.1.49 runs in a new 64 MiB campaign, approved on 2026-11-27. Preparation and
+// 0.1.50 runs in a new 64 MiB campaign, approved on 2026-12-01. Preparation and
 // the B run keep the earlier limits; releaseStagesReserved is held for the later
 // npm login, preflight, publication and readback records and is not usable here.
-// The 0.1.48 campaign (64 MiB) reached 20,138,561 bytes through B and used
+// The 0.1.49 campaign (64 MiB) reached 20,353,877 bytes through B and used
 // 311,296 of its 2 MiB release-stage share. Its records are bound below as
 // hash-checked history and carry no reservation.
 export const REVERIFY_CAMPAIGN=Object.freeze({
   schema:'package-reverify-campaign-v2',
   releaseVersion:RELEASE_VERSION,
-  preparation:'package-2026-11-27-reverify-0.1.49-prep01',run:'package-2026-11-27-reverify-0.1.49',
+  preparation:'package-2026-12-01-reverify-0.1.50-prep01',run:'package-2026-12-01-reverify-0.1.50',
   priorReserved:0,prepReserved:512*KiB,runLimit:49*MiB,releaseStagesReserved:2*MiB,
   fixedMargin:6*MiB,unallocated:6815744,campaignCap:64*MiB,protected765Used:0
 });
-// The finished 0.1.48 release: a ready preparation, the passed B verification
+// The finished 0.1.49 release: a ready preparation, the passed B verification
 // that produced the artifact, and the anonymous readback (verify01) that
 // confirmed the registry serves that same artifact.
-export const PREVIOUS_RELEASE=Object.freeze({version:'0.1.48',preparation:'package-2026-11-24-reverify-0.1.48-prep01',
-  run:'package-2026-11-24-reverify-0.1.48',artifactBytes:858226,
-  artifactSha256:'b7d736a5020c70f92447f3ca4ef755242972c73a5ddb4df1a3cfb972b9c48355',
-  campaignCap:64*MiB,campaignReservedAfterB:20138561,releaseStageCumulative:311296});
+export const PREVIOUS_RELEASE=Object.freeze({version:'0.1.49',preparation:'package-2026-11-27-reverify-0.1.49-prep01',
+  run:'package-2026-11-27-reverify-0.1.49',artifactBytes:868193,
+  artifactSha256:'7ba03b2880f235585975a467681237c0419ac89e602e268748a13f097b515313',
+  campaignCap:64*MiB,campaignReservedAfterB:20353877,releaseStageCumulative:311296});
 export const PRIOR_RECORDS=Object.freeze([
-  Object.freeze({path:'package-2026-11-24-reverify-0.1.48-prep01/status.json',
-    sha256:'223947c641f4893d85e80306d981f472cd18bc1f050a2304307c9b4539d2c8a2',reserved:0,role:'previous_release_preparation'}),
-  Object.freeze({path:'package-2026-11-24-reverify-0.1.48/report/result.json',
-    sha256:'87df1478618ee4846b3e661c61b7ae006520ce3f16c9d7a71e27727d572a179c',reserved:0,role:'previous_release_verification'}),
-  Object.freeze({path:'package-2026-11-24-publish-0.1.48-verify01/verification-readback.json',
-    sha256:'d825efe68340c1c51aacd241f864560892a2b365554b804ae7b95f31f8a54bbb',reserved:0,role:'previous_release_publication_readback'}),
-  Object.freeze({path:'package-2026-11-24-publish-0.1.48-verify01/verification-status.json',
-    sha256:'a108da624e1c41daf22844a6c4e359b80e290f313f93218338ab303d5ce1dce0',reserved:0,role:'previous_release_publication'})
+  Object.freeze({path:'package-2026-11-27-reverify-0.1.49-prep01/status.json',
+    sha256:'e716cfffdd4c8567e0f73b236157443e96a132e75a937cea89faa3b725c27c77',reserved:0,role:'previous_release_preparation'}),
+  Object.freeze({path:'package-2026-11-27-reverify-0.1.49/report/result.json',
+    sha256:'bf6e2d105103771b7356f08550d1eb9839e8c71baa5d4debef1ee1c797518d53',reserved:0,role:'previous_release_verification'}),
+  Object.freeze({path:'package-2026-11-27-publish-0.1.49-verify01/verification-readback.json',
+    sha256:'c85f45f234e6d78a44ed1fead1e4c473ad58087c0b869b2539fd14044b3ff420',reserved:0,role:'previous_release_publication_readback'}),
+  Object.freeze({path:'package-2026-11-27-publish-0.1.49-verify01/verification-status.json',
+    sha256:'a28333e68fdd465aaecaad359d6b22fd4befa3a1d81d6974ef1315898629b9c2',reserved:0,role:'previous_release_publication'})
 ]);
 export const PREP_LIMITS=Object.freeze({inputs:448*KiB,approval_a:8*KiB,approval_b:8*KiB,
   tests:16*KiB,readback:16*KiB,final:16*KiB});
