@@ -1,7 +1,7 @@
 import test from "node:test";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
@@ -6516,6 +6516,13 @@ test("backtest sandbox persists recovery intent before mutation and clears it un
         assert.deepEqual(record.panes[0].studyIds, ["live"]);
         assert.equal(raw.includes("private-setting"), false);
         if (failure === "transport") throw new Error("connection lost after request");
+        if (failure === "not-started") {
+          // An outside change stopped the run before its temporary strategy, so the pane no longer matches the baseline.
+          disturbed = true;
+          return { status: "held", chartRestored: true, started: false, studyId: null,
+            error: "chart history is unavailable", cleanupError: null,
+            resolvedInputs: [], results: [{ label: "backtest", status: "skipped", report: null }] };
+        }
         if (failure === "creation") return { status: "held", chartRestored: false, studyId: null,
           error: "study creation result lost", cleanupError: "temporary strategy creation outcome is unconfirmed",
           resolvedInputs: [], results: [{ label: "backtest", status: "skipped", report: null }] };
@@ -6585,6 +6592,19 @@ test("backtest sandbox persists recovery intent before mutation and clears it un
   assert.equal(JSON.parse(await readFile(path, "utf8")).runId, runId);
   assert.equal((await call()).isError, true);
   assert.equal(writes, 4);
+
+  // A run that stopped before requesting its temporary strategy changed nothing, so its record is cleared.
+  await rm(path);
+  failure = "not-started";
+  const notStarted = JSON.parse((await call()).content[0].text);
+  assert.equal(notStarted.status, "held");
+  assert.equal(notStarted.recovery.pending, false);
+  assert.match(notStarted.error, /chart history is unavailable/);
+  await assert.rejects(lstat(path), { code: "ENOENT" });
+  failure = null;
+  disturbed = false;
+  assert.equal(JSON.parse((await call()).content[0].text).totalTrades, 35, "the next run is not blocked");
+  assert.equal(writes, 6);
 });
 
 test("backtest sandbox remains blocked after recovering an exited process's chart lock", { timeout: 10000 }, async (t) => {
@@ -6608,6 +6628,8 @@ test("backtest sandbox remains blocked after recovering an exited process's char
   assert.deepEqual(await once(child, "exit"), [0, null]);
   const pending = await readFile(recoveryPath);
   await lstat(lockPath);
+  // The exited holder's last page evaluation has had time to settle.
+  await utimes(lockPath, 1, 1);
   const client = await connectedClient({ ...makeDeps({ chartOperationLock: new ChartOperationLock(lockPath),
     tv: { runBacktest: async () => assert.fail("pending sandbox must stop another backtest") } }),
     backtestSandboxPath: recoveryPath });

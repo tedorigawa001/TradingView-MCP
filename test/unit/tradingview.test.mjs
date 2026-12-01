@@ -132,6 +132,7 @@ function chartSwitchFixture(mode = "ready") {
   let count = 4;
   let clock = 0;
   let replaced = false;
+  let active = mode === "other-pane-active" ? 0 : 1;
   const calls = [];
   const tasks = [];
   const schedule = (fn, delay) => {
@@ -153,7 +154,7 @@ function chartSwitchFixture(mode = "ready") {
   const events = { cleared: () => cleared, completed: () => completed };
   const bars = { size: () => count, get _items() { return count === null ? undefined : Array(count).fill({ value: [1] }); } };
   const source = {
-    _instanceId: "series-1",
+    _instanceId: mode === "no-native" ? "" : "series-1",
     turnaround: () => "run-" + turnaround,
     get _resolution() { return native.resolution; },
     data: () => ({ bars: () => bars }),
@@ -166,7 +167,8 @@ function chartSwitchFixture(mode = "ready") {
   const model = { mainSeries: () => series };
   const apply = (kind, requested, options) => {
     calls.push([kind, requested]);
-    if (typeof options === "object") assert.equal(options.doNotActivateChart, true);
+    // TradingView selects the switched pane unless doNotActivateChart is set.
+    if (typeof options !== "object" || options.doNotActivateChart !== true) active = 1;
     const dataReady = typeof options === "function" ? options : options.dataReady;
     const rollback = requested === original[kind];
     visible[kind] = kind === "symbol" && !requested.includes(":") ? "OANDA:" + requested.toUpperCase() : requested;
@@ -207,7 +209,7 @@ function chartSwitchFixture(mode = "ready") {
     setSymbol: (...args) => apply("symbol", ...args), setResolution: (...args) => apply("resolution", ...args),
   };
   const api = { chart: (index) => { assert.equal(index, 1); return replaced ? {} : chart; },
-    activeChart: () => chart, activeChartIndex: () => 1, layoutName: () => "workspace" };
+    activeChart: () => chart, activeChartIndex: () => active, layoutName: () => "workspace" };
   if (mode === "current-loading") {
     loading = true;
     complete = false;
@@ -233,7 +235,7 @@ function chartSwitchFixture(mode = "ready") {
     assert.equal(settled, true, "the switch must settle within the test clock");
     return await outcome;
   };
-  return { tv: new TradingView({ evaluate }), calls, clock: () => clock,
+  return { tv: new TradingView({ evaluate }), calls, clock: () => clock, active: () => active,
     listeners: () => cleared.count() + completed.count(), display: () => ({ ...visible }) };
 }
 
@@ -298,6 +300,24 @@ test("switch verifies a current loading pane without writing and offers display-
   assert.equal(result.bars, null);
   assert.ok(display.clock() < 400);
   assert.equal(display.listeners(), 0);
+});
+
+test("a switch selects its pane, which closed chart snapshots rely on to restore the selection", async () => {
+  const fx = chartSwitchFixture("other-pane-active");
+  assert.equal(fx.active(), 0);
+  const out = await fx.tv.setResolution("D", 1);
+  assert.equal(out.dataReady, true);
+  assert.equal(fx.active(), 1);
+});
+
+test("a switch that fails before writing reports no pending write, so earlier steps can be restored", async () => {
+  const fx = chartSwitchFixture("no-native");
+  await assert.rejects(fx.tv.setSymbol("GBPUSD", 1), err =>
+    /native series generation or bar store is unavailable/.test(err.message) && err.rollbackVerified === true &&
+    !/restored/.test(err.message));
+  assert.deepEqual(fx.calls, []);
+  assert.equal(fx.listeners(), 0);
+  assert.equal(fx.display().symbol, "OANDA:EURUSD");
 });
 
 test("switch cannot verify restoration on a replaced pane or with an empty restored series", async () => {
@@ -1439,8 +1459,16 @@ test("getStrategyReport with studyId reads only the specified pane and study", a
     backtestingStrategyApi: () => assert.fail("read the active report"),
     replayApi: async () => replay,
   };
-  const run = () => vm.runInNewContext(cdp.calls.at(-1), { window: { TradingViewApi: api } });
+  let clock = 0;
+  let onTick = null;
+  const run = () => {
+    clock = 0;
+    return vm.runInNewContext(cdp.calls.at(-1), { window: { TradingViewApi: api },
+      performance: { now: () => clock },
+      setTimeout: (fn, ms) => { clock += ms; onTick?.(clock); fn(); } });
+  };
   const report = await run();
+  assert.ok(clock >= 1000, "the report is held through a real quiet window");
   assert.deepEqual({ ...report.target }, { chartIndex: 1, studyId: "target", symbol: "OANDA:EURUSD", resolution: "5" });
   assert.equal(report.strategy, "Target");
   for (const [key, value] of Object.entries({
@@ -1473,6 +1501,17 @@ test("getStrategyReport with studyId reads only the specified pane and study", a
   sources = [other, target];
   target.reportData = () => { raw.performance.all.netProfit++; return raw; };
   await assert.rejects(run(), /changed during the direct read/);
+
+  // A recalculation that starts after the first read surfaces within the quiet window.
+  target.reportData = () => raw;
+  onTick = (now) => { if (now >= 300) target.reportData = () => ({ ...raw }); };
+  await assert.rejects(run(), /changed during the direct read/);
+  target.reportData = () => raw;
+  onTick = (now) => { if (now >= 300) study.isLoading = () => true; };
+  await assert.rejects(run(), /not ready/);
+  study.isLoading = () => false;
+  onTick = null;
+  assert.equal((await run()).strategy, "Target");
 });
 
 function strategySweepFixture(mode) {
@@ -1480,8 +1519,12 @@ function strategySweepFixture(mode) {
   const values = new Map([["pineId", "USER;abcdef12"], ["pineVersion", "6.0"], ["in_0", 5], ["in_1", true]]);
   const info = [{ id: "in_0", localizedName: "Length" }, { id: "in_1", name: "Filter" },
     { id: "pineId", name: "Pine ID" }];
-  const bars = [{ value: [10] }, { value: [20] }];
+  const bars = mode === "no-history" ? [] : [{ value: [10] }, { value: [20] }];
   const series = { bars: () => ({ _items: bars }) };
+  let lastDeltaSize = 0;
+  let staleFilter;
+  let stage = 0;
+  let replacedGeneration = null;
   let clock = 0;
   let added = false;
   let createdAt = null;
@@ -1494,11 +1537,11 @@ function strategySweepFixture(mode) {
   let replayStarted = mode === "replay";
   let finishLateCreate;
   let raw;
-  const updateReport = () => {
+  const updateReport = (filter = values.get("in_1")) => {
     raw = {
       currency: "USD",
       settings: { dateRange: { backtest: { from: 1000, to: 2000 } } },
-      performance: { initialCapital: 10000, all: { totalTrades: values.get("in_1") ? 35 : 15,
+      performance: { initialCapital: 10000, all: { totalTrades: filter ? 35 : 15,
         netProfit: values.get("in_0") * 10 } },
     };
   };
@@ -1513,10 +1556,17 @@ function strategySweepFixture(mode) {
       return [...values].map(([id, value]) => ({ id, value }));
     },
     getInputsInfo: () => info,
-    isLoading: () => updateAt !== null && mode !== "no-loading" &&
-      clock - updateAt >= (mode === "early-report" ? 400 : 0) && clock - updateAt < 600,
+    // "double-recalc": a multi-input write recalculates twice, the second time after a 1.1 s lull (677fba4).
+    isLoading: () => mode === "double-recalc"
+      ? updateAt !== null && (clock - updateAt < 600 ||
+        (lastDeltaSize > 1 && clock - updateAt >= 1700 && clock - updateAt < 2000))
+      : updateAt !== null && mode !== "no-loading" &&
+        clock - updateAt >= (mode === "early-report" ? 400 : 0) && clock - updateAt < 600,
     setInputValues: (delta) => {
       events.push(["write", delta.map(({ id, value }) => [id, value])]);
+      staleFilter = values.get("in_1");
+      lastDeltaSize = delta.length;
+      stage = 0;
       for (const {id, value} of delta) {
         if (mode?.startsWith("intermediate") && id === "in_1") deferredFilter = value;
         else if (mode !== "wrong-input") values.set(id, value);
@@ -1536,10 +1586,26 @@ function strategySweepFixture(mode) {
   const source = {
     id: () => "temporary",
     reportData: () => {
+      if (mode === "double-recalc") {
+        if (updateAt !== null && stage === 0 && clock - updateAt >= 600) {
+          stage = 1;
+          updateReport(staleFilter);
+        } else if (updateAt !== null && stage === 1 && lastDeltaSize > 1 && clock - updateAt >= 2000) {
+          stage = 2;
+          updateReport();
+        }
+        return raw;
+      }
       if (updateAt !== null && generation !== published && mode !== "stale" && mode !== "both-fail" &&
           mode !== "early-report" && mode !== "no-loading" &&
           clock - updateAt >= (mode?.startsWith("intermediate") ? 300 : 600)) {
         published = generation;
+        updateReport();
+      }
+      // "late-replace": the accepted report is replaced once, 50 ms after the sweep could accept it.
+      if (mode === "late-replace" && updateAt !== null && published === generation && replacedGeneration !== generation &&
+          clock - updateAt >= 1650) {
+        replacedGeneration = generation;
         updateReport();
       }
       return raw;
@@ -1660,6 +1726,7 @@ test("strategy input sweep reuses one fixed study, applies only the delta and re
   ]);
   assert.equal(result.status, "complete");
   assert.equal(result.chartRestored, true);
+  assert.equal(result.started, true);
   assert.deepEqual(result.resolvedInputs, [{ label: "Length", id: "in_0" }, { label: "Filter", id: "in_1" }]);
   assert.deepEqual(JSON.parse(JSON.stringify(fx.events)), [
     ["create", "USER;abcdef12", "6.0"],
@@ -1742,6 +1809,8 @@ test("strategy input sweep keeps Replay untouched and withholds results if clean
   assert.equal(blocked.status, "held");
   assert.match(blocked.error, /Replay is active/);
   assert.deepEqual(replay.events, []);
+  assert.equal(blocked.started, false);
+  assert.equal(blocked.chartRestored, true);
   const cleanup = strategySweepFixture("cleanup-failure");
   const result = await cleanup.run(cases);
   assert.equal(result.status, "held");
@@ -1758,6 +1827,39 @@ test("strategy input sweep keeps Replay untouched and withholds results if clean
   assert.match(stopped.cleanupError, /chart identity changed/);
   assert.deepEqual(moved.events.map(([kind]) => kind), ["create", "write"]);
   assert.deepEqual(stopped.results.map(({status}) => status), ["held", "skipped"]);
+});
+
+test("strategy input sweep waits out a second recalculation after a multi-input write", async () => {
+  const fx = strategySweepFixture("double-recalc");
+  const result = await fx.run([{ label: "both", inputs: { Length: 7, Filter: false } }]);
+  assert.equal(result.status, "complete");
+  assert.deepEqual([result.results[0].report.totalTrades, result.results[0].report.summary.netProfit], [15, 70],
+    "the report after the second recalculation, not the intermediate one");
+});
+
+test("strategy input sweep withdraws scored cases whose report is replaced later, including the last case", async () => {
+  const two = await strategySweepFixture("late-replace").run([
+    { label: "first", inputs: { Length: 7 } }, { label: "second", inputs: { Length: 9 } }]);
+  assert.equal(two.status, "held");
+  assert.match(two.error, /changed before the next sweep case/);
+  assert.deepEqual(two.results.map(({status, report}) => [status, report]), [["held", null], ["held", null]]);
+  const one = await strategySweepFixture("late-replace").run([{ label: "only", inputs: { Length: 7 } }]);
+  assert.equal(one.status, "held");
+  assert.match(one.error, /changed after the last sweep case/);
+  assert.deepEqual(one.results.map(({status, report}) => [status, report]), [["held", null]]);
+  assert.equal(one.chartRestored, true);
+});
+
+test("strategy input sweep returns a not-started result for failures before the temporary strategy", async () => {
+  const fx = strategySweepFixture("no-history");
+  const result = await fx.run([{ label: "fast", inputs: { Length: 7 } }]);
+  assert.equal(result.status, "held");
+  assert.equal(result.started, false);
+  assert.equal(result.chartRestored, true);
+  assert.equal(result.studyId, null);
+  assert.match(result.error, /chart history is unavailable/);
+  assert.deepEqual(result.results, [{ label: "fast", status: "skipped", report: null }]);
+  assert.deepEqual(fx.events, []);
 });
 
 test("getStrategyReport reads compact trade rows and marks the live position open", async () => {

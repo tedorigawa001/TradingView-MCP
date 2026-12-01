@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChartOperationLock } from "../../build/chartOperationLock.js";
@@ -42,11 +42,22 @@ test("chart operation lock hands ownership to a waiting process only after relea
   await releaseSecond();
 });
 
-test("recovers a recent legacy lock as soon as the owner process has exited", { timeout: 5000 }, async (t) => {
+test("keeps a vanished owner's recent lock while its last page evaluation may still run", async (t) => {
+  const { path } = await fixture(t);
+  const pid = await exitedPid();
+  const stale = `${ownerToken} ${pid}\n`;
+  await writeFile(path, stale, { mode: 0o600 });
+  expireAfterFirstWait(t);
+  await assert.rejects(new ChartOperationLock(path).acquire(), /owner_exit_settling/);
+  assert.equal(await readFile(path, "utf8"), stale);
+});
+
+test("recovers a vanished owner's lock once its last refresh is older than the settling time", { timeout: 5000 }, async (t) => {
   const { path, directory } = await fixture(t);
   const pid = await exitedPid();
   const stale = `${ownerToken} ${pid}\n`;
   await writeFile(path, stale, { mode: 0o600 });
+  await utimes(path, 1, 1);
   const release = await new ChartOperationLock(path).acquire();
   assert.notEqual(await readFile(path, "utf8"), stale);
   await release();
@@ -93,6 +104,7 @@ test("leaves the lock in place when the PID is present at the final recovery che
   const { path, directory } = await fixture(t);
   const body = `${ownerToken} ${process.pid}\n`;
   await writeFile(path, body, { mode: 0o600 });
+  await utimes(path, 1, 1);
   expireAfterFirstWait(t);
   const kill = process.kill.bind(process);
   let probes = 0;
@@ -110,6 +122,7 @@ test("recovers after a terminated recovery claimant without removing a live succ
   const { path, directory } = await fixture(t);
   const pid = await exitedPid();
   await writeFile(path, `${ownerToken} ${pid}\n`, { mode: 0o600 });
+  await utimes(path, 1, 1);
   const predecessor = join(directory, `.${ownerToken}.chart-lock-recovery-root`);
   await writeFile(predecessor, `${recoveryToken} ${pid}\n`, { mode: 0o600 });
   const moduleUrl = new URL("../../build/chartOperationLock.js", import.meta.url).href;
@@ -134,5 +147,17 @@ test("recovers after a terminated recovery claimant without removing a live succ
     const [code, signal] = await once(child, "close");
     assert.equal(code, 0, error || String(signal));
   }));
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("a holder refreshes its lock until release, so a vanished holder is timed from its last refresh", async (t) => {
+  const { path, directory } = await fixture(t);
+  const release = await new ChartOperationLock(path, { heartbeatMs: 20 }).acquire();
+  await utimes(path, 1, 1);
+  const old = (await lstat(path)).mtimeMs;
+  const deadline = Date.now() + 3000;
+  while ((await lstat(path)).mtimeMs <= old && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok((await lstat(path)).mtimeMs > Date.now() - 60_000, "the held lock was refreshed");
+  await release();
   assert.deepEqual(await readdir(directory), []);
 });

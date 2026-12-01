@@ -6,6 +6,7 @@ import { withIndicatorTableHashes, withPineSourceHash, withPineSaveHashes } from
 import { createHash, randomUUID } from "node:crypto";
 import type { CdpClient } from "./cdp.js";
 import type { OhlcvBar, StrategyPineIdentity, StrategyReport, StrategyTradeLedger, TradingView } from "./tradingview.js";
+import { assertStrategyInputSweepOptions } from "./tradingview.js";
 import { BacktestLedgerStore, backtestLedgerSummarySchema, summarizeBacktestLedger } from "./backtestLedger.js";
 import { BacktestSliceJournalStore, backtestSliceResearchIdSchema } from "./backtestSliceJournal.js";
 import { PROXY_SET_SOURCE_PREFIX, ForecastSetStore, forecastSetComponentHashes, forecastSetInputSchema, forecastSetSourceDigest, normalizeInlineForecastSet } from "./forecastSet.js";
@@ -483,6 +484,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         normalizeResolution(pane.resolution) !== normalizeResolution(plan.resolution)) {
       throw new Error("backtest sandbox pane does not match the expected symbol and timeframe");
     }
+    assertStrategyInputSweepOptions({ ...plan, sandbox: preflight });
     const record = await beginBacktestSandbox(sandboxPath, preflight, { pineId: plan.pineId, pineVersion: plan.pineVersion });
     let execution: Awaited<ReturnType<TradingView["sweepStrategyInputs"]>> | null = null;
     let executionError: string | null = null;
@@ -490,7 +492,13 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     let cleared = false;
     try { execution = await tv.sweepStrategyInputs({ ...plan, sandbox: preflight }); }
     catch (err) { executionError = redactSecrets(err instanceof Error ? err.message : String(err)); }
-    if (execution?.chartRestored === true) {
+    if (execution?.started === false) {
+      // The page returned before requesting its temporary strategy, so this run changed nothing that needs recovery.
+      try {
+        await record.clear();
+        cleared = true;
+      } catch (err) { verificationError = redactSecrets(err instanceof Error ? err.message : String(err)); }
+    } else if (execution?.chartRestored === true) {
       try {
         const after = await tv.captureBacktestSandbox(target);
         if (after.state !== preflight.state) throw new Error("backtest sandbox final readback differs from the original state");

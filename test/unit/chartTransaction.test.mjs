@@ -74,6 +74,17 @@ test("withTemporaryChartState restores after operation failure and reports resto
   assert.match(restoreFailed.restoreError.message, /restore failed/);
 });
 
+test("a later step that fails before writing still lets the earlier step be restored", async () => {
+  const { charts, api } = fakeCharts();
+  api.setResolution = async (resolution, chartIndex) => {
+    if (resolution === "1D") throw new ChartSwitchError("native series generation or bar store is unavailable", true);
+    charts[chartIndex].resolution = resolution;
+    return { symbol: charts[chartIndex].symbol, resolution, changed: true, bars: 100 };
+  };
+  await assert.rejects(changeChartState(api, 1, { symbol: "OANDA:EURUSD", resolution: "1D" }), /native series/);
+  assert.deepEqual([charts[1].symbol, charts[1].resolution], ["OANDA:XAUUSD", "60"]);
+});
+
 test("a temporary chart transaction cannot verify or retry restoration after the pane binding is lost", async () => {
   const { charts, api } = fakeCharts();
   let writes = 0;

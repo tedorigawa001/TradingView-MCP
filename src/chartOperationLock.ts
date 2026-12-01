@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { link, lstat, mkdir, open, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, unlink, utimes } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { attemptLockFile, lockBeingReleased, noFollowFlag, nonBlockingFlag, posixModeEnforced } from "./fsDurability.js";
@@ -8,6 +8,11 @@ import { attemptLockFile, lockBeingReleased, noFollowFlag, nonBlockingFlag, posi
 const LOCK_WAIT_MS = 30_000;
 const OWNER_RECORD_BYTES = 64;
 const MAX_RECOVERY_CLAIMS = 16;
+// A holder refreshes its lock's modification time this often, so the time also bounds when a vanished owner was last alive.
+const HEARTBEAT_MS = 15_000;
+// Runtime.evaluate keeps running in TradingView after the process that sent it exits. The longest bounded evaluation
+// (sweep_strategy_inputs: 600 s plus 10 s) must have settled before another process may drive the chart.
+const ORPHAN_SETTLE_MS = 11 * 60_000;
 const OWNER_RECORD = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) ([1-9]\d{0,9})\n$/i;
 
 type Owner = { token: string; pid: number };
@@ -51,7 +56,17 @@ export const resolveChartOperationLockPath = (
 
 /** Serializes all TradingView chart access across the MCP server and batch CLIs. */
 export class ChartOperationLock {
-  constructor(private readonly filePath = resolveChartOperationLockPath()) {}
+  private readonly heartbeatMs: number;
+  private readonly orphanSettleMs: number;
+
+  /** `timing` is a test seam; production uses the defaults above. */
+  constructor(
+    private readonly filePath = resolveChartOperationLockPath(),
+    timing: { heartbeatMs?: number; orphanSettleMs?: number } = {},
+  ) {
+    this.heartbeatMs = timing.heartbeatMs ?? HEARTBEAT_MS;
+    this.orphanSettleMs = timing.orphanSettleMs ?? ORPHAN_SETTLE_MS;
+  }
 
   private async ensureDirectory() {
     const directory = dirname(this.filePath);
@@ -73,6 +88,8 @@ export class ChartOperationLock {
       if (!owner) return { kind: "wait", reason: "owner_record_unconfirmed" };
       const verdict = checkProcess(owner.pid);
       if (verdict !== "absent") return { kind: "wait", reason: verdict };
+      // A vanished owner's last page evaluation may still be running. Its last refresh bounds when it was alive.
+      if (!(Date.now() - observed.mtimeMs >= this.orphanSettleMs)) return { kind: "wait", reason: "owner_exit_settling" };
 
       const directory = dirname(this.filePath);
       const token = randomUUID();
@@ -149,7 +166,10 @@ export class ChartOperationLock {
       }
       const attempt = await attemptLockFile(this.filePath, "chart operation lock", `${token} ${process.pid}\n`);
       if (attempt.taken) {
+        const heartbeat = this.startHeartbeat(token);
         return async () => {
+          // Stop refreshing first: the release check below compares the lock's identity, times included.
+          await heartbeat.stop();
           try {
             const before = await lstat(this.filePath);
             const { owner } = await readOwner(this.filePath, before);
@@ -182,6 +202,34 @@ export class ChartOperationLock {
       retriedAtOnce = false;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
+  }
+
+  /** Refresh the held lock's modification time while it is still this holder's record. */
+  private startHeartbeat(token: string) {
+    let stopped = false;
+    let pending: Promise<void> = Promise.resolve();
+    const timer = setInterval(() => {
+      pending = pending.then(async () => {
+        if (stopped) return;
+        try {
+          const before = await lstat(this.filePath);
+          const { owner } = await readOwner(this.filePath, before);
+          if (stopped || owner?.token !== token || owner.pid !== process.pid) return;
+          const now = new Date();
+          await utimes(this.filePath, now, now);
+        } catch {
+          // A lost or unreadable lock is reported by the release check.
+        }
+      });
+    }, this.heartbeatMs);
+    timer.unref?.();
+    return {
+      stop: async () => {
+        stopped = true;
+        clearInterval(timer);
+        await pending;
+      },
+    };
   }
 }
 

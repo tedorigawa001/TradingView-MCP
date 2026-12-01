@@ -36,6 +36,27 @@ interface ChartSwitchResult {
   note?: string;
 }
 
+/**
+ * A failed chart switch. `rollbackVerified` is true when the failed step left no unverified write behind: either it never
+ * wrote, or its own rollback was read back. Callers may then restore earlier steps; otherwise a write may still be pending
+ * and nothing else is written.
+ */
+/** Validate sweep options before any chart access or recovery record. */
+export function assertStrategyInputSweepOptions(options: StrategyInputSweepOptions): void {
+  const { chartIndex, pineId, pineVersion, cases, maxRuntimeSeconds, tradesLimit, sandbox } = options;
+  assertChartIndex(chartIndex);
+  if (chartIndex === undefined || !PINE_ID_PATTERN.test(pineId) ||
+      pineVersion === "last" || !PINE_VERSION_PATTERN.test(pineVersion)) {
+    throw new Error("a pane and a fixed owned Pine version are required for a sweep");
+  }
+  if (!Number.isInteger(maxRuntimeSeconds) || maxRuntimeSeconds < 15 || maxRuntimeSeconds > 600 ||
+      cases.length < 1 || cases.length > 24 || new Set(cases.map(({ label }) => label)).size !== cases.length ||
+      (tradesLimit !== undefined && (!Number.isInteger(tradesLimit) || tradesLimit < 1 || tradesLimit > 500)) ||
+      (sandbox && sandbox.chartIndex !== chartIndex)) {
+    throw new Error("invalid sweep cases or runtime");
+  }
+}
+
 export class ChartSwitchError extends Error {
   constructor(message: string, readonly rollbackVerified: boolean) {
     super(message);
@@ -503,6 +524,8 @@ interface StrategyInputSweepResult {
   status: "complete" | "held";
   studyId: string | null;
   chartRestored: boolean;
+  /** False when the run stopped before attempting to create its temporary strategy, so it changed nothing. */
+  started: boolean;
   error: string | null;
   cleanupError: string | null;
   resolvedInputs: Array<{ label: string; id: string }>;
@@ -3166,11 +3189,16 @@ export class TradingView {
           const report = readReport(raw);
           if (!report) throw new Error("no strategy report available for the requested study");
           const fingerprint = JSON.stringify(report);
-          const current = source.reportData();
-          if (api.chart(chartIndex) !== chart || chart.symbol() !== symbol || chart.resolution() !== resolution ||
-              current !== raw || JSON.stringify(readReport(current)) !== fingerprint || readSource() !== source) {
-            throw new Error("strategy report changed during the direct read");
-          }
+          const unchanged = () => api.chart(chartIndex) === chart && chart.symbol() === symbol &&
+            chart.resolution() === resolution && readSource() === source && source.reportData() === raw &&
+            JSON.stringify(readReport(raw)) === fingerprint;
+          // The page cannot change between synchronous reads. Hold the report through a real quiet window, so a
+          // recalculation that a just-finished chart or input change starts can surface before the report is returned.
+          const quietUntil = performance.now() + 1000;
+          do {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            if (!unchanged()) throw new Error("strategy report changed during the direct read");
+          } while (performance.now() < quietUntil);
           assertOutsideReplay();
           return { ...report, target: { chartIndex, studyId, symbol, resolution } };
         })()
@@ -3833,21 +3861,19 @@ export class TradingView {
 
   /** One owned, fixed Pine instance for a serial sweep on an unchanged pane. */
   sweepStrategyInputs(options: StrategyInputSweepOptions): Promise<StrategyInputSweepResult> {
-    const { chartIndex, pineId, pineVersion, cases, maxRuntimeSeconds, tradesLimit, sandbox } = options;
-    assertChartIndex(chartIndex);
-    if (chartIndex === undefined || !PINE_ID_PATTERN.test(pineId) ||
-        pineVersion === "last" || !PINE_VERSION_PATTERN.test(pineVersion)) {
-      throw new Error("a pane and a fixed owned Pine version are required for a sweep");
-    }
-    if (!Number.isInteger(maxRuntimeSeconds) || maxRuntimeSeconds < 15 || maxRuntimeSeconds > 600 ||
-        cases.length < 1 || cases.length > 24 || new Set(cases.map(({ label }) => label)).size !== cases.length ||
-        (tradesLimit !== undefined && (!Number.isInteger(tradesLimit) || tradesLimit < 1 || tradesLimit > 500)) ||
-        (sandbox && sandbox.chartIndex !== chartIndex)) {
-      throw new Error("invalid sweep cases or runtime");
-    }
+    assertStrategyInputSweepOptions(options);
+    const { maxRuntimeSeconds } = options;
     return this.cdp.evaluate<StrategyInputSweepResult>(`
       (async () => {
         const plan = JSON.parse(${JSON.stringify(JSON.stringify(options))});
+        // Set just before the temporary strategy is requested. Until then the run has changed nothing, and any failure is
+        // returned as a result instead of an evaluation error, so a caller can tell that no recovery is needed.
+        let started = false;
+        const notStarted = (err) => ({ status: "held", studyId: null, chartRestored: true, started: false,
+          error: err?.message || String(err), cleanupError: null, resolvedInputs: [],
+          results: plan.cases.map(({label}) => ({label, status: "skipped", report: null})) });
+        try {
+          return await (async () => {
         const { chartIndex, pineId, pineVersion } = plan;
         const api = window.TradingViewApi;
         const deadline = performance.now() + plan.maxRuntimeSeconds * 1000;
@@ -3958,7 +3984,10 @@ export class TradingView {
         const inputKey = (values) => JSON.stringify([...values].sort(([id], [other]) => id.localeCompare(other)));
         const seenReports = new WeakSet();
         const nextCaseDeadline = () => Math.min(deadline, performance.now() + 20000);
-        const waitReport = async (expectedInputs, caseDeadline, observedLoading = false) => {
+        // One multi-input write can trigger a second recalculation more than a second after the first, while the new values
+        // already read back. Scale the quiet window with the inputs written, as setIndicatorInput does.
+        const quietWindow = (written) => Math.min(1000 + Math.max(0, written - 1) * 750, 3500);
+        const waitReport = async (expectedInputs, caseDeadline, observedLoading = false, quietMs = 1000) => {
           let stableSince = null;
           let lastFingerprint = null;
           let previous = null;
@@ -4000,7 +4029,7 @@ export class TradingView {
                 stableSince = performance.now();
                 lastFingerprint = fingerprint;
               }
-              if (performance.now() - stableSince >= 1000) {
+              if (performance.now() - stableSince >= quietMs) {
                 checkSweepState();
                 const final = readOwned();
                 if (resolveSource() !== source || source.reportData() !== candidate || final.study.isLoading() !== false ||
@@ -4025,6 +4054,7 @@ export class TradingView {
           checkSweepState();
           if (meta?.isTVScriptStrategy !== true) throw new Error("fixed saved Pine strategy is unavailable");
           creationUnconfirmed = Boolean(sandbox);
+          started = true;
           const createdId = await chart.createStudy({ type: "pine", pineId, version: pineVersion });
           if (typeof createdId !== "string" || !createdId || originalStudies.some(([id]) => id === createdId) ||
               sandbox?.protectedStudyIds.includes(createdId)) {
@@ -4064,15 +4094,28 @@ export class TradingView {
           }
           const reportContext = ({ dateRange, currency, initialCapital }) => JSON.stringify([dateRange, currency, initialCapital]);
           const originalReportContext = reportContext(current.report);
-          for (let i = 0; i < configurations.length; i++) {
-            currentCase = i;
+          // Cases scored from the current report. A replacement found later means it may have been intermediate.
+          let scoredFromCurrent = [];
+          let currentQuietMs = 1000;
+          // Yield to TradingView before checking, so a recalculation it has queued can surface.
+          const assertCurrentReport = async (waitMs, when) => {
+            await pause(waitMs);
             if (sandbox) replay = await api.replayApi();
             checkSweepState();
-            const { study, values } = readOwned();
-            if (inputKey(values) !== current.valuesKey || resolveSource() !== source ||
-                source.reportData() !== current.raw || study.isLoading() !== false) {
-              throw new Error("strategy report or inputs changed before the next sweep case");
+            const owned = readOwned();
+            if (inputKey(owned.values) !== current.valuesKey || resolveSource() !== source ||
+                source.reportData() !== current.raw || owned.study.isLoading() !== false) {
+              for (const j of scoredFromCurrent) {
+                results[j].status = "held";
+                results[j].report = null;
+              }
+              throw new Error("strategy report or inputs changed " + when);
             }
+            return owned;
+          };
+          for (let i = 0; i < configurations.length; i++) {
+            currentCase = i;
+            const { study, values } = await assertCurrentReport(100, "before the next sweep case");
             const { target, key } = configurations[i];
             const delta = [...ids.values()].filter((id) => !Object.is(values.get(id), target.get(id)))
               .map((id) => ({ id, value: target.get(id) }));
@@ -4082,7 +4125,9 @@ export class TradingView {
               const applied = study.setInputValues(delta);
               const loading = study.isLoading() === true;
               await applied;
-              current = await waitReport(key, caseDeadline, loading);
+              currentQuietMs = quietWindow(delta.length);
+              current = await waitReport(key, caseDeadline, loading, currentQuietMs);
+              scoredFromCurrent = [];
             }
             const { dateRange, currency, initialCapital } = current.report;
             if (!dateRange?.from || !dateRange?.to || dateRange.from > dateRange.to ||
@@ -4094,12 +4139,14 @@ export class TradingView {
             checkSweepState();
             results[i].report = current.report;
             results[i].status = current.report.totalTrades >= plan.minimumTrades ? "complete" : "insufficient_sample";
+            scoredFromCurrent.push(i);
           }
+          await assertCurrentReport(currentQuietMs, "after the last sweep case");
         } catch (err) {
           error = message(err);
           if (currentCase >= 0) results[currentCase].status = "held";
         } finally {
-          try {
+          if (started) try {
             if (creationUnconfirmed) throw new Error("temporary strategy creation outcome is unconfirmed");
             if (sandbox) replay = await api.replayApi();
             checkChart();
@@ -4133,11 +4180,17 @@ export class TradingView {
           status: error || cleanupError ? "held" : "complete",
           studyId: ownedId,
           chartRestored: cleanupError === null,
+          started,
           error,
           cleanupError,
           resolvedInputs,
           results,
         };
+          })();
+        } catch (err) {
+          if (started) throw err;
+          return notStarted(err);
+        }
       })()
     `, maxRuntimeSeconds * 1000 + 10000);
   }
@@ -4314,7 +4367,9 @@ export class TradingView {
               write.started = true;
               let outcome;
               try {
-                outcome = chart[method](target, { doNotActivateChart: true });
+                // Switching selects the pane, TradingView's default. get_closed_chart_snapshot restores the user's
+                // original selection through this behavior.
+                outcome = chart[method](target, { doNotActivateChart: false });
               } catch (err) {
                 write.done = true;
                 throw err;
@@ -4367,7 +4422,8 @@ export class TradingView {
           const current = await attempt(requested, false, waitForData, write);
           return { ...current, changed: !equals(field, current[field], before[field]) };
         } catch (error) {
-          let rollbackVerified = false;
+          // A step that never wrote leaves nothing of its own to undo, so earlier steps can still be restored.
+          let rollbackVerified = !write.started;
           let rollbackError = null;
           if (write.started) {
             try {
@@ -4379,7 +4435,8 @@ export class TradingView {
             }
           }
           return {
-            failure: message(error) + (rollbackVerified ? " — the chart and its data were restored to " + before[field]
+            failure: message(error) + (write.started && rollbackVerified
+              ? " — the chart and its data were restored to " + before[field]
               : rollbackError ? " — WARNING: chart restoration could not be verified (" + rollbackError + ")" : ""),
             rollbackVerified,
           };
