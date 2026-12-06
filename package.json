@@ -322,9 +322,9 @@
   "license": "MIT",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
-    "fast-xml-parser": "^5.12.0",
+    "fast-xml-parser": "^5.12.1",
     "pdfjs-dist": "^6.2.108",
-    "ws": "^8.21.0",
+    "ws": "^8.23.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
