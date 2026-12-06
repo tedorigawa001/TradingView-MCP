@@ -4,35 +4,35 @@ import {createHash} from 'node:crypto';
 import {WriteBudget,QuotaWriter,LIMITS,VERIFIER_INPUT_PATHS,RELEASE_VERSION,DISTRIBUTION_MANIFEST,validateManifest,MiB,sha,invariant} from './package-verifier-core.mjs';
 
 const KiB=1024;
-// 0.1.50 runs in a new 64 MiB campaign, approved on 2026-12-01. Preparation and
+// 0.1.51 runs in a new 64 MiB campaign, approved on 2026-12-06. Preparation and
 // the B run keep the earlier limits; releaseStagesReserved is held for the later
 // npm login, preflight, publication and readback records and is not usable here.
-// The 0.1.49 campaign (64 MiB) reached 20,353,877 bytes through B and used
-// 311,296 of its 2 MiB release-stage share. Its records are bound below as
+// The 0.1.50 campaign (64 MiB) reached 20,786,553 bytes through B and used
+// 380,928 of its 2 MiB release-stage share. Its records are bound below as
 // hash-checked history and carry no reservation.
 export const REVERIFY_CAMPAIGN=Object.freeze({
   schema:'package-reverify-campaign-v2',
   releaseVersion:RELEASE_VERSION,
-  preparation:'package-2026-12-01-reverify-0.1.50-prep01',run:'package-2026-12-01-reverify-0.1.50',
+  preparation:'package-2026-12-06-reverify-0.1.51-prep01',run:'package-2026-12-06-reverify-0.1.51',
   priorReserved:0,prepReserved:512*KiB,runLimit:49*MiB,releaseStagesReserved:2*MiB,
   fixedMargin:6*MiB,unallocated:6815744,campaignCap:64*MiB,protected765Used:0
 });
-// The finished 0.1.49 release: a ready preparation, the passed B verification
-// that produced the artifact, and the anonymous readback (verify01) that
-// confirmed the registry serves that same artifact.
-export const PREVIOUS_RELEASE=Object.freeze({version:'0.1.49',preparation:'package-2026-11-27-reverify-0.1.49-prep01',
-  run:'package-2026-11-27-reverify-0.1.49',artifactBytes:868193,
-  artifactSha256:'7ba03b2880f235585975a467681237c0419ac89e602e268748a13f097b515313',
-  campaignCap:64*MiB,campaignReservedAfterB:20353877,releaseStageCumulative:311296});
+// The finished 0.1.50 release: a ready preparation, the passed B verification
+// that produced the artifact, and the anonymous readback (verify02, after
+// verify01 read too early) that confirmed the registry serves that same artifact.
+export const PREVIOUS_RELEASE=Object.freeze({version:'0.1.50',preparation:'package-2026-12-01-reverify-0.1.50-prep01',
+  run:'package-2026-12-01-reverify-0.1.50',artifactBytes:888510,
+  artifactSha256:'1999b7a57bb526308f476d5e704b4ef2c954bc2a981daf174bf6d84a106af879',
+  campaignCap:64*MiB,campaignReservedAfterB:20786553,releaseStageCumulative:380928});
 export const PRIOR_RECORDS=Object.freeze([
-  Object.freeze({path:'package-2026-11-27-reverify-0.1.49-prep01/status.json',
-    sha256:'e716cfffdd4c8567e0f73b236157443e96a132e75a937cea89faa3b725c27c77',reserved:0,role:'previous_release_preparation'}),
-  Object.freeze({path:'package-2026-11-27-reverify-0.1.49/report/result.json',
-    sha256:'bf6e2d105103771b7356f08550d1eb9839e8c71baa5d4debef1ee1c797518d53',reserved:0,role:'previous_release_verification'}),
-  Object.freeze({path:'package-2026-11-27-publish-0.1.49-verify01/verification-readback.json',
-    sha256:'c85f45f234e6d78a44ed1fead1e4c473ad58087c0b869b2539fd14044b3ff420',reserved:0,role:'previous_release_publication_readback'}),
-  Object.freeze({path:'package-2026-11-27-publish-0.1.49-verify01/verification-status.json',
-    sha256:'a28333e68fdd465aaecaad359d6b22fd4befa3a1d81d6974ef1315898629b9c2',reserved:0,role:'previous_release_publication'})
+  Object.freeze({path:'package-2026-12-01-reverify-0.1.50-prep01/status.json',
+    sha256:'9280cbe62ade4324431f5c8ab1ec092857485e801eacbf25bc3feb20927c815c',reserved:0,role:'previous_release_preparation'}),
+  Object.freeze({path:'package-2026-12-01-reverify-0.1.50/report/result.json',
+    sha256:'2cabe97453ba2134599401780ec51907ca40264093cfd0e3d383a0d68bbd32cc',reserved:0,role:'previous_release_verification'}),
+  Object.freeze({path:'package-2026-12-01-publish-0.1.50-verify02/verification-readback.json',
+    sha256:'732df56318382a9f9e3eee8b5a57d1956036506179fd5e08631a3d835fd7c34b',reserved:0,role:'previous_release_publication_readback'}),
+  Object.freeze({path:'package-2026-12-01-publish-0.1.50-verify02/verification-status.json',
+    sha256:'061e4cbd4dadb8e179df1895c8898a554f24f3ab5c5776ec2a154df873fa6c57',reserved:0,role:'previous_release_publication'})
 ]);
 export const PREP_LIMITS=Object.freeze({inputs:448*KiB,approval_a:8*KiB,approval_b:8*KiB,
   tests:16*KiB,readback:16*KiB,final:16*KiB});
