@@ -703,7 +703,37 @@ const BACKTESTING_API_SNIPPET = `
 const FORMAT_REPORT_SNIPPET = `
   const iso = (ms) => (typeof ms === "number" && isFinite(ms) ? new Date(ms).toISOString() : null);
   const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
-  const formatReport = (bt, tradesLimit) => {
+  // Current builds may omit performance.initialCapital. Bind the built-in
+  // property to this source's study ID, never a label, default or fixed slot.
+  const readCapital = (source, performance, studyId, values) => {
+    const reported = performance?.initialCapital ?? null;
+    if (reported !== null && !(Number.isFinite(reported) && reported > 0)) {
+      throw new Error("invalid reported initial capital");
+    }
+    const metadata = source?.metaInfo?.()?.inputs;
+    const matches = metadata?.filter(row => row?.internalID === "initial_capital") ?? [];
+    if (!matches.length) return { value: reported, inputId: null, reported };
+    const { id, isFake } = matches[0];
+    if (matches.length !== 1 || isFake !== true || typeof id !== "string" || !/^in_[0-9]+$/.test(id) ||
+        metadata.filter(row => row?.id === id).length !== 1 || !studyId || strategyStudyId(source) !== studyId) {
+      throw new Error("strategy initial capital input is ambiguous or unbound");
+    }
+    let value;
+    if (values) {
+      // readOwned already checked uniqueness, Pine ID and fixed version.
+      value = values.get(id);
+    } else {
+      const study = chart.getStudyById(studyId);
+      const rows = study?.getInputValues?.()?.filter(row => row?.id === id);
+      if (study?.isLoading?.() === true || rows?.length !== 1) throw new Error("strategy initial capital input unavailable");
+      value = rows[0].value;
+    }
+    if (!Number.isFinite(value) || value <= 0 || (reported !== null && value !== reported)) {
+      throw new Error("strategy initial capital input is invalid or conflicts with the report");
+    }
+    return { value, inputId: id, reported };
+  };
+  const formatReport = (bt, tradesLimit, capitalStudyId = null) => {
     // The report WatchedValue outlives a removed strategy — a report is only
     // trustworthy while a strategy is actually active on the chart.
     const act = bt.activeStrategy.value();
@@ -761,7 +791,7 @@ const FORMAT_REPORT_SNIPPET = `
     return {
       strategy,
       currency: report.currency ?? null,
-      initialCapital: num(p.initialCapital),
+      initialCapital: capitalStudyId === null ? num(p.initialCapital) : readCapital(act, p, capitalStudyId).value,
       dateRange: dr ? { from: iso(dr.from), to: iso(dr.to) } : null,
       summary: {
         netProfit: num(a.netProfit),
@@ -840,7 +870,31 @@ const BACKTEST_SANDBOX_SNIPPET = `
   const sandboxReplayFlags = replay => [replay?.isReplayStarted?.(), replay?.isAutoplayStarted?.(),
     replay?.isJumpToBarModeEnabled?.(), replay?.isReplayToolbarVisible?.()].map(unwrapReplay);
   const sandboxReplayOff = flags => flags.slice(0, 3).every(value => value === false) && typeof flags[3] === "boolean";
-  const readSandbox = (api, chartIndex, protectedIds, replay, temporaryId = null) => {
+  // Keep source strings inside this page evaluation. After the initial digest, compare
+  // exact strings synchronously so the last check before a write never yields.
+  const sandboxTexts = new Map();
+  const readSandbox = (api, chartIndex, protectedIds, replay, temporaryId = null, pending = null) => {
+    let remainingTextBytes = 1024 * 1024;
+    const textIdentity = value => {
+      const limit = 128 * 1024;
+      if (typeof value !== "string" || value.length > limit) throw new Error("invalid backtest sandbox text");
+      let identity = sandboxTexts.get(value);
+      if (!identity) {
+        if (!pending) throw new Error("backtest sandbox text changed");
+        if (!globalThis.crypto?.subtle?.digest || typeof TextEncoder !== "function" ||
+            /[\\uD800-\\uDFFF]/u.test(value)) throw new Error("backtest sandbox text hash unavailable");
+        const buffer = new Uint8Array(Math.min(limit, remainingTextBytes, value.length * 3));
+        const { read, written } = new TextEncoder().encodeInto(value, buffer);
+        if (read !== value.length) throw new Error("backtest sandbox text budget exceeded");
+        const bytes = buffer.subarray(0, written);
+        identity = { bytes: bytes.length, sha256: null };
+        sandboxTexts.set(value, identity);
+        pending.push({ bytes, identity });
+      }
+      remainingTextBytes -= identity.bytes;
+      if (remainingTextBytes < 0) throw new Error("backtest sandbox text budget exceeded");
+      return identity;
+    };
     const boundedId = value => typeof value === "string" && value.length > 0 && value.length <= 256;
     const layout = api.layoutId?.();
     const count = api.chartsCount();
@@ -890,12 +944,15 @@ const BACKTEST_SANDBOX_SNIPPET = `
           }
           const inputIds = new Set();
           inputs = values.map(({ id: inputId, value }) => {
-            if (!boundedId(inputId) || inputIds.has(inputId) ||
-                !(value === null || typeof value === "boolean" || Number.isFinite(value) ||
-                  (typeof value === "string" && value.length <= 256))) {
+            if (!boundedId(inputId) || inputIds.has(inputId)) {
               throw new Error("backtest sandbox study settings are unconfirmed");
             }
             inputIds.add(inputId);
+            if (inputId === "text") return [inputId, textIdentity(value)];
+            if (!(value === null || typeof value === "boolean" || Number.isFinite(value) ||
+                  (typeof value === "string" && value.length <= 256))) {
+              throw new Error("backtest sandbox study settings are unconfirmed");
+            }
             return [inputId, value];
           }).sort((a, b) => a[0].localeCompare(b[0]));
         }
@@ -909,6 +966,24 @@ const BACKTEST_SANDBOX_SNIPPET = `
     }
     if (found.size !== requested.size) throw new Error("backtest sandbox protected study is missing");
     return { clock, layout, active, replayState, panes };
+  };
+  const captureSandbox = async (api, chartIndex, protectedIds, replay) => {
+    const pending = [];
+    const initial = readSandbox(api, chartIndex, protectedIds, replay, null, pending);
+    try {
+      await Promise.all(pending.map(async ({ bytes, identity }) => {
+        const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+        if (digest.length !== 32) throw new Error();
+        identity.sha256 = Array.from(digest, b => b.toString(16).padStart(2, "0")).join("");
+      }));
+    } catch {
+      throw new Error("backtest sandbox text hash unavailable");
+    }
+    const state = JSON.stringify(initial);
+    if (state !== JSON.stringify(readSandbox(api, chartIndex, protectedIds, replay))) {
+      throw new Error("backtest sandbox changed during baseline read");
+    }
+    return state;
   };
 `;
 
@@ -3184,7 +3259,7 @@ export class TradingView {
             activeStrategy: { value: () => source },
             activeStrategyReportData: { value: () => raw },
             activeStrategyMetaInfo: { value: () => source.metaInfo?.() },
-          }, ${tradesLimit});
+          }, ${tradesLimit}, studyId);
           const raw = source.reportData();
           const report = readReport(raw);
           if (!report) throw new Error("no strategy report available for the requested study");
@@ -3218,7 +3293,7 @@ export class TradingView {
         const bt = await resolveBacktestingApi(api, chart);
         if (!bt) throw new Error("Strategy Tester data model is unavailable in this app session");
         const bound = chartIndex !== null || expectedStudyId !== null;
-        const source = bound ? bt.activeStrategy.value() : null;
+        const source = bt.activeStrategy.value();
         const raw = bound ? bt.activeStrategyReportData.value() : null;
         if ((chartIndex !== null && api.activeChartIndex() !== chartIndex) ||
             (bound && !chart.getAllStudies().some((study) => study.id === strategyStudyId(source))) ||
@@ -3226,7 +3301,7 @@ export class TradingView {
           throw new Error("strategy report does not match the requested chart or study");
         }
         const replayAlignment = readReplayAlignment(raw);
-        const report = formatReport(bt, ${tradesLimit});
+        const report = formatReport(bt, ${tradesLimit}, strategyStudyId(source));
         if (bound && (api.activeChart() !== chart ||
             (chartIndex !== null && api.activeChartIndex() !== chartIndex) ||
             bt.activeStrategy.value() !== source ||
@@ -3792,7 +3867,8 @@ export class TradingView {
                   throw new Error("active strategy does not match the requested fixed Pine version");
                 }
               }
-              report = formatReport(bt, ${tradesLimit});
+              report = formatReport(bt, ${tradesLimit}, studyId);
+              if (report && !(report.initialCapital > 0)) throw new Error("strategy initial capital is unavailable");
               if (report) break;
             }
             await new Promise((r) => setTimeout(r, 400));
@@ -3847,10 +3923,7 @@ export class TradingView {
         ${REPLAY_CLOCK_SNIPPET}
         ${BACKTEST_SANDBOX_SNIPPET}
         const replay = await api.replayApi?.();
-        const read = () => JSON.stringify(readSandbox(api, ${JSON.stringify(chartIndex)}, ${JSON.stringify(protectedStudyIds)}, replay));
-        const state = read();
-        if (state !== read()) throw new Error("backtest sandbox changed during baseline read");
-        return state;
+        return captureSandbox(api, ${JSON.stringify(chartIndex)}, ${JSON.stringify(protectedStudyIds)}, replay);
       })()
     `);
     if (typeof state !== "string" || Buffer.byteLength(state) > 1024 * 1024) {
@@ -3917,6 +3990,9 @@ export class TradingView {
         let replay = typeof api.replayApi === "function" ? await api.replayApi() : null;
         const sandbox = plan.sandbox;
         const sandboxBaseline = sandbox ? JSON.parse(sandbox.state) : null;
+        if (sandbox && await captureSandbox(api, chartIndex, sandbox.protectedStudyIds, replay) !== sandbox.state) {
+          throw new Error("backtest sandbox baseline differs before the sweep");
+        }
         const checkSandbox = (temporaryId = null) => {
           if (sandbox && JSON.stringify(readSandbox(api, chartIndex, sandbox.protectedStudyIds, replay, temporaryId)) !== sandbox.state) {
             throw new Error("backtest sandbox baseline differs: pane, market, focus, studies, settings or Replay changed");
@@ -3982,6 +4058,11 @@ export class TradingView {
           return matches[0] ?? null;
         };
         const inputKey = (values) => JSON.stringify([...values].sort(([id], [other]) => id.localeCompare(other)));
+        const sweepCapital = (raw, values) => {
+          const capital = readCapital(source, raw.performance, ownedId, values);
+          if (capital.value === null) throw new Error("strategy initial capital is unavailable");
+          return capital;
+        };
         const seenReports = new WeakSet();
         const nextCaseDeadline = () => Math.min(deadline, performance.now() + 20000);
         // One multi-input write can trigger a second recalculation more than a second after the first, while the new values
@@ -4024,7 +4105,8 @@ export class TradingView {
                 activeStrategyMetaInfo: { value: () => source.metaInfo?.() },
               }, plan.tradesLimit ?? 1);
               const report = readReport();
-              const fingerprint = JSON.stringify([report, valuesKey]);
+              const capital = sweepCapital(candidate, values);
+              const fingerprint = JSON.stringify([report, valuesKey, capital]);
               if (stableSince === null || fingerprint !== lastFingerprint) {
                 stableSince = performance.now();
                 lastFingerprint = fingerprint;
@@ -4033,10 +4115,12 @@ export class TradingView {
                 checkSweepState();
                 const final = readOwned();
                 if (resolveSource() !== source || source.reportData() !== candidate || final.study.isLoading() !== false ||
-                    JSON.stringify([readReport(), inputKey(final.values)]) !== fingerprint || performance.now() >= caseDeadline) {
+                    JSON.stringify([readReport(), inputKey(final.values), sweepCapital(candidate, final.values)]) !== fingerprint ||
+                    performance.now() >= caseDeadline) {
                   throw new Error("strategy report changed during verification or exceeded the recalculation deadline");
                 }
-                return { report, raw: candidate, values, valuesKey };
+                report.initialCapital = capital.value;
+                return { report, raw: candidate, values, valuesKey, capitalKey: JSON.stringify(capital) };
               }
             } else {
               stableSince = null;
@@ -4099,19 +4183,27 @@ export class TradingView {
           let currentQuietMs = 1000;
           // Yield to TradingView before checking, so a recalculation it has queued can surface.
           const assertCurrentReport = async (waitMs, when) => {
-            await pause(waitMs);
-            if (sandbox) replay = await api.replayApi();
-            checkSweepState();
-            const owned = readOwned();
-            if (inputKey(owned.values) !== current.valuesKey || resolveSource() !== source ||
-                source.reportData() !== current.raw || owned.study.isLoading() !== false) {
+            try {
+              await pause(waitMs);
+              if (sandbox) replay = await api.replayApi();
+              checkSweepState();
+              const owned = readOwned();
+              if (inputKey(owned.values) !== current.valuesKey || resolveSource() !== source ||
+                  source.reportData() !== current.raw || owned.study.isLoading() !== false) {
+                throw new Error("strategy report or inputs changed " + when);
+              }
+              if (JSON.stringify(sweepCapital(current.raw, owned.values)) !== current.capitalKey) {
+                throw new Error("strategy initial capital changed " + when);
+              }
+              checkDeadline();
+              return owned;
+            } catch (err) {
               for (const j of scoredFromCurrent) {
                 results[j].status = "held";
                 results[j].report = null;
               }
-              throw new Error("strategy report or inputs changed " + when);
+              throw err;
             }
-            return owned;
           };
           for (let i = 0; i < configurations.length; i++) {
             currentCase = i;

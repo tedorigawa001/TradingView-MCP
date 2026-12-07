@@ -1477,6 +1477,19 @@ test("getStrategyReport with studyId reads only the specified pane and study", a
   })) assert.equal(report.summary[key], value);
   assert.equal("replayAlignment" in report, false);
 
+  // Only the selected source maps this internal property to the current input ID.
+  const capital = { id: "in_34", internalID: "initial_capital", isFake: true };
+  target.metaInfo = () => ({ description: "Target", inputs: [capital] });
+  study.getInputValues = () => [{ id: "in_26", value: 7 }, { id: "in_34", value: 100000 }];
+  assert.equal((await run()).initialCapital, 100000);
+  raw.performance.initialCapital = 100001;
+  await assert.rejects(run(), /initial capital/);
+  delete raw.performance.initialCapital;
+  onTick = now => { if (now >= 300) capital.id = "in_26"; };
+  await assert.rejects(run(), /changed during the direct read/);
+  onTick = null;
+  target.metaInfo = () => ({ description: "Target" });
+
   for (const candidates of [[other], [target, { ...target }]]) {
     sources = candidates;
     await assert.rejects(run(), /strategy report source.*missing or ambiguous/);
@@ -1514,11 +1527,12 @@ test("getStrategyReport with studyId reads only the specified pane and study", a
   assert.equal((await run()).strategy, "Target");
 });
 
-function strategySweepFixture(mode) {
+function strategySweepFixture(mode, { live = [], existing = [], extraTexts = [], crypto = webcrypto, capital } = {}) {
   const events = [];
   const values = new Map([["pineId", "USER;abcdef12"], ["pineVersion", "6.0"], ["in_0", 5], ["in_1", true]]);
   const info = [{ id: "in_0", localizedName: "Length" }, { id: "in_1", name: "Filter" },
     { id: "pineId", name: "Pine ID" }];
+  if (capital) values.set("in_26", capital.value);
   const bars = mode === "no-history" ? [] : [{ value: [10] }, { value: [20] }];
   const series = { bars: () => ({ _items: bars }) };
   let lastDeltaSize = 0;
@@ -1541,12 +1555,16 @@ function strategySweepFixture(mode) {
     raw = {
       currency: "USD",
       settings: { dateRange: { backtest: { from: 1000, to: 2000 } } },
-      performance: { initialCapital: 10000, all: { totalTrades: filter ? 35 : 15,
+      performance: { ...(capital ? capital.report : { initialCapital: 10000 }), all: { totalTrades: filter ? 35 : 15,
         netProfit: values.get("in_0") * 10 } },
     };
   };
   const study = {
     getInputValues: () => {
+      if (mode === "late-input-failure" && clock - createdAt >= 1500 && !study.failedOnce) {
+        study.failedOnce = true;
+        throw new Error("late input read failed");
+      }
       if (mode === "starting" && clock - createdAt < 300) return [];
       if (deferredFilter !== undefined && clock - updateAt >= 600) {
         values.set("in_1", deferredFilter);
@@ -1575,6 +1593,7 @@ function strategySweepFixture(mode) {
       generation++;
       if (mode === "layout-change") layout = "other-layout";
       if (mode === "sandbox-protected-change") protectedValue++;
+      if (mode === "sandbox-text-change") live[0].value = "z" + live[0].value.slice(1);
       if (mode === "sandbox-pane-replaced") sandboxPaneId = "another-pane";
       if (mode === "sandbox-replay-started") replayStarted = true;
       if (mode === "series-change") bars.push({ value: [30] });
@@ -1585,7 +1604,9 @@ function strategySweepFixture(mode) {
   let published = 0;
   const source = {
     id: () => "temporary",
+    metaInfo: () => ({ inputs: capital?.metadata ?? [] }),
     reportData: () => {
+      if (mode === "late-capital" && clock - createdAt >= 1500) raw.performance.initialCapital = 123;
       if (mode === "double-recalc") {
         if (updateAt !== null && stage === 0 && clock - updateAt >= 600) {
           stage = 1;
@@ -1616,10 +1637,12 @@ function strategySweepFixture(mode) {
   const chart = {
     _chartWidget: { id: () => sandboxPaneId },
     chartModel: () => model, symbol: () => "OANDA:EURUSD", resolution: () => "5",
-    getAllStudies: () => added ? [{ id: "existing", name: "Protected" }, { id: "temporary", name: "Strategy" }] :
-      [{ id: "existing", name: "Protected" }],
+    getAllStudies: () => [{ id: "existing", name: "Protected" },
+      ...extraTexts.map((_, i) => ({ id: "extra" + i, name: "Extra" })),
+      ...(added ? [{ id: "temporary", name: "Strategy" }] : [])],
     getStudyById: (id) => {
-      if (id === "existing") return { getInputValues: () => [{ id: "length", value: 20 }] };
+      if (id.startsWith("extra")) return { getInputValues: () => [{ id: "text", value: extraTexts[Number(id.slice(5))] }] };
+      if (id === "existing") return { getInputValues: () => [{ id: "length", value: 20 }, ...existing] };
       assert.equal(id, "temporary");
       return study;
     },
@@ -1648,7 +1671,7 @@ function strategySweepFixture(mode) {
     _chartWidget: { id: () => "monitoring-pane" }, chartModel: () => monitoringModel,
     symbol: () => "OANDA:AUDUSD", resolution: () => "60",
     getAllStudies: () => [{ id: "live", name: "Monitoring" }],
-    getStudyById: () => ({ getInputValues: () => [{ id: "length", value: protectedValue }] }),
+    getStudyById: () => ({ getInputValues: () => [{ id: "length", value: protectedValue }, ...live] }),
     removeEntity: () => assert.fail("monitoring pane must never be changed"),
   };
   const api = {
@@ -1659,7 +1682,7 @@ function strategySweepFixture(mode) {
     studyMetaIntoRepository: () => ({ findById: async () => ({ isTVScriptStrategy: true }) }),
   };
   const tv = new TradingView({ evaluate: async (expr) => vm.runInNewContext(expr, {
-    window: { TradingViewApi: api },
+    window: { TradingViewApi: api }, TextEncoder, crypto,
     performance: { now: () => clock, timeOrigin: 1000 },
     setTimeout: (fn, ms) => { clock += mode === "deadline" && updateAt !== null ? 20000 : ms; fn(); },
   }) });
@@ -1670,6 +1693,88 @@ function strategySweepFixture(mode) {
   const capture = (protectedStudyIds = ["live", "existing"]) => tv.captureBacktestSandbox({ chartIndex: 1, protectedStudyIds });
   return { run, capture, events, info, finishLateCreate: () => finishLateCreate() };
 }
+
+test("backtest sandbox hashes long internal text on both panes without returning the source", async () => {
+  const live = "a".repeat(36026), existing = "b".repeat(25278);
+  const fx = strategySweepFixture(null, { live: [{ id: "text", value: live }], existing: [{ id: "text", value: existing }] });
+  const original = await fx.capture();
+  for (const value of [live, existing]) {
+    assert.ok(original.state.includes(createHash("sha256").update(value).digest("hex")));
+    assert.ok(!original.state.includes(value.slice(0, 100)));
+  }
+  const result = await fx.run([{ label: "test", inputs: { Length: 7 } }], original);
+  assert.equal(result.status, "complete");
+  assert.equal(result.chartRestored, true);
+  assert.deepEqual(await fx.capture(), original);
+  assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "write", "remove"]);
+});
+
+test("backtest sandbox bounds text in UTF-8 bytes and retains the ordinary 256-character limit", async () => {
+  const capture = (live) => strategySweepFixture(null, { live }).capture();
+  const limit = "é".repeat(65536);
+  const original = await capture([{ id: "text", value: limit }, { id: "in_0", value: "x".repeat(256) }]);
+  assert.ok(original.state.includes(createHash("sha256").update(limit).digest("hex")));
+  for (const rows of [
+    [{ id: "text", value: limit + "x" }], [{ id: "text", value: "x".repeat(131073) }],
+    [{ id: "in_0", value: "x".repeat(257) }], [{ id: "Text", value: "x".repeat(257) }],
+    [{ id: "text", value: "a" }, { id: "text", value: "b" }],
+    [{ id: "text", value: 3 }], [{ id: "text", value: "\ud800" }],
+  ]) await assert.rejects(capture(rows), /sandbox/);
+});
+
+test("backtest sandbox charges repeated text per study and stops above 1 MiB before hashing", async () => {
+  const extraTexts = Array(8).fill("x".repeat(128 * 1024));
+  let hashes = 0;
+  const crypto = { subtle: { digest: (...args) => { hashes++; return webcrypto.subtle.digest(...args); } } };
+  const fx = strategySweepFixture(null, { extraTexts, crypto });
+  await fx.capture();
+  assert.equal(hashes, 1);
+  extraTexts.push("x");
+  await assert.rejects(fx.capture(), /budget exceeded/);
+  extraTexts[8] = extraTexts[0];
+  await assert.rejects(fx.capture(), /budget exceeded/);
+  assert.equal(hashes, 1);
+});
+
+test("backtest sandbox fails closed on a failed or incomplete digest without exposing its input", async () => {
+  for (const digest of [async () => { throw new Error("PRIVATE"); }, async () => new ArrayBuffer(31)]) {
+    const fx = strategySweepFixture(null, { live: [{ id: "text", value: "PRIVATE" }], crypto: { subtle: { digest } } });
+    await assert.rejects(fx.capture(), { message: "backtest sandbox text hash unavailable" });
+    assert.deepEqual(fx.events, []);
+  }
+});
+
+test("backtest sandbox rejects text changes during hashing and unavailable digests before creation", async () => {
+  const live = [{ id: "text", value: "private source" }];
+  const crypto = { subtle: { digest: async (...args) => {
+    live[0].value = "private sourcE";
+    return webcrypto.subtle.digest(...args);
+  } } };
+  const fx = strategySweepFixture(null, { live, crypto });
+  await assert.rejects(fx.capture(), /sandbox.*changed/);
+  const unavailable = strategySweepFixture(null, { live, crypto: {} });
+  await assert.rejects(unavailable.capture(), /sandbox/);
+  assert.deepEqual(fx.events, []);
+  assert.deepEqual(unavailable.events, []);
+});
+
+test("backtest sandbox detects same-length text edits before creation and after an input write", async () => {
+  const live = [{ id: "text", value: "x".repeat(36026) }];
+  const fx = strategySweepFixture("sandbox-text-change", { live });
+  const original = await fx.capture();
+  const cases = [{ label: "default", inputs: {} }, { label: "change", inputs: { Length: 7 } }];
+  live[0].value = "y".repeat(36026);
+  const before = await fx.run(cases, original);
+  assert.equal(before.started, false);
+  assert.equal(before.status, "held");
+  assert.deepEqual(fx.events, []);
+  live[0].value = "x".repeat(36026);
+  const after = await fx.run(cases, original);
+  assert.equal(after.status, "held");
+  assert.equal(after.chartRestored, false);
+  assert.ok(after.results.every(row => row.report === null));
+  assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "write", "remove"]);
+});
 
 test("backtest sandbox verifies an unchanged monitoring pane and removes only its temporary strategy", async () => {
   const fx = strategySweepFixture();
@@ -1715,6 +1820,58 @@ test("backtest sandbox keeps restoration unconfirmed when an attempted creation 
     fx.finishLateCreate();
     assert.notEqual((await fx.capture()).state, original.state);
   }
+});
+
+const capitalMetadata = { id: "in_26", internalID: "initial_capital", isFake: true, defval: 77 };
+
+test("sandbox and sweep use the temporary study's current initial_capital input, never its default", async () => {
+  for (const report of [{}, { initialCapital: null }, { initialCapital: 100000 }]) {
+    const fx = strategySweepFixture(null, { capital: { value: 100000, metadata: [capitalMetadata], report },
+      existing: [{ id: "in_26", value: 123 }] });
+    const out = await fx.run([{ label: "first", inputs: {} }, { label: "next", inputs: { Length: 7 } }], await fx.capture());
+    assert.equal(out.status, "complete");
+    assert.deepEqual(out.results.map(r => r.report.initialCapital), [100000, 100000]);
+    assert.equal(out.chartRestored, true);
+  }
+});
+
+test("sweep withholds unverifiable or contradictory capital before writing inputs and cleans up", async () => {
+  for (const change of [
+    { report: { initialCapital: 20000 } }, { report: { initialCapital: "100000" } },
+    { report: { initialCapital: 0 } }, { value: 0 }, { value: -1 }, { value: Infinity }, { value: "100000" },
+    { metadata: [] }, { metadata: [{ id: "in_26", name: "Initial Capital" }] },
+    { metadata: [{ ...capitalMetadata, id: "in_34" }] },
+    { metadata: [{ ...capitalMetadata, isFake: false }] },
+    { metadata: [capitalMetadata, { ...capitalMetadata, id: "in_34" }] },
+    { metadata: [capitalMetadata, { id: "in_26", name: "Other" }] },
+  ]) {
+    const fx = strategySweepFixture(null, { capital: { value: 100000, metadata: [capitalMetadata], ...change } });
+    const out = await fx.run([{ label: "first", inputs: { Length: 7 } }, { label: "next", inputs: {} }], await fx.capture());
+    assert.equal(out.status, "held", JSON.stringify(change));
+    assert.match(out.error, /initial capital/);
+    assert.ok(out.results.every(row => row.report === null));
+    assert.equal(out.chartRestored, true);
+    assert.deepEqual(fx.events.map(([kind]) => kind), ["create", "remove"]);
+  }
+});
+
+test("sweep withdraws the score on late capital conflict even when the report object is unchanged", async () => {
+  const fx = strategySweepFixture("late-capital", { capital: { value: 100000, metadata: [capitalMetadata] } });
+  const out = await fx.run([{ label: "first", inputs: {} }], await fx.capture());
+  assert.equal(out.status, "held");
+  assert.equal(out.results[0].report, null);
+  assert.equal(out.chartRestored, true);
+  assert.match(out.error, /initial capital/);
+});
+
+test("sweep withdraws the last report when final input verification fails but cleanup succeeds", async () => {
+  const fx = strategySweepFixture("late-input-failure", { capital: { value: 100000, metadata: [capitalMetadata] } });
+  const out = await fx.run([{ label: "first", inputs: {} }], await fx.capture());
+  assert.equal(out.chartRestored, true);
+  assert.equal(out.status, "held");
+  assert.match(out.error, /late input read failed/);
+  assert.equal(out.results[0].status, "held");
+  assert.equal(out.results[0].report, null);
 });
 
 test("strategy input sweep reuses one fixed study, applies only the delta and restores omitted inputs", async () => {
