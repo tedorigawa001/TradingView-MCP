@@ -1,4 +1,38 @@
-# 0.1.51 distribution candidate (preparation pending)
+# 0.1.52 distribution candidate
+
+Commit `fa20821` changes `src/tradingview.ts` and its regression tests.
+The sandbox hashes bounded Pine text and verifies current initial capital
+against the target strategy. A failed final check withdraws the affected
+scores. The 227 paths in `npm-js-0.1.52.json` match 0.1.51 exactly.
+Their SHA-256 is `1941967d883425b664363faaaf89ae15bd431aaae59c1494784c00148e9a9fee`.
+No dependency versions changed.
+
+## Preparation and separate approval B
+
+The 0.1.52 preparation uses the same limits as 0.1.51. The new campaign
+in `scripts/package-approval.mjs` has a 64 MiB ceiling.
+
+```
+0 prior + 524,288 preparation + 51,380,224 B maximum + 2,097,152 release stages
++ 6,291,456 fixed margin + 6,815,744 unallocated = 67,108,864 bytes
+```
+
+* Preparation `package-2026-12-07-reverify-0.1.52-prep01` reserves 512 KiB
+  including the future approval B slot. Check its local `status.json` and
+  `readback.json` for the outcome. This document is a frozen input.
+* Execution B `package-2026-12-07-reverify-0.1.52` requires a separate receipt
+  bound to the campaign, preparation status and input manifest. Its 49 MiB
+  maximum covers the isolated build, pack and extracted-package checks.
+* Release stages have a separate 2 MiB allowance. Neither margin is available
+  for automatic use. Deletion does not refund charges. Keep the existing STOP
+  and the protected 765 bytes intact.
+
+The prior preparation status, B result, publication readback and publication
+status are verified by SHA-256 and checked as a chain. The prior campaign
+carries no reservation into 0.1.52. Preparation does not authorize execution B,
+tagging, pushing, npm authentication or publication.
+
+# 0.1.51 distribution candidate (history)
 
 The approved JS allowlist is unchanged: the same 227 paths and SHA-256
 `1941967d883425b664363faaaf89ae15bd431aaae59c1494784c00148e9a9fee`, now fixed
@@ -9,37 +43,17 @@ the dependency floors in package.json to `fast-xml-parser ^5.12.1` and
 package.json, the two root version fields of package-lock.json and both
 distribution version fields are 0.1.51.
 
-## New 64 MiB campaign
+### Outcome
 
-The user approved releasing 0.1.51 by the same procedure as 0.1.50, in a new
-64 MiB campaign. The authoritative configuration is `scripts/package-approval.mjs`:
-
-```
-0 prior + 524,288 preparation + 51,380,224 B maximum + 2,097,152 release stages
-+ 6,291,456 fixed margin + 6,815,744 unallocated = 67,108,864 (64 MiB)
-```
-
-* Preparation: `package-2026-12-06-reverify-0.1.51-prep01` (512 KiB, the same
-  six slots as before, including the future approval-b.json slot).
-* Execution B: `package-2026-12-06-reverify-0.1.51` (49 MiB, the same eight
-  buckets as before).
-* The 2 MiB release-stage reservation is held for the later npm login,
-  preflight, publication and readback records. Preparation and B cannot use it.
-* Neither margin is available for automatic use. No refunds after deletion.
-
-The 0.1.50 records carry no reservation into the new campaign. They are bound
-as history by SHA-256, and preparation and B check the chain:
-
-* the ready 0.1.50 preparation status,
-* the passed 0.1.50 B result that binds that status and its input manifest and
-  produced the artifact (888,510 bytes, `1999b7a5...`),
-* the verify02 readback and its status: four confirmed verdicts, the
-  release-stage total of 380,928 bytes, and a published version 0.1.50 whose
-  tarball digest equals the B artifact.
-
-This change permits the version/configuration update, synthetic tests and the
-single 0.1.51 preparation with readback only. No B receipt, compiler emission,
-npm pack, commit, publication, DOT or production operation is authorized here.
+* Preparation `package-2026-12-06-reverify-0.1.51-prep01` passed 57 tests
+  and six syntax checks with unchanged inputs. B passed and produced
+  `verified-0.1.51.tgz` (888,510 bytes, 230 regular files, 227 JS).
+  SHA-256 was `631199ef1975fb79da8f23c420d226f4283335235593c03cc1c4d32f721b7246`.
+  The cumulative charge through B was 20,786,584 bytes.
+* Tag `v0.1.51` points to `d2516c2`. The initial publication readback
+  was unconfirmed. The anonymous verify01 run confirmed the version, tag,
+  tarball and install metadata with four GETs and zero PUTs. The cumulative
+  release-stage reservation was 311,296 bytes.
 
 # 0.1.50 distribution candidate (history)
 
