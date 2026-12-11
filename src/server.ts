@@ -21,6 +21,7 @@ import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.
 import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
 import { runStrategyMonteCarlo, strategyMonteCarloSchema } from "./strategyMonteCarlo.js";
 import { analyzeStrategyTradeDependence, tradeDependenceSchema } from "./strategyTradeDependence.js";
+import { stressStrategyCosts, strategyCostStressSchema } from "./strategyCostStress.js";
 import { checkReplayScenario, replayScenarioSchema } from "./replayScenario.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
   researchPeriodUsagePreflightSchema,
@@ -6593,6 +6594,20 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     async (input) => {
       try { return jsonResult(diagnoseStrategyTradeOverlap(input)); }
       catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "stress_test_execution_costs",
+    {
+      description: "Compare supplied fills with offline execution-cost scenarios using session and event spreads, decay, " +
+        "delayed mid prices, slippage, additional gaps, commissions and lot rounding. Returns net P&L, drawdown and break-even cost.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: strategyCostStressSchema.shape,
+    },
+    async input => {
+      try { return jsonResult(stressStrategyCosts(input), true); }
+      catch (error) { return errorResult(error); }
     },
   );
 
