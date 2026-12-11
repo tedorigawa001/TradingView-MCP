@@ -16,6 +16,7 @@ import { proxyRunOf, rederiveReturns } from "./riskReturnRederivation.js";
 import { FORECAST_LOSS_CONTRACT, compareForecastLosses } from "./forecastLossComparison.js";
 import { ForecastLossJournalStore, forecastSetEnvelope, summarizePriorOverlap } from "./forecastLossJournal.js";
 import { declareForwardPeriodInputSchema, shortenForwardPeriodInputSchema } from "./forwardPeriod.js";
+import { ForwardTestLedger, forwardStartSchema, forwardStatusSchema, forwardWriteSchema } from "./forwardTestLedger.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
   researchPeriodUsagePreflightSchema,
   RESEARCH_PERIOD_USAGE_BATCH_MAX, summarizeAssessment } from "./researchPeriodUsage.js";
@@ -269,6 +270,7 @@ export interface ServerDeps {
    * adapter has none, so production leaves it unset and the check holds.
    */
   replayPublisher?: ReplayPublisherReader;
+  forwardTests?: ForwardTestLedger;
   /** Test seam; production uses the process-wide file lock by default. */
   chartOperationLock?: Pick<ChartOperationLock, "acquire">;
   backtestSandboxPath?: string;
@@ -466,7 +468,7 @@ const SERVER_VERSION: string = (() => {
   }
 })();
 
-export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher }: ServerDeps): McpServer {
+export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
   const chartOperations = new SerialOperationQueue(chartOperationLock ?? new ChartOperationLock());
   const sandboxPath = backtestSandboxPath ?? (chartOperationLock ? undefined : `${resolveChartOperationLockPath()}.backtest-pending.json`);
   const backtestOperation = (operation: () => Promise<ToolResult>) => chartOperations.run(async () => {
@@ -5832,6 +5834,39 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       } catch (err) { return errorResult(err); }
     },
   );
+
+  const forwardCall = async (operation: () => Promise<unknown>): Promise<ToolResult> => {
+    try { return jsonResult(await operation()); }
+    catch (e) {
+      const code = e instanceof Error && /^forward_[a-z_]+$/.test(e.message) ? e.message : "forward_unavailable";
+      return errorResult(new Error(code));
+    }
+  };
+  server.registerTool("start_forward_test", {
+    description: "Preview a local forward ledger on an exact own Pine study in Realtime mode. Use a minute resolution, " +
+      "its mode input ID and four exact plot titles (confirmed close UTC milliseconds, balance, signed units, wait minutes). " +
+      "Repeat with confirm:true and the preview binding_sha256 to open it. No scheduling, chart changes or orders.",
+    inputSchema: forwardStartSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, args => forwardCall(() => chartOperations.run(() => forwardTests.start(tv, args))));
+  server.registerTool("record_forward_test", {
+    description: "Read the bound chart twice and append confirmed Pine snapshots once to the local ledger. " +
+      "Requires confirm:true and binding_sha256. Gaps, changed settings and conflicting rows reject the entire batch. No orders.",
+    inputSchema: forwardWriteSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, args => forwardCall(() => chartOperations.run(() => forwardTests.record(tv, args))));
+  server.registerTool("get_forward_test_status", {
+    description: "Read the local forward ledger binding, state, count and last 1-100 observations (default 1). " +
+      "Open means accepting records, not proof of current monitoring. No chart access.",
+    inputSchema: forwardStatusSchema,
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, args => forwardCall(() => forwardTests.status(args)));
+  server.registerTool("stop_forward_test", {
+    description: "Permanently close this local ledger ID with confirm:true and binding_sha256. Preserve history. " +
+      "Does not change charts, collectors, alerts or positions.",
+    inputSchema: forwardWriteSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  }, args => forwardCall(() => forwardTests.stop(args)));
 
   server.registerTool(
     "declare_forward_period",

@@ -216,15 +216,20 @@ test('actual finalization and writer use Windows paths for success, identity dri
   }
 });
 
-test('fixed 227 paths, package metadata and shared dependencies match the published 0.1.51 allowlist',()=>{
+test('development adds only the forward ledger to the fixed 227 release paths',()=>{
   const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.52.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
     lock=JSON.parse(readFileSync(new URL('../../package-lock.json',import.meta.url))),
     previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.51.json',import.meta.url)));
-  assert.equal(validateManifest(m,p,lock).length,227);
+  // Retain the released manifest and verifier. The next release needs its own pinned manifest.
+  const added='build/forwardTestLedger.js';
+  assert.deepEqual(p.files,[...m.files,added].sort());
+  const baseline={...p,files:p.files.filter(file=>file!==added)};
+  assert.equal(validateManifest(m,baseline,lock).length,227);
+  assert.throws(()=>validateManifest(m,p,lock),/package_files/);
   assert.deepEqual([m.files,m.pathsSha256,m.excluded,m.requiredShared],
     [previous.files,previous.pathsSha256,previous.excluded,previous.requiredShared]);
   for(const mutation of ['swap','missing','version','bin']){
-    const a=structuredClone(m),b=structuredClone(p);
+    const a=structuredClone(m),b=structuredClone(baseline);
     if(mutation==='swap')a.files[0]='build/not-approved.js';
     if(mutation==='missing')b.files=b.files.slice(1);
     if(mutation==='version')b.version='0.1.51';

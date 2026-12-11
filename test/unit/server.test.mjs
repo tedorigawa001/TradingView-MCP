@@ -1354,6 +1354,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "get_event_study_journal",
       "get_execution_snapshot",
       "get_exploratory_policy_rate_history",
+      "get_forward_test_status",
       "get_futures_flow_context",
       "get_indicator_graphics",
       "get_indicator_inputs",
@@ -1396,6 +1397,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "prepare_native_bar_recording",
       "prune_native_bar_history",
       "reconcile_gold_open_interest",
+      "record_forward_test",
       "record_native_bar_snapshot",
       "record_research_period_usage",
       "record_research_period_usage_batch",
@@ -1433,8 +1435,10 @@ test("exposes exactly the expected tools including the indicator table study", a
       "set_timeframe",
       "shorten_forward_period",
       "start_chart_replay",
+      "start_forward_test",
       "step_chart_replay",
       "stop_chart_replay",
+      "stop_forward_test",
       "stress_test_strategy",
       "summarize_backtest_ledger",
       "sweep_strategy_inputs",
@@ -1809,7 +1813,7 @@ async function nativeMcpFixture(t, hooks = {}) {
 test("105-3 MCP exposes nine gated tools, strict no-import inputs and accurate side-effect hints", async (t) => {
   const client = await connectedClient(makeDeps()); t.after(() => client.close());
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 143);
+  assert.equal(tools.length, 147);
   for (const name of ["prepare_native_bar_recording", "get_native_bar_recording_status", "get_native_bar_history",
     "get_native_bar_history_as_of", "prepare_native_bar_history_prune", "prepare_native_bar_clock_recovery"]) {
     assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
