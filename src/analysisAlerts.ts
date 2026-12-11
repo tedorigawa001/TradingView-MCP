@@ -1,3 +1,10 @@
+import { z } from "zod";
+import type { AuditAlert, AuditStudy, TradingView } from "./tradingview.js";
+import { canonicalDefinitionHash as digest } from "./canonicalDefinition.js";
+import { lstat, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { assertNotSymbolicLink, openExclusiveFile, posixModeEnforced, readRegularFileWithStat, syncDirectoryEntry } from "./fsDurability.js";
+
 import { createHash } from "node:crypto";
 import { normalizeResolution, type AnalysisOverlayState } from "./analysisOverlay.js";
 import type { Alert } from "./tradingview.js";
@@ -110,4 +117,315 @@ export function matchExistingAnalysisAlerts(
     }
     return { plan, status: mismatches.length === 0 ? "exact" : "conflict", alert, mismatches };
   });
+}
+
+const id = z.number().int().positive().safe();
+const label = z.string().min(1).max(256);
+const primitive = z.union([z.string().max(8192), z.boolean(), z.number().finite()]);
+export const auditTarget = z.object({
+  chart_index: z.number().int().min(0).max(31), study_id: label, pine_id: label, version: label,
+}).strict();
+const setting = z.object({ id: label, name: label, value: primitive }).strict();
+const snapshot = auditTarget.extend({ symbol: label, timeframe: label, settings: z.array(setting).min(1).max(1024) }).strict();
+const fingerprint = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const pinnedSnapshot = z.object({ snapshot, sha256: fingerprint }).strict();
+const exception = z.object({ id: label, name: label, from: primitive.nullable(), to: primitive.nullable() }).strict();
+export const compareAlertSettingsSchema = z.object({
+  original: pinnedSnapshot, diagnostic: pinnedSnapshot, allowed: z.array(exception).max(32).default([]),
+}).strict();
+export function pinAuditSnapshot(value: AuditStudy["snapshot"]) {
+  const data = snapshot.parse(value);
+  if (new Set(data.settings.map(x => x.id)).size !== data.settings.length) throw new Error("duplicate setting identity");
+  for (const name of ["Initial Capital", "Calculate Strategy on every Tick(s)"]) {
+    if (data.settings.filter(x => x.name === name).length !== 1) throw new Error("required strategy Property unavailable");
+  }
+  data.settings.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return { snapshot: data, sha256: digest(data) };
+}
+export function compareAlertSettings(args: z.infer<typeof compareAlertSettingsSchema>) {
+  const a = pinAuditSnapshot(args.original.snapshot), b = pinAuditSnapshot(args.diagnostic.snapshot);
+  if (a.sha256 !== args.original.sha256 || b.sha256 !== args.diagnostic.sha256) throw new Error("settings digest mismatch");
+  const changes: Array<{ field: string; allowed: boolean; from?: string; to?: string; before?: z.infer<typeof setting> | null; after?: z.infer<typeof setting> | null }> = [];
+  for (const field of ["symbol", "timeframe"] as const) {
+    if (a.snapshot[field] !== b.snapshot[field]) changes.push({ field, from: a.snapshot[field], to: b.snapshot[field], allowed: false });
+  }
+  const byName = (rows: typeof a.snapshot.settings) => {
+    const map = new Map(rows.map(row => [row.name, row]));
+    if (map.size !== rows.length) throw new Error("ambiguous strategy setting label");
+    return map;
+  };
+  const left = byName(a.snapshot.settings), right = byName(b.snapshot.settings);
+  const allowances = new Map(args.allowed.map(rule => [rule.name, rule]));
+  if (allowances.size !== args.allowed.length) throw new Error("duplicate setting exception");
+  const used = new Set<string>();
+  const remapped = [];
+  for (const name of new Set([...left.keys(), ...right.keys()])) {
+    const before = left.get(name), after = right.get(name);
+    // Pine renumbers the tester Properties when the diagnostic adds a script input.
+    if (before && after && before.id !== after.id) {
+      remapped.push({ name, original_id: before.id, diagnostic_id: after.id });
+    }
+    if (before && after && before.value === after.value) continue;
+    const id = (after ?? before)!.id;
+    const rule = allowances.get(name);
+    const allowed = !!rule && rule.id === id && rule.from === (before?.value ?? null) && rule.to === (after?.value ?? null);
+    if (allowed) used.add(name);
+    changes.push({ field: id, before: before ?? null, after: after ?? null, allowed });
+  }
+  const unused = args.allowed.filter(rule => !used.has(rule.name)).map(rule => rule.name);
+  return {
+    status: changes.some(x => !x.allowed) || unused.length ? "held" : "compatible",
+    unused_allowances: unused, original: a.sha256, diagnostic: b.sha256, remapped,
+    versions: [a.snapshot, b.snapshot].map(x => ({ pine_id: x.pine_id, version: x.version })), changes
+  };
+}
+
+type AuditApi = Pick<TradingView, "getAuditAccount" | "getAuditAlerts" | "getAlertEvents" | "getAuditStudy" | "changeAuditAlerts" | "listAlerts">;
+export const reconcileFillSchema = z.object({ alert_id: id, fire_id: id, target: auditTarget, comparison: compareAlertSettingsSchema.optional() }).strict();
+export const fillTemplate = "MCP FILL | id={{strategy.order.id}} | price={{strategy.order.price}} | side={{strategy.order.action}} | qty={{strategy.order.contracts}} | comment={{strategy.order.comment}} | bar={{time}} | fired={{timenow}}";
+const held = (reason: string) => ({ status: "held" as const, reason });
+function parseFill(message: string) {
+  const parts = message.split(" | ");
+  const fields = new Map<string, string>();
+  for (const part of parts.slice(1)) {
+    const split = part.indexOf("=");
+    if (split < 1 || fields.has(part.slice(0, split))) return null;
+    fields.set(part.slice(0, split), part.slice(split + 1));
+  }
+  const price = Number(fields.get("price")), qty = Number(fields.get("qty")), side = fields.get("side");
+  const dt = (key: string) => {
+    const s = fields.get(key);
+    return s && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(s) ? Date.parse(s) : NaN;
+  };
+  const bar = dt("bar"), fired = dt("fired"), order = fields.get("id");
+  if (!order || !fields.get("price")?.trim() || !Number.isFinite(price) || !(qty > 0 && Number.isFinite(qty)) ||
+    !["sell", "buy"].includes(side ?? "") || !Number.isFinite(bar) || !Number.isFinite(fired) || fired < bar) return null;
+  return { order, price, qty, buy: side === "buy", bar, fired, comment: fields.get("comment") };
+}
+export async function reconcileStrategyFill(tv: AuditApi, args: z.infer<typeof reconcileFillSchema>) {
+  const [alert] = await tv.getAuditAlerts([args.alert_id]);
+  if (!alert || alert.mode !== "strategy") return held("order_fill_alert_required");
+  const log = await tv.getAlertEvents(alert.id);
+  if (log.status !== "events") return held(log.status);
+  const event = log.events.find(e => e.fire_id === args.fire_id);
+  if (!event || event.message_truncated) return held("complete_event_unavailable");
+  const fill = parseFill(event.message);
+  if (!fill || Math.floor(fill.fired / 1000) !== Math.floor(Date.parse(event.fire_time) / 1000) ||
+    Date.parse(event.fire_time) < Date.parse(alert.created) || Date.parse(event.fire_time) > Date.parse(alert.expires) ||
+    (event.bar_time !== null && Date.parse(event.bar_time) !== fill.bar)) return held("fill_time_or_message_unconfirmed");
+  const study = await tv.getAuditStudy(args.target, true);
+  const s = study.snapshot;
+  const tester = pinAuditSnapshot(s);
+  let bound = s;
+  if (args.comparison) {
+    const result = compareAlertSettings(args.comparison);
+    if (result.status !== "compatible" || result.original !== tester.sha256) return held("version_comparison_unconfirmed");
+    bound = args.comparison.diagnostic.snapshot;
+  }
+  if (bound.symbol !== alert.symbol || bound.timeframe !== alert.timeframe || bound.pine_id !== alert.pineId || bound.version !== alert.version ||
+    digest(Object.fromEntries(bound.settings.map(x => [x.id, x.value]))) !== digest(alert.inputs)) return held("alert_tester_configuration_differs");
+  const orders = study.fills.filter(x => x.id === fill.order && x.price === fill.price && x.buy === fill.buy && x.qty === fill.qty);
+  if (orders.length !== 1) return held("tester_exit_order_missing_or_ambiguous");
+  const [order] = orders;
+  if (fill.comment !== undefined && fill.comment !== order.comment) return held("tester_order_comment_differs");
+  // filledOrders.tm is not the tester exit timestamp. Prove the order-to-trade
+  // join in both directions before using the trade's timestamp as evidence.
+  const sameExecution = (x: {price:number; qty:number; buy:boolean}) =>
+    x.price === order.price && x.qty === order.qty && x.buy === order.buy;
+  const possibleOrders = study.fills.filter(x => x.comment === order.comment && sameExecution(x));
+  const matches = study.exits.filter(x => x.label === order.comment && sameExecution(x));
+  if (possibleOrders.length !== 1 || matches.length !== 1) return held("tester_trade_missing_or_ambiguous");
+  if (matches[0].time !== fill.bar && matches[0].time !== fill.fired) return held("tester_exit_time_differs");
+  for (const other of log.events) {
+    if (other.fire_id === event.fire_id) continue;
+    if (other.message_truncated) return held("incomplete_fire_history");
+    const f = parseFill(other.message);
+    if (f && f.bar === fill.bar && f.order === fill.order && f.buy === fill.buy && f.price === fill.price && f.qty === fill.qty) return held("multiple_fires_for_tester_exit");
+  }
+  if (!log.next_cursor || (await tv.getAlertEvents(alert.id, log.next_cursor)).status !== "no_new_events") return held("fire_log_changed");
+  if (digest(await tv.getAuditStudy(args.target, true)) !== digest(study)) return held("tester_changed");
+  const [again] = await tv.getAuditAlerts([alert.id]);
+  if (!again || digest(again) !== digest(alert)) return held("alert_changed");
+  return {
+    status: "matched" as const, alert_id: alert.id, fire_id: event.fire_id, order_id: order.id, order_type: order.type,
+    side: fill.buy ? "buy" : "sell", quantity: fill.qty, price: fill.price, bar_time: new Date(fill.bar).toISOString(),
+    fire_time: event.fire_time, tester_time: new Date(matches[0].time).toISOString(),
+    tester_time_precision: matches[0].time === fill.bar ? "bar" : "fire_second", report_index: matches[0].index, settings_sha256: tester.sha256, comparison: args.comparison ? { diagnostic: args.comparison.diagnostic.sha256, allowed: args.comparison.allowed } : null
+  };
+}
+
+const key = z.string().uuid();
+const ownership = z.object({ id, fingerprint }).strict();
+const receipt = z.object({ account: fingerprint, order: ownership, calls: ownership, expires: z.string().datetime({ offset: true }) }).strict();
+const register = z.object({ action: z.literal("register"), pair_id: key, order_id: id, calls_id: id, confirm: z.boolean().default(false) }).strict();
+const review = z.object({ action: z.literal("check"), pair_id: key, confirm: z.boolean().default(false), fill: reconcileFillSchema.optional() }).strict();
+const pairAction = z.discriminatedUnion("action", [register, review]);
+export const pairSchema = z.object({
+  action: z.enum(["register", "check"]), pair_id: key, confirm: z.boolean().default(false),
+  order_id: id.optional(), calls_id: id.optional(), fill: reconcileFillSchema.optional()
+}).strict();
+export const createPairSchema = z.object({ pair_id: key, template_alert_id: id, expires: z.string().datetime({ offset: true }), confirm: z.boolean().default(false) }).strict();
+function identity(a: AuditAlert) {
+  const { active, hasError, lastFire, ...definition } = a;
+  return { id: a.id, fingerprint: digest(definition) };
+}
+function verifyPair(order: AuditAlert | undefined, calls: AuditAlert | undefined, account: number) {
+  if (!order || !calls || order.id === calls.id || order.mode !== "strategy" || calls.mode !== "alerts" ||
+    !order.externalOff || !calls.externalOff || !order.active || !calls.active || order.hasError || calls.hasError ||
+    order.symbol !== calls.symbol || order.timeframe !== calls.timeframe || order.pineId !== calls.pineId || order.version !== calls.version ||
+    digest({ ...order.condition, strategy_mode: "alerts" }) !== digest(calls.condition) ||
+    digest(order.sourceSymbol) !== digest(calls.sourceSymbol)) throw new Error("alert pair identity, settings, mode or log-only delivery unconfirmed");
+  // Each server expiry remains in effect independently; wait for both before deleting on timeout.
+  return receipt.parse({ account: digest(account), order: identity(order), calls: identity(calls), expires: new Date(Math.max(Date.parse(order.expires), Date.parse(calls.expires))).toISOString() });
+}
+async function checkDirectory(dir: string) {
+  await assertNotSymbolicLink(dir, "alert pair directory");
+  const st = await lstat(dir);
+  if (!st.isDirectory() || (posixModeEnforced() && (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0))) throw new Error("alert pair directory must be private");
+}
+async function loadRecord(dir: string, name: string, maxBytes = 4096) {
+  try {
+    await checkDirectory(dir);
+    const { bytes, stat } = await readRegularFileWithStat(join(dir, name), "alert pair receipt", maxBytes);
+    if (stat.nlink !== 1 || (posixModeEnforced() && (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0))) throw new Error("unsafe alert pair receipt");
+    return JSON.parse(bytes.toString("utf8"));
+  }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
+}
+async function saveOnce(dir: string, name: string, data: unknown) {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await checkDirectory(dir);
+  const file = await openExclusiveFile(join(dir, name), "alert pair receipt");
+  try { await file.writeFile(JSON.stringify(data)); await file.sync(); } finally { await file.close(); }
+  await syncDirectoryEntry(dir);
+}
+export async function manageAuditPair(tv: AuditApi, dir: string, input: z.infer<typeof pairSchema>, now = Date.now()) {
+  const args = pairAction.parse(input);
+  const name = key.parse(args.pair_id) + ".json";
+  const stored = await loadRecord(dir, name);
+  const account = await tv.getAuditAccount();
+  if (args.action === "register") {
+    if (args.order_id === args.calls_id) throw new Error("pair IDs must differ");
+    if (await loadRecord(dir, args.pair_id + ".create")) {
+      const issuedOrder = await loadRecord(dir, args.pair_id + ".strategy.issued");
+      const issuedCalls = await loadRecord(dir, args.pair_id + ".alerts.issued");
+      if (issuedOrder?.id !== args.order_id || issuedCalls?.id !== args.calls_id) return held("issued_pair_ids_unconfirmed");
+    }
+    const rows = await tv.getAuditAlerts([args.order_id, args.calls_id]);
+    const record = verifyPair(rows.find(x => x.id === args.order_id), rows.find(x => x.id === args.calls_id), account);
+    if (stored && digest(stored) !== digest(record)) return held("pair_id_already_bound");
+    if (await tv.getAuditAccount() !== account) return held("alert_account_changed");
+    if (args.confirm && !stored) await saveOnce(dir, name, record);
+    return { status: args.confirm ? "registered" : "preview", pair_id: args.pair_id, ...record };
+  }
+  if (!stored) return held("pair_not_registered");
+  const record = receipt.parse(stored), owned = [record.order, record.calls];
+  const read = async () => {
+    if (digest(await tv.getAuditAccount()) !== record.account) throw new Error("registered alert account changed");
+    const rows = await tv.getAuditAlerts(owned.map(o => o.id));
+    if (await tv.getAuditAccount() !== account) throw new Error("alert account changed during read");
+    for (const row of rows) if (!owned.some(o => o.id === row.id && o.fingerprint === identity(row).fingerprint)) throw new Error("alert identity changed");
+    return rows;
+  };
+  const rows = await read();
+  const expired = now >= Date.parse(record.expires);
+  const closing = name + ".closing";
+  const prior = await loadRecord(dir, closing);
+  if (prior && prior.receipt !== digest(record)) return held("cleanup_record_mismatch");
+  let reason: string | null = prior?.reason ?? (expired ? "expired" : null);
+  if (!reason && args.fill) {
+    if (args.fill.alert_id !== record.order.id) return held("fill_belongs_to_another_alert");
+    const match = await reconcileStrategyFill(tv, args.fill);
+    if (match.status !== "matched" || !["STOP", "LIMIT"].includes(match.order_type)) return held("protective_exit_unconfirmed");
+    reason = "matched_exit";
+  }
+  if (!reason) return rows.length === 2 && rows.every(a => a.active && !a.hasError) ? { status: "monitoring", expires: record.expires } : held("registered_alert_missing_or_inactive");
+  if (!args.confirm) return { status: "cleanup_preview", reason, ids: owned.map(o => o.id), expires: record.expires };
+  if (!prior && rows.length !== 2) return held("registered_alert_missing_before_cleanup");
+  if (!prior) await saveOnce(dir, closing, { receipt: digest(record), reason, fire_id: args.fill?.fire_id });
+  for (const step of ["stop_alerts", "delete_alerts"] as const) {
+    const current = await read();
+    if (step === "delete_alerts" && current.some(x => x.active)) return held("stop_not_verified");
+    if (step === "delete_alerts") {
+      const archive = name + ".events";
+      const archived = await loadRecord(dir, archive, 16 * 1024 * 1024);
+      if (!archived && current.length !== 2) return held("cannot_archive_missing_alert");
+      if (archived && archived.receipt !== digest(record)) return held("archive_receipt_mismatch");
+      const logs = [];
+      for (const a of current) {
+        const log = await tv.getAlertEvents(a.id);
+        // After server expiry an empty, inactive log is explicitly inconclusive.
+        if (log.status === "history_gap" && (!("reason" in log) || log.reason !== "alert_state_unconfirmed" || a.hasError || a.lastFire !== null)) return held("incomplete_history_before_delete");
+        if (log.events.some(e => e.message_truncated)) return held("truncated_history_before_delete");
+        const entry = { alert_id: a.id, ...log };
+        if (archived && !archived.logs?.some((old: unknown) => digest(old) === digest(entry))) return held("archived_history_changed");
+        logs.push(entry);
+      }
+      if (!archived) {
+        const evidence = { receipt: digest(record), logs };
+        await saveOnce(dir, archive, evidence);
+        if (digest(await loadRecord(dir, archive, 16 * 1024 * 1024)) !== digest(evidence)) return held("archive_readback_mismatch");
+      }
+      const verified = await read();
+      const byId = (rows: AuditAlert[]) => [...rows].sort((a, b) => a.id - b.id);
+      if (digest(byId(verified)) !== digest(byId(current))) return held("pair_changed_before_delete");
+      for (const entry of logs) {
+        const finalLog = await tv.getAlertEvents(entry.alert_id);
+        if (digest({ alert_id: entry.alert_id, ...finalLog }) !== digest(entry)) return held("archived_history_changed");
+      }
+      if (digest(byId(await read())) !== digest(byId(verified))) return held("pair_changed_before_delete");
+    }
+    const ids = current.filter(x => step === "delete_alerts" || x.active).map(x => x.id);
+    if (ids.length) await tv.changeAuditAlerts(step, { alert_ids: ids }, account);
+  }
+  if ((await read()).length) return held("delete_not_verified");
+  return { status: "closed", reason, ids: owned.map(o => o.id) };
+}
+
+export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<typeof createPairSchema>, now = Date.now()) {
+  const pairId = key.parse(args.pair_id);
+  const expires = new Date(Math.floor(Date.parse(args.expires) / 1000) * 1000).toISOString();
+  if (Date.parse(expires) <= now || Date.parse(expires) > now + 30 * 86400000) throw new Error("expiration must be within the next 30 days");
+  const account = await tv.getAuditAccount();
+  const [template] = await tv.getAuditAlerts([args.template_alert_id]);
+  if (!template || !template.active) return held("active_strategy_template_required");
+  const plan = { account: digest(account), template: identity(template), expires, pairId };
+  const planHash = digest(plan);
+  const receiptName = pairId + ".json";
+  const existing = await loadRecord(dir, receiptName);
+  const intentName = pairId + ".create";
+  const intent = await loadRecord(dir, intentName);
+  if (intent && intent.hash !== planHash || existing && !intent) return held("pair_id_already_bound");
+  if (existing) return manageAuditPair(tv, dir, { action: "check", pair_id: pairId, confirm: false }, now);
+  const names = ["strategy", "alerts"].map(mode => "MCP audit " + pairId + " " + mode);
+  if (!args.confirm) return { status: "preview", names, expires, pair_id: pairId, template_alert_id: template.id, external_notifications: false };
+  if (!intent) await saveOnce(dir, intentName, { hash: planHash });
+  const created: AuditAlert[] = [];
+  for (const [index, mode] of ["strategy", "alerts"].entries()) {
+    const name = names[index], claimName = pairId + "." + mode;
+    const condition = { ...template.condition, strategy_mode: mode };
+    const message = index === 0 ? fillTemplate : "";
+    const claim = await loadRecord(dir, claimName);
+    const named = async () => (await tv.listAlerts()).filter(a => a.name === name);
+    const issuedName = claimName + ".issued";
+    let issued = await loadRecord(dir, issuedName);
+    if (!claim) {
+      if (issued || (await named()).length) return held("alert_name_collision");
+      await saveOnce(dir, claimName, { hash: planHash });
+      const alertId = await tv.changeAuditAlerts("create_alert", {
+        symbol: template.sourceSymbol, resolution: template.timeframe, conditions: [condition],
+        message, name, expiration: expires, auto_deactivate: false, email: false, sms_over_email: false, mobile_push: false,
+        popup: false, sound_file: "", sound_duration: 0, web_hook: null
+      }, account);
+      issued = { id: id.parse(alertId), hash: planHash };
+      await saveOnce(dir, issuedName, issued);
+    }
+    if (!issued || issued.hash !== planHash || (claim && claim.hash !== planHash)) return held("creation_uncertain_do_not_resend");
+    const [a] = await tv.getAuditAlerts([id.parse(issued.id)]);
+    if (!a || a.name !== name || !a.active || !a.externalOff || a.symbol !== template.symbol || a.timeframe !== template.timeframe ||
+      a.message !== message || digest(a.condition) !== digest(condition) || digest(a.sourceSymbol) !== digest(template.sourceSymbol) ||
+      Date.parse(a.expires) !== Date.parse(expires)) return held("created_alert_readback_mismatch");
+    created.push(a);
+  }
+  return manageAuditPair(tv, dir, { action: "register", pair_id: pairId, order_id: created[0].id, calls_id: created[1].id, confirm: true }, now);
 }

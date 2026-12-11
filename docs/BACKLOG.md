@@ -2871,6 +2871,13 @@ EURGBP, AUDNZD, XAUUSD, EURJPY, GBPJPY)、内包足→片側フェイクブレ�
 | 103-10 ✅ | `src/fxHistoryExport.ts`、`src/fxHistoryExportCli.ts` | 全体の書き出しが100万本を超えると書き出せない(10平日の振り返りで1晩2回の日次の収集では、1つの銘柄のマニフェストが2年ほどで100万本を超え(1年に約520回、約50.8万本)、すべての収集と取得が要る読み手が全体を受け取れない) | `--all --split`(1回の読み込みから、100万本までの部分に分けて書き、部分を合わせると全体に戻る。全体は2000万本まで) |
 | 103-11 ✅ | `src/fsDurability.ts`、`src/fxHistoryExportCli.ts`、`src/fxHistoryExport.ts`、`src/firstSeenStore.ts`、`src/stampedAheadRepair.ts`、`src/firstSeenRepairCli.ts`、`src/collectionHealth.ts`、`src/fxHistoryRunLog.ts`、`src/cot.ts`、`src/futuresOpenInterestHistory.ts`、`src/policyRateOfficialHistory.ts`、`src/macroSurpriseEvidence.ts` | 0.1.43 の独立したセキュリティレビューの指摘(中1・低4・情報1): 他人が書ける出力先で書き出しの一時ディレクトリをすり替えられる、ロックの名前のファイルを所有者と大きさを見ずに丸ごと読む、未来の時刻の記録が時計を直しても初見の記録の追記を止め続ける、ストアの場所の FIFO で生存確認と収集が止まる、未来の日付の CFTC の行1つで COT の初見の記録が止まる、手動の取得の未来の時刻を生存確認が見ない | 出力先のディレクトリの検査と一時ディレクトリ・一時ファイルの同一性の確認、ロックは所有者と大きさを先に見て128バイトまで読む、`tradingview-mcp-repair-first-seen`、O_NONBLOCK、記録の日付より後の行を除いて記録、どちらの起動の種類でも `fx_history_clock_ahead`。`--output` の親の realpath。レビュー後: 一時ファイルは検査した出力先の中、`/` までの上のディレクトリも検査、確かめるだけの実行は拒まない、修復は10のストアでロックはすべてかなしか・信号で解放・殺された実行の残りを報告して使い直す・生のバイトのまま、通知はすべてのストアを名指す。最終確認後: リンクの後の検査がたどる先も見る、名乗らないロックはストアの規則で判定、`--recollect` は要る記録も移す、信号は区切りで効き要約を書いてから終わる |
 
+## ストラテジーのアラート検証
+
+1. **発火履歴の差分取得（`get_alert_events`）**　指定したアラートの発火を古い順に返す。発火IDを使い、同じ5分間のエントリーと決済、再取得、履歴欠落、未発火を区別する。
+2. **約定通知とテスター明細の照合（`reconcile_strategy_fill_alert`）**　対象の戦略・固定版・設定を揃え、注文ID・約定価格・時刻で突合する。同一足の複数約定や部分決済では候補が一意の場合だけ一致とする。
+3. **検証用アラート2件の作成・期限管理（`create_strategy_alert_pair`・`manage_strategy_alert_pair`）**　注文約定専用と `alert()` 専用を対で記録し、外部通知の設定を読み戻す。照合完了または期限到達時には、作成時に記録したIDの2件だけを終了する。
+4. **元版と診断版の設定差分（`get_strategy_settings_snapshot`・`compare_strategy_settings`）**　Pine固定版、銘柄、時間足、Inputs、Propertiesを記録する。「ティックごとに再計算」など検証で許可した差を明示し、予定外の差があれば照合を保留する。
+
 ## 運用メモ
 
 - **MCP サーバーはビルド更新後に再接続が必要**: サーバープロセスは起動時の `build/` を使い続けるため、新ツールはセッション再接続まで見えない(実分析時に `get_indicator_graphics` が未露出で直接実行により回避)。README に記載する

@@ -3,6 +3,107 @@ import { nativeSeriesContextSchema } from "./nativeBarEvidence.js";
 import type { NativeBarSeriesContext } from "./nativeBarEvidence.js";
 import { SMA_TEN_STUDY_ID, type MovingAverageSnapshot } from "./movingAverageContext.js";
 
+export interface AlertEventCursor {
+  alert_id: number;
+  fire_id: number;
+}
+
+// Serialized into the authenticated TradingView page. Keep all runtime dependencies local.
+async function readAlertEvents(alertId: number, cursor: AlertEventCursor | null) {
+  function id(value: unknown) {
+    const n = typeof value === "string" && /^[1-9]\d*$/.test(value) ? Number(value) : value;
+    if (typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0) throw new Error("invalid alert or fire ID");
+    return n;
+  }
+  id(alertId);
+  if (cursor) {
+    if (cursor.alert_id !== alertId) throw new Error("cursor belongs to another alert");
+    id(cursor.fire_id);
+  }
+
+  const signal = AbortSignal.timeout(25_000);
+  const pageSize = 50;
+  async function read(route: "get_alerts" | "list_fires", params: Record<string, unknown>) {
+    const response = await fetch("https://pricealerts.tradingview.com/" + route, {
+      method: "POST", credentials: "include", redirect: "error", cache: "no-store", signal,
+      // TradingView accepts a JSON string with the browser’s default text/plain content type.
+      body: JSON.stringify({ payload: { alert_ids: [alertId], ...params } }),
+    });
+    if (!response.ok) throw new Error("alert history HTTP " + response.status);
+    const data = await response.json();
+    if (data?.s !== "ok" || !Array.isArray(data.r)) throw new Error("alert history response unavailable");
+    return data.r as Record<string, unknown>[];
+  }
+
+  function time(value: unknown) {
+    if (typeof value !== "string" || !/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ||
+        !Number.isFinite(Date.parse(value))) throw new Error("invalid alert timestamp");
+    return value;
+  }
+  async function metadata() {
+    const rows = await read("get_alerts", {});
+    if (rows.length !== 1 || id(rows[0].alert_id) !== alertId) throw new Error("alert identity unavailable");
+    const row = rows[0];
+    if (typeof row.active !== "boolean" || !("last_error" in row)) throw new Error("alert state unavailable");
+    return {
+      created: time(row.create_time), active: row.active, has_error: !!row.last_error,
+      last: row.last_fire_time === null ? null : time(row.last_fire_time),
+    };
+  }
+  function event(row: Record<string, unknown>) {
+    if (id(row.alert_id) !== alertId) throw new Error("unexpected alert in fire history");
+    if (typeof row.message !== "string") throw new Error("alert message unavailable");
+    return {
+      alert_id: alertId, fire_id: id(row.fire_id), fire_time: time(row.fire_time),
+      bar_time: row.bar_time == null ? null : time(row.bar_time),
+      message: row.message.slice(0, 4096), message_truncated: row.message.length > 4096,
+    };
+  }
+
+  const hold = (reason: string) => ({
+    status: "history_gap" as const, reason, events: [], next_cursor: cursor,
+  });
+  const start = await metadata();
+  const pending: ReturnType<typeof event>[] = [];
+  let previous: ReturnType<typeof event> | undefined;
+  let found = false;
+  let end = false;
+  let newestTime: string | null = null;
+  for (let page = 0; page < 4; page++) {
+    const params: Record<string, unknown> = { limit: pageSize };
+    if (previous) params.before = previous.fire_id;
+    const rows = await read("list_fires", params);
+    if (rows.length > pageSize) return hold("page_size_exceeded");
+    for (const row of rows) {
+      const current = event(row);
+      if (previous && (current.fire_id >= previous.fire_id ||
+          Date.parse(current.fire_time) > Date.parse(previous.fire_time))) return hold("unstable_event_order");
+      previous = current;
+      newestTime ??= current.fire_time;
+      if (current.fire_id === cursor?.fire_id) {
+        found = true;
+        break;
+      }
+      pending.push(current);
+    }
+    end = rows.length < pageSize;
+    if (end || found) break;
+  }
+  const finish = await metadata();
+  if (JSON.stringify(start) !== JSON.stringify(finish)) return hold("alert_changed");
+  if ((newestTime === null) !== (start.last === null) ||
+      (newestTime && start.last && Date.parse(newestTime) !== Date.parse(start.last))) return hold("latest_fire_unavailable");
+  if (cursor && !found) return hold(end ? "cursor_missing" : "scan_limit");
+  if (!end && !found) return hold("scan_limit");
+  if (!newestTime && (!start.active || start.has_error)) return hold("alert_state_unconfirmed");
+  const events = pending.reverse();
+  const last = events.at(-1);
+  return {
+    status: last ? "events" : found ? "no_new_events" : "never_fired",
+    events, next_cursor: last ? { alert_id: alertId, fire_id: last.fire_id } : cursor,
+  };
+}
+
 export interface StudyRef {
   id: string;
   name: string;
@@ -2192,6 +2293,50 @@ export class TradingView {
         };
       })()
     `);
+  }
+
+  getAuditStudy(target: AuditTarget, includeFills = false): Promise<AuditStudy> {
+    return this.cdp.evaluate(`(${readAuditStudy.toString()})(${JSON.stringify(target)},${includeFills})`);
+  }
+
+  getAuditAlerts(ids: number[]): Promise<AuditAlert[]> {
+    return this.cdp.evaluate(`(async()=>{const ids=${JSON.stringify(ids)};
+      const rows=await (${readAuditAlertRows.toString()})(ids);
+      if(rows.some(r=>!ids.includes(Number(r.alert_id))) || new Set(rows.map(r=>Number(r.alert_id))).size!==rows.length) throw new Error("unexpected alert identity");
+      return rows.map(${projectAuditAlert.toString()});
+    })()`);
+  }
+
+  getAuditAccount(): Promise<number> {
+    return this.cdp.evaluate(`(() => {
+      const id=globalThis.user?.id;
+      if(!Number.isSafeInteger(id) || id<=0) throw new Error("authenticated alert account unavailable");
+      return id;
+    })()`);
+  }
+
+  async changeAuditAlerts(action: "create_alert" | "stop_alerts" | "delete_alerts", payload: Record<string, unknown>, account: number): Promise<number | null> {
+    return this.cdp.evaluate(`(async()=>{
+      const endpoint=new URL(${JSON.stringify("https://pricealerts.tradingview.com/" + action)});
+      if (!globalThis.user?.username || globalThis.user.id!==${JSON.stringify(account)} || !globalThis.BUILD_TIME) throw new Error("alert session changed");
+      endpoint.searchParams.set("log_username",globalThis.user.username);
+      endpoint.searchParams.set("build_time",String(globalThis.BUILD_TIME));
+      const r=await fetch(endpoint,{method:"POST",credentials:"include",redirect:"error",signal:AbortSignal.timeout(8000),
+        body:JSON.stringify({payload:${JSON.stringify(payload)}})});
+      const response=await r.json();
+      if(!r.ok || response.s!=="ok") throw new Error("alert change unconfirmed; read back before retry");
+      if(${JSON.stringify(action)}!=="create_alert") return null;
+      const id=Number(response.r?.alert_id);
+      if(!Number.isSafeInteger(id) || id<=0) throw new Error("created alert ID unconfirmed; do not resend");
+      return id;
+    })()`);
+  }
+
+  getAlertEvents(alertId: number, cursor?: AlertEventCursor) {
+    return this.cdp.evaluate<Awaited<ReturnType<typeof readAlertEvents>>>(
+      `(${readAlertEvents.toString()})(${JSON.stringify(alertId)}, ${JSON.stringify(cursor ?? null)})`,
+      30_000,
+    );
   }
 
   /**
@@ -4667,3 +4812,89 @@ export class TradingView {
     };
   }
 }
+
+// These readers run inside the signed-in page. Only the projection is returned to MCP.
+async function readAuditAlertRows(ids: number[]) {
+  const res = await fetch("https://pricealerts.tradingview.com/get_alerts", {
+    method: "POST", credentials: "include", redirect: "error", cache: "no-store",
+    signal: AbortSignal.timeout(8000), body: JSON.stringify({ payload: { alert_ids: ids } }),
+  });
+  if (!res.ok) throw new Error("alert metadata HTTP " + res.status);
+  const json = await res.json();
+  if (json.s !== "ok" || !Array.isArray(json.r)) throw new Error("alert metadata unavailable");
+  return json.r as Record<string, any>[];
+}
+
+function projectAuditAlert(row: Record<string, any>) {
+  const cond = row.condition;
+  const series = cond?.series?.[0];
+  if (!Array.isArray(row.conditions) || row.conditions.length !== 1 ||
+    JSON.stringify(row.conditions[0]) !== JSON.stringify(cond) ||
+    cond?.type !== "strategy" || cond.series?.length !== 1 || series?.type !== "study" ||
+    typeof series.pine_id !== "string" || typeof series.pine_version !== "string" ||
+    !series.inputs || typeof series.inputs !== "object" || Array.isArray(series.inputs)) throw new Error("strategy alert binding unavailable");
+  let symbol = row.symbol;
+  if (typeof symbol === "string" && symbol.startsWith("={")) symbol = JSON.parse(symbol.slice(1)).symbol;
+  if (typeof symbol !== "string" || typeof row.active !== "boolean" || !Number.isSafeInteger(Number(row.alert_id)) ||
+    !Number.isFinite(Date.parse(row.create_time)) || !Number.isFinite(Date.parse(row.expiration)) ||
+    typeof row.name !== "string" || typeof row.resolution !== "string" || row.resolution !== cond.resolution) throw new Error("alert metadata incomplete");
+  if (!("last_error" in row) || (row.last_fire_time !== null && !Number.isFinite(Date.parse(row.last_fire_time)))) throw new Error("alert fire metadata unavailable");
+  const { __profile, pineFeatures, ...inputs } = series.inputs;
+  return {
+    id: Number(row.alert_id), name: row.name, created: String(row.create_time), expires: String(row.expiration),
+    hasError: !!row.last_error, lastFire: row.last_fire_time as string | null,
+    active: row.active, mode: String(cond.strategy_mode), symbol, timeframe: row.resolution,
+    pineId: series.pine_id as string, version: series.pine_version as string,
+    inputs: inputs as Record<string, unknown>, message: row.message as string,
+    condition: cond, sourceSymbol: row.symbol,
+    externalOff: row.email === false && row.sms_over_email === false && row.mobile_push === false &&
+      row.popup === false && row.web_hook === null && (row.sound_file === null || row.sound_file === ""),
+  };
+}
+
+export type AuditAlert = ReturnType<typeof projectAuditAlert>;
+export interface AuditTarget { chart_index: number; study_id: string; pine_id: string; version: string }
+function readAuditStudy(target: AuditTarget, includeFills: boolean) {
+  const chart = (window as any).TradingViewApi.chart(target.chart_index);
+  const matches = chart.chartModel().dataSources().filter((s: any) => s.id?.() === target.study_id);
+  const study = chart.getStudyById(target.study_id);
+  if (matches.length !== 1 || study?.isLoading?.() !== false || typeof matches[0].reportData !== "function") throw new Error("strategy source unavailable or loading");
+  const info = study.getInputsInfo();
+  const values = study.getInputValues();
+  const rows = new Map<string, any>();
+  for (const row of values) {
+    if (typeof row.id !== "string" || rows.has(row.id)) throw new Error("duplicate or missing input ID");
+    rows.set(row.id, row.value);
+  }
+  if (rows.get("pineId") !== target.pine_id || rows.get("pineVersion") !== target.version) throw new Error("fixed strategy identity mismatch");
+  const hidden = new Set(["text", "__profile", "pineFeatures", "pineId", "pineVersion"]);
+  if (!Array.isArray(info) || info.some((x: any) => typeof x.id !== "string" || (!hidden.has(x.id) && !rows.has(x.id)))) throw new Error("missing strategy input value");
+  const settings = Array.from(rows).filter(([id]) => !hidden.has(id)).map(([id, value]) => {
+    const labels = info.filter((i: any) => i.id === id);
+    if (labels.length !== 1 || !labels[0].name || !(typeof value === "string" || typeof value === "boolean" || Number.isFinite(value))) throw new Error("strategy setting unavailable");
+    return { id, name: String(labels[0].name), value: value as string | number | boolean };
+  });
+  if (!settings.some(x => x.name === "Initial Capital") || !settings.some(x => x.name === "Calculate Strategy on every Tick(s)")) throw new Error("strategy Properties unavailable");
+  const snapshot = { ...target, symbol: chart.symbol() as string, timeframe: chart.resolution() as string, settings };
+  const fills: { id: string; comment: string; buy: boolean; price: number; qty: number; type: string }[] = [];
+  const exits: { index: number; label: string; buy: boolean; price: number; qty: number; time: number }[] = [];
+  if (includeFills) {
+    const r = matches[0].reportData();
+    const n = r?.performance?.all?.totalTrades;
+    if (!Number.isSafeInteger(n) || n < 0 || r.firstTradeIndex !== 0 || !Array.isArray(r.trades) ||
+      r.trades.length < n || r.trades.length > n + 1 || n > 10000 || !Array.isArray(r.filledOrders) || r.filledOrders.length > 30000) throw new Error("tester history incomplete");
+    for (const o of r.filledOrders) {
+      if (typeof o.e !== "boolean") throw new Error("unknown tester order role");
+      if (o.e) continue;
+      if (!o.id || typeof o.id !== "string" || typeof o.b !== "boolean" || !Number.isFinite(o.p) || !(o.q > 0 && Number.isFinite(o.q))) throw new Error("incomplete tester fill");
+      fills.push({ id: o.id, comment: o.c ?? o.id, buy: o.b, price: o.p, qty: o.q, type: String(o.tp) });
+    }
+    for (let i = 0; i < n; i++) {
+      const t = r.trades[i], x = t?.x;
+      if (!x || !["sx", "lx"].includes(x.tp) || !Number.isFinite(x.tm) || !Number.isFinite(x.p) || !Number.isFinite(t.q) || typeof x.c !== "string") throw new Error("incomplete tester exit");
+      exits.push({ index: i, label: x.c, buy: x.tp === "sx", price: x.p, qty: Math.abs(t.q), time: x.tm });
+    }
+  }
+  return { snapshot, fills, exits };
+}
+export type AuditStudy = ReturnType<typeof readAuditStudy>;

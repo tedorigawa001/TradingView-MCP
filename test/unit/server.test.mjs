@@ -1319,6 +1319,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "compare_indicator_observations",
       "compare_research_evidence",
       "compare_strategy_experiments",
+      "compare_strategy_settings",
       "compute_backtest_overfitting",
       "compute_correlation_regimes",
       "compute_cost_adjusted_risk_reward",
@@ -1333,6 +1334,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "compute_round_trip_cost",
       "compute_session_profile",
       "create_analysis_alerts",
+      "create_strategy_alert_pair",
       "declare_forward_period",
       "diagnose_replay_strategy_bar",
       "diagnose_strategy_trade_overlap",
@@ -1342,6 +1344,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "evaluate_cross_asset_shock_outcomes",
       "evaluate_due_analyses",
       "evaluate_fixed_scenario",
+      "get_alert_events",
       "get_aligned_history",
       "get_analysis_calibration",
       "get_analysis_journal",
@@ -1388,6 +1391,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "get_replay_status",
       "get_strategy_diagnostics",
       "get_strategy_report",
+      "get_strategy_settings_snapshot",
       "get_strategy_trade_ledger",
       "get_trade_decision_context",
       "get_volume_profile_context",
@@ -1396,6 +1400,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "list_alerts",
       "list_pine_scripts",
       "load_more_history",
+      "manage_strategy_alert_pair",
       "measure_carry_panel_dependence",
       "preflight_bookmap_flow_price_join",
       "preflight_cross_asset_shock",
@@ -1406,6 +1411,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "prepare_pine_calendar_update",
       "prune_native_bar_history",
       "reconcile_gold_open_interest",
+      "reconcile_strategy_fill_alert",
       "reconcile_strategy_ledgers",
       "record_forward_test",
       "record_native_bar_snapshot",
@@ -1827,7 +1833,7 @@ async function nativeMcpFixture(t, hooks = {}) {
 test("105-3 MCP exposes nine gated tools, strict no-import inputs and accurate side-effect hints", async (t) => {
   const client = await connectedClient(makeDeps()); t.after(() => client.close());
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 158);
+  assert.equal(tools.length, 164);
   for (const name of ["prepare_native_bar_recording", "get_native_bar_recording_status", "get_native_bar_history",
     "get_native_bar_history_as_of", "prepare_native_bar_history_prune", "prepare_native_bar_clock_recovery"]) {
     assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);
@@ -7349,6 +7355,49 @@ test("get_dxy_context_gate_template returns the fixed Pine and plot contract", a
   assert.equal(parsed.plots.gate, "dxy_gate");
   assert.match(parsed.source, /barmerge\.lookahead_off/);
   assert.match(parsed.source, /barmerge\.gaps_on/);
+});
+
+test("strategy alert audit tools expose actionable schemas, compare pinned snapshots, and reject invalid lifecycle actions", async () => {
+  const target = {chart_index:0,study_id:"s1",pine_id:"USER;example",version:"1.0"};
+  const snapshot = {...target,symbol:"FX_IDC:AUDUSD",timeframe:"1W",settings:[
+    {id:"in_2",name:"Calculate Strategy on every Tick(s)",value:true},
+    {id:"in_0",name:"Initial Capital",value:100000},
+  ]};
+  const client = await connectedClient(makeDeps({tv:{getAuditStudy:async () => ({snapshot})}}));
+  try {
+    const {tools} = await client.listTools();
+    const manage = tools.find(x=>x.name==="manage_strategy_alert_pair");
+    assert.equal(manage.annotations.destructiveHint,true);
+    assert.ok(manage.inputSchema.properties.action);
+    assert.ok(manage.inputSchema.properties.fill);
+    const call=(name,args)=>client.callTool({name,arguments:args});
+    const captured=JSON.parse((await call("get_strategy_settings_snapshot",target)).content[0].text);
+    const result=await call("compare_strategy_settings",{original:captured,diagnostic:captured,allowed:[]});
+    assert.equal(JSON.parse(result.content[0].text).status,"compatible");
+    for(const args of [{action:"register"}, {action:"check",order_id:23}]) {
+      assert.equal((await call("manage_strategy_alert_pair",{...args,pair_id:"7656eb4d-3d01-48cb-8388-d3b283c9e65c"})).isError,true);
+    }
+    assert.equal((await call("create_strategy_alert_pair",{pair_id:"bad"})).isError,true);
+  } finally { await client.close(); }
+});
+
+test("get_alert_events routes an alert-scoped cursor and rejects unknown or mismatched inputs", async () => {
+  const calls = [];
+  const cursor = { alert_id: 18, fire_id: 77 };
+  const client = await connectedClient(makeDeps({ tv: {
+    getAlertEvents: async (...args) => {
+      calls.push(args);
+      return { status: "no_new_events", events: [], next_cursor: cursor };
+    },
+  } }));
+  const call = args => client.callTool({ name: "get_alert_events", arguments: args });
+  const response = await call({ alert_id: 18, cursor });
+  assert.deepEqual(JSON.parse(response.content[0].text).next_cursor, cursor);
+  for (const args of [{ alert_id: 3, cursor }, {alert_id: 18, page: 2}, {alert_id: 18, cursor: {...cursor, offset: 0}}]) {
+    assert.equal((await call(args)).isError, true);
+  }
+  assert.deepEqual(calls, [[18, cursor]]);
+  await client.close();
 });
 
 test("list_alerts returns the user's alerts", async () => {

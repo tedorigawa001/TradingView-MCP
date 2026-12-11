@@ -63,7 +63,7 @@ import { computeCostAdjustedRiskReward } from "./costAdjustedRiskReward.js";
 import { computePositionSize } from "./positionSize.js";
 import { auditPineSource } from "./pineAudit.js";
 import { validateResearchProtocol } from "./researchProtocol.js";
-import { buildAnalysisAlertPlans, matchExistingAnalysisAlerts } from "./analysisAlerts.js";
+import { auditTarget, compareAlertSettingsSchema, compareAlertSettings, pinAuditSnapshot, reconcileFillSchema, reconcileStrategyFill, pairSchema, manageAuditPair, createPairSchema, createAuditPair, buildAnalysisAlertPlans, matchExistingAnalysisAlerts } from "./analysisAlerts.js";
 import { validateTradePlan } from "./tradePlan.js";
 import { buildMarketSnapshot } from "./marketSnapshot.js";
 import { buildTradeDecisionContext } from "./tradeDecisionContext.js";
@@ -237,6 +237,11 @@ export interface ServerDeps {
     | "diagnoseReplayStrategyBar"
     | "runBacktest"
     | "sweepStrategyInputs"
+    | "getAuditAccount"
+    | "getAuditStudy"
+    | "getAuditAlerts"
+    | "changeAuditAlerts"
+    | "getAlertEvents"
     | "listAlerts"
     | "createPriceAlert"
     | "getWatchlists"
@@ -8145,6 +8150,62 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           return errorResult(err);
         }
       }),
+  );
+
+  const pairDirectory = resolveChartOperationLockPath() + ".alert-pairs";
+  const readAudit = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
+  server.registerTool("get_strategy_settings_snapshot", {
+    description: "Capture settings and Properties for one fixed Pine strategy on a named pane, with a settings digest.",
+    inputSchema: auditTarget, annotations: readAudit,
+  }, async args => {
+    try { return jsonResult(pinAuditSnapshot((await tv.getAuditStudy(args)).snapshot)); } catch (e) { return errorResult(e); }
+  });
+  server.registerTool("compare_strategy_settings", {
+    description: "Compare two captured fixed-version settings snapshots. Only explicitly allowed value transitions pass.",
+    inputSchema: compareAlertSettingsSchema, annotations: { ...readAudit, openWorldHint: false },
+  }, async args => {
+    try { return jsonResult(compareAlertSettings(args)); } catch (e) { return errorResult(e); }
+  });
+  server.registerTool("reconcile_strategy_fill_alert", {
+    description: "Match one retained order-fill event to a unique tester exit fill and trade on the same fixed strategy. Report bar-time precision separately.",
+    inputSchema: reconcileFillSchema, annotations: readAudit,
+  }, async args => {
+    try { return jsonResult(await reconcileStrategyFill(tv, args)); } catch (e) { return errorResult(e); }
+  });
+  server.registerTool("create_strategy_alert_pair", {
+    description: "Preview or explicitly create two log-only strategy alerts from an existing strategy alert snapshot with a server expiration. Use one stable pair UUID on retries.",
+    inputSchema: createPairSchema, annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, async args => {
+    try { return jsonResult(await chartOperations.run(() => createAuditPair(tv, pairDirectory, args))); } catch (e) { return errorResult(e); }
+  });
+  server.registerTool("manage_strategy_alert_pair", {
+    description: "Register two exact alert IDs, check deadlines, or confirm cleanup after expiry or a matched protective exit. Reads back the owned identities before stop/delete.",
+    inputSchema: pairSchema, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async args => {
+    try { return jsonResult(await chartOperations.run(() => manageAuditPair(tv, pairDirectory, args))); } catch (e) { return errorResult(e); }
+  });
+
+  server.registerTool(
+    "get_alert_events",
+    {
+      description: "Read retained TradingView fire events for one alert in firing order. Pass the last successful cursor to read subsequent events. A history gap leaves the cursor unchanged.",
+      inputSchema: z.object({
+        alert_id: z.number().int().positive().safe(),
+        cursor: z.object({
+          alert_id: z.number().int().positive().safe(),
+          fire_id: z.number().int().positive().safe(),
+        }).strict().optional(),
+      }).strict(),
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+    },
+    async ({ alert_id, cursor }) => {
+      try {
+        if (cursor && cursor.alert_id !== alert_id) throw new Error("cursor belongs to another alert");
+        return jsonResult(await tv.getAlertEvents(alert_id, cursor));
+      } catch (err) {
+        return errorResult(err);
+      }
+    },
   );
 
   server.registerTool(

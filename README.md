@@ -252,7 +252,23 @@ Chart switches return `dataReady: true` after the requested pane and native seri
 | `save_pine_calendar_update` | Recheck an approved calendar proposal and save a new private script when the proposal hash still matches. |
 | `get_watchlist` | Your TradingView watchlist |
 | `list_alerts` | Read-only list of your price alerts |
+| `get_alert_events` | Read retained alert firings in chronological order for one `alert_id`. Pass the previous `next_cursor` as `cursor` on the next read. |
+| `get_strategy_settings_snapshot` / `compare_strategy_settings` | Pin a pane, study, Pine ID and fixed version. Compare two captured snapshots, including strategy Properties. Match unique labels across Pine input renumbering. An allowance pins the diagnostic input ID (original ID for removal), label and exact before/after values. |
+| `reconcile_strategy_fill_alert` | Match an order-fill alert ID and fire ID to one closed tester trade. Identical fills, partial quantities without a unique match, a changing report or incomplete evidence return `held`. |
+| `create_strategy_alert_pair` / `manage_strategy_alert_pair` | Preview, create or explicitly register a log-only order-fill and function-call pair. Check its deadline and close only its recorded IDs. |
 | `create_analysis_alerts` | Previews and idempotently creates expiring Confirmation, Invalidation, and Target 1 alerts after explicit confirmation |
+
+For incremental checks, store each event by `(alert_id, fire_id)` and commit the cursor together with the processed events. Retrying the same cursor can return the same IDs. Order follows the fire log even when entry and exit have the same timestamp. `fire_time` timestamps the notification; `bar_time` identifies the bar when available. Messages longer than 4,096 characters carry `message_truncated`.
+
+`events` on the initial read covers the retained log only. `never_fired` requires an active alert with an explicit empty last-fire time, no reported error and an empty log. `no_new_events` requires finding the saved fire ID. A missing cursor, incomplete scan (up to four pages of 50), or disagreement with the last-fire metadata yields `history_gap` with no cursor advancement. An unavailable or malformed response raises an error. The provider does not certify continuity of deleted records within a retained sequence.
+
+For an audit, capture each version with `get_strategy_settings_snapshot` while it is on the chart. Keep the returned objects intact. Pass them as `original` and `diagnostic` to the comparison. Use `null` as the absent side of an explicitly approved addition/removal. The comparison reports remapped IDs separately. Duplicate labels, changed symbols or intervals, unapproved setting changes and unused allowances prevent acceptance. These snapshots cover settings; they do not certify identical OHLC or equivalent Pine code.
+
+For fill reconciliation, supply `alert_id`, `fire_id` and the tester `target` (`chart_index`, `study_id`, `pine_id`, `version`). If the tester runs the original and the alert runs the diagnostic, also pass the pinned comparison as `comparison`. The fill message must contain the pipe-separated `id`, `price`, `side`, `qty`, `bar` and `fired` fields used by the pair template. The tool joins the tester’s filled exit order to its closed trade. `tester_time_precision: "bar"` means the tester confirms the bar only. A STOP or LIMIT result describes the tester order type.
+
+Use a fresh UUID as `pair_id`. Preview creation with an existing strategy `template_alert_id` and an absolute `expires` within 30 days; repeat with `confirm: true` to create. To manage an existing pair, preview and confirm `action: "register"` with its exact `order_id` and `calls_id`. Registration requires identical strategy settings and external notifications off. Creation records the IDs returned by TradingView. If a create response is lost, the tool holds without resending.
+
+A scheduler calls `manage_strategy_alert_pair` with `action: "check"`. TradingView enforces each alert's server expiration independently. MCP cleanup becomes due after both expirations, or earlier when an optional `fill` reconciles to a STOP/LIMIT exit on the registered order alert. With `confirm: true` it stops the pair, reads it back, archives the retained logs and deletes the verified IDs. A changed log or incomplete scan holds deletion. An inactive alert with an empty retained log, an explicit null last-fire time and no error can be archived as inconclusive. Receipts and event archives live in the private `.alert-pairs` directory beside the chart lock. MCP performs cleanup when checked; creating a pair does not schedule a poller.
 
 **Market context and evaluation**
 
