@@ -7,8 +7,9 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { TradingView } from "./tradingview.js";
 
-type Reader = Pick<TradingView, "getChartContext" | "getPineStudyStatus" | "getReplayStatus" |
+export type StudyReader = Pick<TradingView, "getChartContext" | "getPineStudyStatus" | "getReplayStatus" |
   "getIndicatorInputs" | "getIndicatorValues">;
+type Reader = StudyReader;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
@@ -17,12 +18,16 @@ const recoveryPlots = z.strictObject({
   continuity_id: title, entry_ms: title, entry_price: title, initial_r: title, stop_loss: title,
   take_profit: title, pending_units: title, pending_due_ms: title, cooldown_until_ms: title,
 });
-const targetSchema = z.strictObject({
-  test_id: id, layout: title, chart_index: z.int().min(0).max(63), study_id: id,
+export const studyTargetSchema = z.strictObject({
+  layout: title, chart_index: z.int().min(0).max(63), study_id: id,
   pine_id: z.string().regex(/^USER;[\w]{8,64}$/), pine_version: z.string().regex(/^\d{1,8}\.\d{1,8}$/),
   symbol: z.string().regex(/^[\w.-]{1,40}:[\w.-]{1,60}$/),
   resolution: z.string().regex(/^[1-9]\d{0,3}$/).refine(v => Number(v) <= 1440),
   currency: z.string().regex(/^[A-Z]{3}$/), mode_input_id: id,
+});
+const targetSchema = z.strictObject({
+  // Preserve the v1 JSON key order used by existing binding hashes.
+  test_id: id, ...studyTargetSchema.shape,
   plots: z.strictObject({ close_ms: title, balance: title, position: title, cooldown_minutes: title }),
   recovery_plots: recoveryPlots.optional(),
 });
@@ -47,22 +52,44 @@ function check(ok: unknown, code: string): asserts ok {
 }
 
 function validateCheckpoint(bar: Bar, data: unknown): Checkpoint {
+  check(bar.cooldown_minutes !== null, "invalid_cooldown");
   const parsed = checkpointSchema.safeParse(data);
   check(parsed.success, "invalid_checkpoint");
-  const c = parsed.data;
+  validateStateFields(bar, parsed.data);
+  return parsed.data;
+}
+
+const diagnosticCheckpoint = checkpointSchema.extend({
+  continuity_id: checkpointSchema.shape.continuity_id.nullable(),
+  pending_units: checkpointSchema.shape.pending_units.nullable(),
+  cooldown_until_ms: checkpointSchema.shape.cooldown_until_ms.nullable(),
+});
+type StateFields = { close_ms: number; position: number | null; cooldown_minutes: number | null };
+export function validateDiagnosticState(bar: StateFields, data: unknown) {
+  const parsed = diagnosticCheckpoint.safeParse(data);
+  check(parsed.success, "invalid_checkpoint");
+  validateStateFields(bar, parsed.data);
+}
+function validateStateFields(bar: StateFields, c: z.infer<typeof diagnosticCheckpoint>) {
   const prices = [c.entry_ms, c.entry_price, c.initial_r, c.stop_loss, c.take_profit];
   if (bar.position === 0) {
     check(prices.every(v => v === null), "flat_with_position_data");
-  } else {
+  } else if (bar.position !== null) {
     check(prices.every(v => v !== null) && c.entry_ms! <= bar.close_ms &&
       (bar.position > 0 ? c.take_profit! > Math.max(c.entry_price!, c.stop_loss!)
         : c.take_profit! < Math.min(c.entry_price!, c.stop_loss!)), "invalid_position");
   }
-  check(c.pending_units === 0 ? c.pending_due_ms === null :
-    bar.position === 0 && c.pending_due_ms !== null && c.pending_due_ms >= bar.close_ms, "invalid_pending");
-  const remaining = Math.max(0, Math.ceil((c.cooldown_until_ms - bar.close_ms) / 60_000));
-  check(bar.cooldown_minutes === remaining, "invalid_cooldown");
-  return c;
+  if (c.pending_units !== null) {
+    check(c.pending_units === 0 ? c.pending_due_ms === null :
+      (bar.position === null || bar.position === 0) && c.pending_due_ms !== null && c.pending_due_ms >= bar.close_ms, "invalid_pending");
+  }
+  if (bar.cooldown_minutes !== null) {
+    check(Number.isSafeInteger(bar.cooldown_minutes) && bar.cooldown_minutes >= 0, "invalid_cooldown");
+    if (c.cooldown_until_ms !== null) {
+      const remaining = Math.max(0, Math.ceil((c.cooldown_until_ms - bar.close_ms) / 60_000));
+      check(bar.cooldown_minutes === remaining, "invalid_cooldown");
+    }
+  }
 }
 
 function checkTransition(prior: Snapshot, current: Snapshot) {
@@ -78,7 +105,9 @@ function checkTransition(prior: Snapshot, current: Snapshot) {
   }
 }
 
-async function readIdentity(tv: Reader, t: Target) {
+export async function readStudyIdentity<T extends z.infer<typeof studyTargetSchema>>(
+  tv: Reader, t: T, mode: "Realtime" | "Validation",
+) {
   const opt = { studyId: t.study_id, chartIndex: t.chart_index };
   const replay = await tv.getReplayStatus();
   check(replay.started === false && replay.autoplay === false && replay.toolbarVisible === false, "replay_or_unknown");
@@ -99,18 +128,18 @@ async function readIdentity(tv: Reader, t: Target) {
     return [id, value] as const;
   }).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   check(new Set(pairs.map(([k]) => k)).size === pairs.length &&
-    pairs.some(([k, v]) => k === t.mode_input_id && v === "Realtime"), "mode_or_inputs");
-  const binding: Binding = { target: t, inputs_sha256: digest(pairs) };
+    pairs.some(([k, v]) => k === t.mode_input_id && v === mode), "mode_or_inputs");
+  const binding = { target: t, inputs_sha256: digest(pairs) };
   return { binding, latest: status.latestTime };
 }
 
 async function observe(tv: Reader, t: Target, since: number, now: number) {
   const opt = { studyId: t.study_id, chartIndex: t.chart_index };
-  const { binding, latest } = await readIdentity(tv, t);
+  const { binding, latest } = await readStudyIdentity(tv, t, "Realtime");
   const p = t.plots;
   const titles = [...Object.values(p), ...Object.values(t.recovery_plots ?? {})];
   check(new Set(titles.map(n => n.toLowerCase())).size === titles.length, "ambiguous_plots");
-  const values = await tv.getIndicatorValues({ ...opt, count: 500, plotTitles: titles });
+  const values = await tv.getIndicatorValues({ ...opt, count: 500, plotTitles: titles, requireUniqueTitles: true });
   const v = values[0];
   check(values.length === 1 && v.id === t.study_id && v.hasError === false && !v.error &&
     v.plots.length === titles.length && titles.every(n => v.plots.some(x => x.title === n)) &&
@@ -152,7 +181,7 @@ async function stable(tv: Reader, t: Target, since: number, now: number) {
   const first = await observe(tv, t, since, now);
   const second = await observe(tv, t, since, now);
   check(isDeepStrictEqual(first, second), "changed_during_read");
-  const final = await readIdentity(tv, t);
+  const final = await readStudyIdentity(tv, t, "Realtime");
   check(final.latest === first.latest && isDeepStrictEqual(final.binding, first.binding), "changed_during_read");
   return first;
 }

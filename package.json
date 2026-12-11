@@ -236,6 +236,7 @@
     "build/sessionHandoffStudy.js",
     "build/sessionProfile.js",
     "build/stampedAheadRepair.js",
+    "build/strategyDiagnostics.js",
     "build/strategyExperiment.js",
     "build/strategyRegimeEvaluation.js",
     "build/strategyResearchJournal.js",

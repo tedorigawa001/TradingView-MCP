@@ -25,6 +25,8 @@ GBPJPY Golden Scalpの検証で使った仕組みをTOP5などでも使えるよ
 
 108-2 初版では `audit_forward_continuity` と `recover_forward_test` を追加した。復元用プロットを固定した台帳で、次回記録時に保存済み最終足を自動照合する。履歴不一致・初期化・欠損時は追記しない。復元範囲は[ローカルの状態](FORWARD_TEST_LEDGER.md#再起動後の確認)に限り、TradingViewの実機確認と既存Pineへの適用は未実施。
 
+108-3 初版では [MCP1共通診断仕様](STRATEGY_DIAGNOSTICS.md)と読取り専用の `get_strategy_diagnostics` を追加した。直近確定足のPine申告値とMCPの保留理由を分け、実行許可は常に返さない。開発版の配布対象は診断モジュールを含む229件。既存Pineの変更、実機検証と公開は未実施。
+
 ## #107 MCPのバックテストとチャート操作 (2026-11-30)
 
 | 優先度 | 課題 | 対応・確認条件 |

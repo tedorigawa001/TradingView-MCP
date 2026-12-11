@@ -1533,6 +1533,7 @@ export class TradingView {
       chartIndex?: number;
       includeAllPlots?: boolean;
       plotTitles?: string[];
+      requireUniqueTitles?: boolean;
     } = {},
   ): Promise<IndicatorValues[]> {
     const { studyId, count = 10, chartIndex, includeAllPlots = false, plotTitles } = options;
@@ -1557,6 +1558,7 @@ export class TradingView {
         const includeAllPlots = ${includeAllPlots ? "true" : "false"};
         const maxBars = ${Math.floor(count)};
         const plotFilter = ${normalizedPlotTitles === undefined ? "null" : JSON.stringify(normalizedPlotTitles)};
+        const requireUniqueTitles = ${options.requireUniqueTitles === true};
 
         const sourceById = {};
         for (const s of chart.chartModel().dataSources()) {
@@ -1599,6 +1601,9 @@ export class TradingView {
           (mi.plots || []).forEach((p, i) => {
             if (!includeAllPlots && isNoisePlot(p.type)) return;
             let title = (styles[p.id] && styles[p.id].title) || p.id;
+            if (requireUniqueTitles && usedTitles.has(title) && plotFilter?.includes(String(title).trim().toLowerCase())) {
+              throw new Error("ambiguous requested plot title");
+            }
             if (usedTitles.has(title)) title = title + " (" + p.id + ")";
             usedTitles.add(title);
             keep.push({ col: i + 1, id: p.id, type: p.type, title });

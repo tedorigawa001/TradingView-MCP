@@ -17,6 +17,7 @@ import { FORECAST_LOSS_CONTRACT, compareForecastLosses } from "./forecastLossCom
 import { ForecastLossJournalStore, forecastSetEnvelope, summarizePriorOverlap } from "./forecastLossJournal.js";
 import { declareForwardPeriodInputSchema, shortenForwardPeriodInputSchema } from "./forwardPeriod.js";
 import { ForwardTestLedger, forwardStartSchema, forwardStatusSchema, forwardWriteSchema } from "./forwardTestLedger.js";
+import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
   researchPeriodUsagePreflightSchema,
   RESEARCH_PERIOD_USAGE_BATCH_MAX, summarizeAssessment } from "./researchPeriodUsage.js";
@@ -5838,10 +5839,17 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
   const forwardCall = async (operation: () => Promise<unknown>): Promise<ToolResult> => {
     try { return jsonResult(await operation()); }
     catch (e) {
-      const code = e instanceof Error && /^forward_[a-z_]+$/.test(e.message) ? e.message : "forward_unavailable";
+      const code = e instanceof Error && /^(forward|diagnostics)_[a-z_]+$/.test(e.message) ? e.message : "forward_unavailable";
       return errorResult(new Error(code));
     }
   };
+  server.registerTool("get_strategy_diagnostics", {
+    description: "Read the last closed bar of an exact MCP1 Pine study twice. Requires Realtime or Validation mode, " +
+      "mode input ID, declared currency and exact minute, 1D or 1W chart. Returns position, wait, decision, " +
+      "calendar and ledger evidence. A reported entry decision never authorizes execution. No ledger or chart changes.",
+    inputSchema: diagnosticSchema,
+    annotations: { readOnlyHint: true, openWorldHint: true },
+  }, args => forwardCall(() => chartOperations.run(() => getStrategyDiagnostics(tv, args))));
   server.registerTool("start_forward_test", {
     description: "Preview a local forward ledger on an exact own Pine study in Realtime mode. Use a minute resolution, " +
       "its mode input ID and four exact plot titles (confirmed close UTC milliseconds, balance, signed units, wait minutes). " +
