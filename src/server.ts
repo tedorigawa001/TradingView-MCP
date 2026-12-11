@@ -45,6 +45,7 @@ import {
   type Scanner,
 } from "./scanner.js";
 import { IMPORTANCE_LEVELS, type EconomicCalendar } from "./calendar.js";
+import { calendarDigest, calendarUpdateSchema, preparePineCalendarUpdate, savePineCalendarUpdate } from "./pineCalendarUpdate.js";
 import { cotFreshness, type CotClient } from "./cot.js";
 import { computeCotCrowdingUnwindContext } from "./cotCrowdingUnwind.js";
 import {
@@ -4009,7 +4010,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     "save_pine_script",
     {
       description:
-        "Save Pine source to the user's script library — the ONLY write tool, with a " +
+        "Save Pine source to the user's script library with a " +
         "confirm flow: without confirm=true nothing is written and a dry-run preview is " +
         "returned; show it to the user and get their approval before calling again with " +
         "confirm=true. Non-destructive by design: creates a new script (name, no pine_id) " +
@@ -11369,6 +11370,34 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           return errorResult(err);
         }
       }),
+  );
+
+  server.registerTool(
+    "prepare_pine_calendar_update",
+    {
+      description: "Read a pinned user Pine version with an MCP_CALENDAR_V1 schedule and compare its releases with the economic calendar. Returns expiry, differences, hold reasons and the exact proposed new source for review.",
+      annotations: { readOnlyHint: true },
+      inputSchema: calendarUpdateSchema.shape,
+    },
+    async input => {
+      try { return jsonResult(await preparePineCalendarUpdate(input, tv, calendar), true); }
+      catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "save_pine_calendar_update",
+    {
+      description: "After the user approves the exact preview hash, recheck the fixed source and calendar, then save a new private copy. Check the returned compilation and readback details. No chart operation.",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: { ...calendarUpdateSchema.shape, approved_proposal_sha256: calendarDigest, confirm: z.literal(true) },
+    },
+    async ({ approved_proposal_sha256, confirm, ...input }) => {
+      try {
+        if (!confirm) throw new Error("explicit approval is required");
+        return jsonResult(await savePineCalendarUpdate(input, approved_proposal_sha256, tv, calendar), true);
+      } catch (err) { return errorResult(err); }
+    },
   );
 
   server.registerTool(

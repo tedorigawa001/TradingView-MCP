@@ -186,6 +186,7 @@
     "build/openInterestReconciliation.js",
     "build/outcomeLabel.js",
     "build/pineAudit.js",
+    "build/pineCalendarUpdate.js",
     "build/pineHashes.js",
     "build/platformSupport.js",
     "build/policyRateCollection.js",

@@ -197,3 +197,52 @@ test("requests time out instead of hanging", async (t) => {
 
   await assert.rejects(() => cal.getEvents(), /calendar request failed/);
 });
+
+test("schedule review surfaces tentative, undated and truncated rows lost by ordinary display filtering", async t => {
+  const rows = [EVENTS[0], { ...EVENTS[0], id: "tentative", tentative: true }, { ...EVENTS[0], id: "nodate", date: null }];
+  const mock = await startMockCalendar(() => ({status: "ok", result: rows}));
+  t.after(() => mock.close());
+  const feed = new EconomicCalendar(mock.baseUrl);
+  const options = {countries:["US"], minImportance:"high", limit:2};
+  const display = await feed.getEvents(options);
+  assert.equal(display.scheduleIssues, undefined);
+  const review = await feed.getEvents({...options, reviewSchedule:true});
+  assert.deepEqual(review.scheduleIssues, ["truncated_schedule", "unconfirmed_event"]);
+  assert.deepEqual(review.unconfirmedEventKeys, ["US/nodate", "US/tentative"]);
+});
+
+test("calendar approval rejects HTTP partial responses even when their body is valid JSON", async t => {
+  let status = 206;
+  const mock = await startMockCalendar((_req, res) => {
+    res.statusCode = status;
+    if (status === 200) res.setHeader("content-range", "items 0-0/2");
+    return {status:"ok", result:[EVENTS[0]]};
+  });
+  t.after(() => mock.close());
+  const feed = new EconomicCalendar(mock.baseUrl);
+  for (status of [206, 200]) {
+    await assert.rejects(() => feed.getEvents({reviewSchedule:true}), /complete HTTP 200/);
+  }
+});
+
+test("a tentative event exactly at the upper endpoint consumes no slot in the review window", async t => {
+  const to = "2026-07-11T00:00:00.000Z";
+  const mock = await startMockCalendar(() => ({status:"ok", result:[EVENTS[0], {...EVENTS[0], id:"next", date:to, tentative:true}]}));
+  t.after(() => mock.close());
+  const feed = new EconomicCalendar(mock.baseUrl);
+  const result = await feed.getEvents({from:"2026-07-08T00:00:00Z", to, limit:1, reviewSchedule:true});
+  assert.deepEqual(result.scheduleIssues, []);
+  assert.deepEqual(result.events.map(e => e.id), ["3"]);
+});
+
+test("calendar deadline covers a body stalled after the headers", async t => {
+  const mock = await startMockCalendar((_req, res) => {
+    res.writeHead(200, {"content-type":"application/json"});
+    res.write('{"result":[');
+    const timer = setTimeout(() => res.end("]}"), 1500);
+    res.on("close", () => clearTimeout(timer));
+  });
+  t.after(() => mock.close());
+  const feed = new EconomicCalendar(mock.baseUrl, 150);
+  await assert.rejects(() => feed.getEvents({reviewSchedule:true}), /calendar request failed/);
+});

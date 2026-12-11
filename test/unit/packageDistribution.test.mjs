@@ -221,7 +221,7 @@ test('development adds the forward, Replay and Monte Carlo modules to the fixed 
     lock=JSON.parse(readFileSync(new URL('../../package-lock.json',import.meta.url))),
     previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.51.json',import.meta.url)));
   // Retain the released manifest and verifier. The next release needs its own pinned manifest.
-  const added=['build/forwardTestLedger.js','build/replayScenario.js','build/strategyCostStress.js','build/strategyDiagnostics.js','build/strategyMonteCarlo.js','build/strategyReconciliation.js','build/strategyTradeDependence.js'];
+  const added=['build/forwardTestLedger.js','build/pineCalendarUpdate.js','build/replayScenario.js','build/strategyCostStress.js','build/strategyDiagnostics.js','build/strategyMonteCarlo.js','build/strategyReconciliation.js','build/strategyTradeDependence.js'];
   assert.deepEqual(p.files,[...m.files,...added].sort());
   const baseline={...p,files:p.files.filter(file=>!added.includes(file))};
   assert.equal(validateManifest(m,baseline,lock).length,227);

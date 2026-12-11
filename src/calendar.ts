@@ -52,6 +52,41 @@ export interface EconomicEventsResult {
   returned: number;
   /** Sorted by date, earliest first. */
   events: EconomicEvent[];
+  /** Present only for a schedule review. An incomplete or uncertain feed blocks the update. */
+  scheduleIssues?: string[];
+  unconfirmedEventKeys?: string[];
+}
+
+const scheduledTime = z.iso.datetime({ offset: true });
+
+function scheduleIssues(rows: Record<string, unknown>[], countries: string[], min: number, limit: number) {
+  const issues = new Set<string>();
+  const uncertain = new Set<string>();
+  let selected = 0;
+  for (const row of rows) {
+    if (typeof row.country !== "string" || !countries.includes(row.country)) {
+      issues.add("unexpected_country");
+      continue;
+    }
+    if (typeof row.importance !== "number" || ![-1, 0, 1].includes(row.importance)) {
+      issues.add("unknown_importance");
+      continue;
+    }
+    if (row.importance < min) continue;
+    selected++;
+    const invalid = !scheduledTime.safeParse(row.date).success || !toEvent(row) ||
+        !(typeof row.id === "string" || Number.isSafeInteger(row.id)) ||
+        !/^[\w.-]{1,100}$/.test(String(row.id));
+    if (invalid || [row.tentative, row.allDay, row.all_day, row.allDate, row.timeTentative, row.canceled, row.cancelled, row.postponed]
+        .some(flag => flag != null && flag !== false) ||
+        (row.status != null && !["scheduled", "confirmed", "released"].includes(String(row.status).toLowerCase()))) {
+      issues.add("unconfirmed_event");
+      if (uncertain.size < limit && /^[\w.-]{1,100}$/.test(String(row.id)) && row.id != null)
+        uncertain.add(row.country + "/" + row.id);
+    }
+  }
+  if (selected > limit) issues.add("truncated_schedule");
+  return { scheduleIssues: [...issues].sort(), unconfirmedEventKeys: [...uncertain].sort() };
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
@@ -107,6 +142,7 @@ export class EconomicCalendar {
       to?: string;
       minImportance?: ImportanceLevel;
       limit?: number;
+      reviewSchedule?: boolean;
     } = {},
   ): Promise<EconomicEventsResult> {
     const { countries = DEFAULT_COUNTRIES, minImportance = "medium", limit = 50 } = options;
@@ -140,12 +176,21 @@ export class EconomicCalendar {
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    let res: Response;
+    let body: unknown;
     try {
-      res = await fetch(`${this.baseUrl}/events?${params}`, {
+      const res = await fetch(`${this.baseUrl}/events?${params}`, {
         headers: { origin: "https://www.tradingview.com" },
         signal: controller.signal,
       });
+      if (!res.ok) {
+        const text = (await res.text()).slice(0, 200);
+        throw new Error(`calendar returned HTTP ${res.status}: ${text}`);
+      }
+      if (options.reviewSchedule && (res.status !== 200 || res.headers.has("content-range"))) {
+        await res.body?.cancel();
+        throw new Error("schedule review requires a complete HTTP 200 response");
+      }
+      body = await res.json();
     } catch (err) {
       throw new Error(
         `calendar request failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -153,17 +198,17 @@ export class EconomicCalendar {
     } finally {
       clearTimeout(timer);
     }
-    if (!res.ok) {
-      const text = (await res.text()).slice(0, 200);
-      throw new Error(`calendar returned HTTP ${res.status}: ${text}`);
-    }
-    const parsed = responseSchema.safeParse(await res.json());
+    const parsed = responseSchema.safeParse(body);
     if (!parsed.success) {
       throw new Error(`unexpected calendar response shape: ${parsed.error.message.slice(0, 200)}`);
     }
 
     const minValue = IMPORTANCE_VALUE[minImportance];
-    const all = parsed.data.result
+    // A provider may include the upper endpoint. Only an unambiguous timestamp
+    // at that boundary can be discarded before checking completeness.
+    const rows = options.reviewSchedule ? parsed.data.result.filter(row =>
+      !scheduledTime.safeParse(row.date).success || Date.parse(String(row.date)) !== toMs) : parsed.data.result;
+    const all = rows
       .map(toEvent)
       .filter((e): e is NonNullable<typeof e> => e !== null);
     const events = all
@@ -172,6 +217,8 @@ export class EconomicCalendar {
       .slice(0, limit)
       .map(({ importanceValue: _ignored, ...event }) => event);
 
+    const audit = options.reviewSchedule ? scheduleIssues(rows, upper, minValue, limit) : undefined;
+    if (audit && parsed.data.status !== undefined && parsed.data.status !== "ok") audit.scheduleIssues.push("feed_status_unconfirmed");
     return {
       from,
       to,
@@ -180,6 +227,7 @@ export class EconomicCalendar {
       totalInRange: all.length,
       returned: events.length,
       events,
+      ...audit,
     };
   }
 }

@@ -148,7 +148,7 @@ With TradingView running in debug mode, ask your AI agent:
 
 The agent can combine tools such as `get_chart_context` (what is displayed), `get_chart_screenshot` (visual evidence), and `get_ohlcv` (numeric evidence).
 
-## Tools (155 Total)
+## Tools (157 Total)
 
 The AI selects the appropriate tools automatically; you do not need to memorize them.
 
@@ -248,6 +248,8 @@ Chart switches return `dataReady: true` after the requested pane and native seri
 | `get_moving_average_context` | Map the explicitly identified ten-line Simple Moving Averages study's input IDs to plot IDs: period, SMA method, source price, visibility, confirmed value and adjacent-bar slope with elapsed seconds. Uses exact native timestamps and verifies both SMA values against loaded OHLC when possible; insufficient verification stays partial. Other studies are listed as unmapped, not guessed from names. No chart changes, history loading or scanner fallback. [Mapping contract](docs/MOVING_AVERAGE_CONTEXT.md) |
 | `scan_market` | Market screening, for example Japanese stocks with RSI below 30 sorted by volume |
 | `get_economic_events` | Economic calendar filtered by country and importance |
+| `prepare_pine_calendar_update` | Compare a fixed Pine schedule with economic releases, report changes and expiry, and preview a new private copy. [Calendar format and example](docs/PINE_CALENDAR_UPDATE.md) |
+| `save_pine_calendar_update` | Recheck an approved calendar proposal and save a new private script when the proposal hash still matches. |
 | `get_watchlist` | Your TradingView watchlist |
 | `list_alerts` | Read-only list of your price alerts |
 | `create_analysis_alerts` | Previews and idempotently creates expiring Confirmation, Invalidation, and Target 1 alerts after explicit confirmation |
