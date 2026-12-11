@@ -148,7 +148,7 @@ With TradingView running in debug mode, ask your AI agent:
 
 The agent can combine tools such as `get_chart_context` (what is displayed), `get_chart_screenshot` (visual evidence), and `get_ohlcv` (numeric evidence).
 
-## Tools (150 Total)
+## Tools (151 Total)
 
 The AI selects the appropriate tools automatically; you do not need to memorize them.
 
@@ -449,6 +449,7 @@ This enables a read -> modify -> save -> backtest improvement loop:
 | `run_backtest` | Temporarily applies a user-owned strategy, retrieves results, and removes it, leaving the chart unchanged |
 | `get_strategy_diagnostics` | Read the last confirmed [MCP1 Pine diagnostics](docs/STRATEGY_DIAGNOSTICS.md) on a specific pane, study and fixed version. Includes mode, state, decision, calendar and ledger checks. Never sends orders or updates the forward ledger. |
 | `get_strategy_report` | Reads net profit, win rate, PF, drawdown, and recent trades for the active strategy or a specific study and pane. A live position is the last trade, marked open with no exit. |
+| `reconcile_strategy_ledgers` | [Compare supplied internal, Strategy Tester and Python ledgers](docs/STRATEGY_RECONCILIATION.md) offline. Checks split fills, fees, realized balance and drawdown, and reports the first difference. |
 | `get_strategy_trade_ledger` | Pages the full Strategy Tester ledger in batches of up to 500, binds it to a SHA-256 ID, rejects cross-page recomputation, exposes available costs/run-up/drawdown/inputs/Pine version, and separates the trailing mark-to-market open row. Small capture and identity modes bind a fixed Pine version to the report state without paging. [Fixed-version check](docs/PINE_HASHES.md#固定版の照合-pine_report_state_v1) |
 | `summarize_backtest_ledger` | Recomputes PF and net bps from a saved ledger, groups by entry comment or UTC week, and supports a fixed IS/OOS split with separate boundary-crossing counts. Optional `research_id` records exploration and full-ledger period usage. No chart access. See [ledger import and summary](docs/BACKTEST_LEDGERS.md) |
 | `compare_forecast_losses` | Compares two variance/covariance forecasts under QLIKE or MSE with the Diebold-Mariano test (Newey-West HAC) and a fixed robustness battery: fixed sub-periods, a 1% trim with worst-case own nulls, breakdown count, a distinct secondary proxy and a bootstrap. `no_listed_conflict` is never superiority. Input is an imported set or an inline scalar set. Sets joined to a realized-covariance proxy set are verified against it first and report its rule variants. Optional `research_id` records period usage and search counts. See [forecast loss contract](docs/FORECAST_LOSS_COMPARISON.md) |

@@ -238,6 +238,7 @@
     "build/stampedAheadRepair.js",
     "build/strategyDiagnostics.js",
     "build/strategyExperiment.js",
+    "build/strategyReconciliation.js",
     "build/strategyRegimeEvaluation.js",
     "build/strategyResearchJournal.js",
     "build/strategyStress.js",

@@ -1,0 +1,251 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+
+const count = z.number().int().min(0).max(500);
+const ms = z.number().int().positive().max(8640000000000000);
+const quantity = z.number().int().positive().safe();
+const metric = z.number().finite().nullable();
+const side = z.object({
+  time: ms, timeIso: z.string().datetime().optional(), price: z.number().finite().positive(),
+  label: z.string().max(256).nullable().optional(),
+});
+// Preserve the order of normalized fields used to hash get_strategy_trade_ledger.
+const trade = z.object({
+  reportIndex: count, number: metric.optional(), direction: z.enum(["long", "short"]),
+  status: z.enum(["closed", "open"]), entry: side, exit: side.nullable(),
+  durationMilliseconds: metric.optional(), profit: metric, profitPercent: metric.optional(),
+  cumulativeProfit: metric.optional(), quantity, commission: metric,
+  commissionPercent: metric.optional(), runUp: metric.optional(), runUpPercent: metric.optional(),
+  drawDown: metric.optional(), drawDownPercent: metric.optional(),
+});
+const ledger = z.object({
+  symbol: z.string().min(1).max(100), timeframe: z.string().regex(/^[1-9]\d{0,3}[DWM]?$/),
+  pineId: z.string().regex(/^USER;\w{8,64}$/), pineVersion: z.string().regex(/^\d{1,6}(\.\d{1,3})?$/),
+  inputs: z.array(z.object({
+    id: z.string().min(1).max(128), name: z.string().max(256).optional(),
+    value: z.union([z.string().max(1024), z.boolean(), z.number().finite(), z.null()]),
+  })).min(1).max(256),
+  currency: z.string().min(1).max(12), initialCapital: z.number().positive().finite(),
+  dateRange: z.object({ from: z.string().datetime(), to: z.string().datetime() }),
+  totalTrades: count, availableTrades: count, complete: z.literal(true),
+  countMatchesSummary: z.literal(true), trades: z.array(trade).max(500),
+  splitEntries: z.array(z.object({ entryTime: ms, originalQuantity: quantity })).max(250).optional(),
+  // Optional independently reported realized state after all exits at a timestamp.
+  checkpoints: z.array(z.object({ time: ms, balance: z.number().finite(), maxDrawdown: z.number().finite().nonnegative() })).max(500).optional(),
+});
+export const reconciliationSchema = z.object({
+  moneyDecimals: z.number().int().min(0).max(8),
+  internal: ledger,
+  tester: ledger.extend({
+    summary: z.object({ netProfit: metric.optional(), commissionPaid: metric.optional() }).optional(),
+    initialCapital: ledger.shape.initialCapital.nullable(),
+    schemaVersion: z.literal("1.0"), ledgerId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    strategy: z.string().max(512).nullable(), studyId: z.string().min(1).max(128),
+    offset: z.literal(0), nextOffset: z.null(), returned: count, qualityIssues: z.array(z.string()).max(0),
+  }),
+  python: ledger,
+});
+type Input = z.infer<typeof reconciliationSchema>;
+type Ledger = z.infer<typeof ledger>;
+type Row = Ledger["trades"][number];
+const sources = ["internal", "tester", "python"] as const;
+type Source = typeof sources[number];
+const digest = (value: unknown) => "sha256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+function testerId(t: Input["tester"]) {
+  const { strategy, symbol, timeframe, pineId, pineVersion, inputs, currency, initialCapital, dateRange, totalTrades, trades } = t;
+  return digest({ strategy, symbol, timeframe, pineId, pineVersion, inputs, currency, initialCapital, dateRange, totalTrades, trades });
+}
+
+class Hold extends Error {}
+function requireEvidence(ok: unknown, reason: string): asserts ok {
+  if (!ok) throw new Hold(reason);
+}
+function withTesterCapital(t: Input["tester"]): Ledger {
+  const fields = t.inputs.filter(i => i.name?.trim().toLowerCase() === "initial capital");
+  const initialCapital = t.initialCapital ?? fields[0]?.value;
+  requireEvidence(typeof initialCapital === "number" && initialCapital > 0 && fields.length <= 1 &&
+    (!fields.length || fields[0].value === initialCapital), "unverified_initial_capital");
+  return { ...t, initialCapital };
+}
+function scope(l: Ledger) {
+  const inputs = l.inputs.map(({ id, value }) => ({ id, value })).sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  requireEvidence(new Set(inputs.map(i => i.id)).size === inputs.length, "duplicate_input");
+  return digest([l.symbol, l.timeframe, l.pineId, l.pineVersion, l.currency, l.initialCapital,
+    Date.parse(l.dateRange.from), Date.parse(l.dateRange.to), inputs]);
+}
+
+type Event = {
+  time: number; entryTime: number; kind: "entry" | "exit";
+  values: Record<string, unknown>;
+};
+type Fill = { price: number; quantity: number; net: number; fee: number };
+function safe(n: number) {
+  requireEvidence(Number.isSafeInteger(n), "unsafe_arithmetic");
+  return n;
+}
+
+function normalize(l: Ledger, scale: number) {
+  function units(amount: number | null) {
+    requireEvidence(amount !== null, "missing_amount");
+    const scaled = amount * scale;
+    const minor = safe(Math.round(scaled));
+    requireEvidence(minor / scale === amount, "amount_precision");
+    return minor;
+  }
+  const start = Date.parse(l.dateRange.from), end = Date.parse(l.dateRange.to);
+  requireEvidence(start <= end && l.trades.length > 0, "empty_or_invalid_period");
+  const closed = l.trades.filter(t => t.status === "closed");
+  requireEvidence(l.trades.length === l.availableTrades && closed.length === l.totalTrades, "incomplete_ledger");
+  const groups = new Map<number, Row[]>();
+  const splits = new Map((l.splitEntries ?? []).map(s => [s.entryTime, s.originalQuantity]));
+  const states = new Map((l.checkpoints ?? []).map(s => [s.time, s]));
+  requireEvidence(splits.size === (l.splitEntries?.length ?? 0) && states.size === (l.checkpoints?.length ?? 0), "duplicate_annotation");
+  let lastExit = -Infinity;
+  for (const [i, row] of l.trades.entries()) {
+    requireEvidence(row.reportIndex === i, "row_sequence");
+    for (const s of [row.entry, row.exit]) {
+      if (s) requireEvidence(s.time >= start && s.time <= end &&
+        (!s.timeIso || Date.parse(s.timeIso) === s.time), "invalid_fill_time");
+    }
+    if (row.status === "closed") {
+      requireEvidence(row.exit && row.exit.time >= row.entry.time && row.exit.time >= lastExit, "exit_order");
+      lastExit = row.exit.time;
+    } else requireEvidence(!row.exit && i === l.trades.length - 1, "invalid_open_position");
+    const group = groups.get(row.entry.time) ?? [];
+    group.push(row);
+    groups.set(row.entry.time, group);
+  }
+
+  const events: Event[] = [];
+  let priorEnd = -Infinity;
+  for (const [entryTime, rows] of groups) {
+    const first = rows[0];
+    requireEvidence(entryTime >= priorEnd && rows.every(r =>
+      r.direction === first.direction && r.entry.price === first.entry.price && r.entry.label === first.entry.label), "ambiguous_entry");
+    const size = rows.reduce((n, r) => safe(n + r.quantity), 0);
+    if (rows.length > 1) {
+      requireEvidence(splits.get(entryTime) === size, "unverified_split");
+      splits.delete(entryTime);
+    }
+    events.push({ time: entryTime, entryTime, kind: "entry",
+      values: { direction: first.direction, price: first.entry.price, quantity: size } });
+    priorEnd = rows[rows.length - 1].exit?.time ?? Infinity;
+  }
+  requireEvidence(!splits.size, "unused_split");
+
+  const initial = units(l.initialCapital);
+  requireEvidence(initial > 0, "amount_precision");
+  let balance = initial, peak = initial, maxDD = 0, maxDDPercent = 0, fees = 0;
+  let checkpointCount = 0;
+  for (let i = 0; i < closed.length;) {
+    const time = closed[i].exit!.time;
+    const byEntry = new Map<number, Map<number, Fill>>();
+    // Book the entire timestamp before measuring realized equity. Report rows
+    // with identical exit times cannot establish the intrabar price path.
+    while (i < closed.length && closed[i].exit!.time === time) {
+      const row = closed[i++], price = row.exit!.price;
+      const fills = byEntry.get(row.entry.time) ?? new Map<number, Fill>();
+      const fill = fills.get(price) ?? { price, quantity: 0, net: 0, fee: 0 };
+      const net = units(row.profit), fee = units(row.commission);
+      fill.quantity = safe(fill.quantity + row.quantity);
+      fill.net = safe(fill.net + net);
+      fill.fee = safe(fill.fee + fee);
+      fills.set(price, fill);
+      byEntry.set(row.entry.time, fills);
+      balance = safe(balance + net);
+      fees = safe(fees + fee);
+    }
+    peak = Math.max(peak, balance);
+    maxDD = Math.max(maxDD, safe(peak - balance));
+    maxDDPercent = Math.max(maxDDPercent, (peak - balance) / peak * 100);
+    const checkpoint = states.get(time);
+    const reported = closed[i - 1].cumulativeProfit;
+    const errors: string[] = [];
+    if (reported != null && units(reported) !== safe(balance - initial)) errors.push("cumulativeProfit");
+    if (checkpoint) {
+      if (units(checkpoint.balance) !== balance) errors.push("balance");
+      if (units(checkpoint.maxDrawdown) !== maxDD) errors.push("maxDrawdown");
+      states.delete(time);
+      checkpointCount++;
+    }
+    const finalEntry = Math.max(...byEntry.keys());
+    for (const [entryTime, fills] of byEntry) {
+      const exits = [...fills.values()].sort((a,b) => a.price - b.price);
+      events.push({ time, entryTime, kind: "exit", values: {
+        prices: exits.map(f => f.price), quantities: exits.map(f => f.quantity),
+        commission: exits.map(f => f.fee / scale), netProfit: exits.map(f => f.net / scale),
+        ...(entryTime === finalEntry ? { balance: balance / scale, maxDrawdown: maxDD / scale,
+          stateErrors: errors, ...(errors.length ? { reported: { checkpoint, cumulativeProfit: reported } } : {}) } : {}),
+      } });
+    }
+  }
+  requireEvidence(!states.size, "unmatched_checkpoint");
+  const open = l.trades.at(-1)!;
+  return { events, summary: { entries: groups.size, closedRows: closed.length,
+    openQuantity: open.status === "open" ? open.quantity : 0, commission: fees / scale,
+    netProfit: safe(balance - initial) / scale, balance: balance / scale,
+    maxDrawdown: maxDD / scale, maxDrawdownPercent: maxDDPercent, checkpointCount } };
+}
+
+const key = (e: Event) => JSON.stringify([e.time, e.entryTime, e.kind]);
+export function reconcileStrategyLedgers(input: Input) {
+  const safety = { execution_authorized: false, cause_confirmed: false, basis: "realized_at_exit_timestamp" };
+  const parsed = reconciliationSchema.safeParse(input);
+  if (!parsed.success) return { ...safety, status: "held", reason: "invalid_or_incomplete_input" };
+  const data = parsed.data;
+  let source: Source | undefined;
+  try {
+    requireEvidence(data.tester.returned === data.tester.availableTrades && testerId(data.tester) === data.tester.ledgerId, "tester_identity");
+    const tester = withTesterCapital(data.tester);
+    const expected = scope(tester);
+    const timeline = new Map<string, Event>();
+    const series = new Map<Source, Map<string, Event>>();
+    const summaries: Partial<Record<Source, ReturnType<typeof normalize>["summary"]>> = {};
+    for (const name of sources) {
+      source = name;
+      const current = name === "tester" ? tester : data[name];
+      requireEvidence(scope(current) === expected, "scope_mismatch");
+      const { events, summary } = normalize(current, 10 ** data.moneyDecimals);
+      summaries[name] = summary;
+      const map = new Map(events.map(e => [key(e), e]));
+      series.set(name, map);
+      for (const [id, event] of map) timeline.set(id, event);
+    }
+    const evidence = { ...safety, summaries, testerLedgerId: data.tester.ledgerId, inputDigest: digest(data),
+      reportedStatesComplete: sources.every(name => {
+        const times = new Set(data[name].trades.flatMap(row => row.exit ? [row.exit.time] : []));
+        return times.size > 0 && times.size === summaries[name]!.checkpointCount;
+      }) };
+    const ordered = [...timeline.values()].sort((a,b) => a.time - b.time || a.entryTime - b.entryTime ||
+      Number(a.kind === "exit") - Number(b.kind === "exit"));
+    for (const [index, event] of ordered.entries()) {
+      const values = sources.map(name => series.get(name)!.get(key(event))?.values ?? null);
+      // If another ledger has an extra later exit in this timestamp, compare
+      // the common fills first. Its end-of-timestamp balance is not yet due.
+      const compareState = values.every(v => v && "balance" in v);
+      const fields = values.includes(null) ? ["unmatched"] : [...new Set(values.flatMap(v => Object.keys(v!)))].filter(field => {
+        if (!compareState && ["balance", "maxDrawdown", "stateErrors", "reported"].includes(field)) return false;
+        return new Set(values.map(v => JSON.stringify(v![field]))).size > 1 ||
+          (field === "stateErrors" && values.some(v => (v![field] as string[] | undefined)?.length));
+      });
+      if (fields.length) return { ...evidence, status: "different", matchedEvents: index,
+        firstDifference: { time: event.time, entryTime: event.entryTime, kind: event.kind, fields,
+          observations: Object.fromEntries(sources.map((name,i) => [name, values[i]])) } };
+    }
+    const totals = summaries.tester!;
+    const report = data.tester.summary;
+    const fields: string[] = [];
+    if (report?.netProfit != null && report.netProfit !== totals.netProfit) fields.push("netProfit");
+    // With an open position the report can already include its opening fee.
+    if (!totals.openQuantity && report?.commissionPaid != null && report.commissionPaid !== totals.commission)
+      fields.push("commissionPaid");
+    if (fields.length) return { ...evidence, status: "different", matchedEvents: ordered.length,
+      firstDifference: { kind: "tester_summary", time: Date.parse(tester.dateRange.to), fields,
+        reported: report, derived: { netProfit: totals.netProfit, commissionPaid: totals.commission } } };
+    return { ...evidence, status: "matched", matchedEvents: ordered.length, firstDifference: null };
+  } catch (err) {
+    if (!(err instanceof Hold)) throw err;
+    return { ...safety, status: "held", reason: err.message, source };
+  }
+}

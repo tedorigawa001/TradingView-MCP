@@ -18,6 +18,7 @@ import { ForecastLossJournalStore, forecastSetEnvelope, summarizePriorOverlap } 
 import { declareForwardPeriodInputSchema, shortenForwardPeriodInputSchema } from "./forwardPeriod.js";
 import { ForwardTestLedger, forwardStartSchema, forwardStatusSchema, forwardWriteSchema } from "./forwardTestLedger.js";
 import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.js";
+import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
   researchPeriodUsagePreflightSchema,
   RESEARCH_PERIOD_USAGE_BATCH_MAX, summarizeAssessment } from "./researchPeriodUsage.js";
@@ -6590,6 +6591,18 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       try { return jsonResult(diagnoseStrategyTradeOverlap(input)); }
       catch (err) { return errorResult(err); }
     },
+  );
+
+  server.registerTool(
+    "reconcile_strategy_ledgers",
+    {
+      description: "Compare supplied internal, Strategy Tester and Python execution ledgers offline. " +
+        "Require a complete tester page, matching settings, integer units and net profits after commission. " +
+        "Returns the first observed mismatch and realized drawdown at exit timestamps. No chart access or execution.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: reconciliationSchema.shape,
+    },
+    async input => jsonResult(reconcileStrategyLedgers(input)),
   );
 
   server.registerTool(
