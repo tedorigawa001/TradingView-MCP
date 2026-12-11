@@ -19,6 +19,7 @@ import { declareForwardPeriodInputSchema, shortenForwardPeriodInputSchema } from
 import { ForwardTestLedger, forwardStartSchema, forwardStatusSchema, forwardWriteSchema } from "./forwardTestLedger.js";
 import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.js";
 import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
+import { runStrategyMonteCarlo, strategyMonteCarloSchema } from "./strategyMonteCarlo.js";
 import { checkReplayScenario, replayScenarioSchema } from "./replayScenario.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
   researchPeriodUsagePreflightSchema,
@@ -6591,6 +6592,20 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     async (input) => {
       try { return jsonResult(diagnoseStrategyTradeOverlap(input)); }
       catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "run_strategy_monte_carlo",
+    {
+      description: "Run 10,000 seeded circular block-bootstrap paths over supplied closed trades. " +
+        "Resizes from realized equity using per-lot risk, costs and margin. Returns drawdown, return, skips and loss probabilities.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: strategyMonteCarloSchema.shape,
+    },
+    async (input, extra) => {
+      try { return jsonResult(await runStrategyMonteCarlo(input, extra.signal)); }
+      catch (error) { return errorResult(error); }
     },
   );
 
