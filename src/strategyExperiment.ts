@@ -188,7 +188,7 @@ const overlapLedger = z.object({
   countMatchesSummary: z.literal(true),
   trades: z.array(overlapTrade).max(2000),
 });
-export const strategyOverlapSchema = z.object({
+export const strategyOverlapSchema = z.strictObject({
   earlier: overlapLedger,
   later: overlapLedger,
   from: z.string().datetime(),

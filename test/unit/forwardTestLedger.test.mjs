@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readdir, chmod, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readdir, chmod, stat, writeFile, link, symlink, copyFile } from "node:fs/promises";
+import { renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -463,7 +464,20 @@ test("read-only status recovers a real interrupted SQLite transaction exactly on
   const ro = new DatabaseSync(file, {readOnly:true});
   try { assert.throws(() => ro.prepare("SELECT * FROM runs").all(), e => e.errcode === 776); }
   finally { ro.close(); }
+  const prepare = DatabaseSync.prototype.prepare;
+  let verifiedReadOnly = false;
+  const probe = t.mock.method(DatabaseSync.prototype, "prepare", function(sql) {
+    // The fallback has reopened the file writable so SQLite could roll back.
+    // Verify the application callback cannot write on that same handle.
+    if (!verifiedReadOnly) {
+      assert.throws(() => prepare.call(this, "CREATE TABLE forbidden(x)").run(), e => e.errcode === 8);
+      verifiedReadOnly = true;
+    }
+    return prepare.call(this, sql);
+  });
   assert.deepEqual(await ledger.status(key), before);
+  assert.ok(verifiedReadOnly);
+  probe.mock.restore();
   const clean = new DatabaseSync(file, {readOnly:true});
   try { assert.equal(clean.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='spill'").get().n, 0); }
   finally { clean.close(); }
@@ -481,6 +495,8 @@ test("MCP returns distinct safe causes without exposing upstream details", async
   for (const [error, code] of [
     [new TradingViewNotAvailableError("private detail"), "forward_tradingview_unavailable"],
     [Object.assign(new Error("private detail"), {errcode:26}), "forward_store_corrupt"],
+    [Object.assign(new Error("private detail"), {errcode:5}), "forward_store_busy"],
+    [Object.assign(new Error("private detail"), {errcode:6}), "forward_store_busy"],
     [new Error("timed out acquiring chart operation lock at private detail"), "forward_chart_lock_unavailable"],
     [new Error("Page evaluation failed: ambiguous requested plot title private detail"), "forward_ambiguous_plots"],
   ]) {
@@ -490,4 +506,50 @@ test("MCP returns distinct safe causes without exposing upstream details", async
     assert.ok(result.content[0].text.includes(code));
     assert.ok(!result.content[0].text.includes("private detail"));
   }
+});
+
+test("ledger refuses an additional hard link to an otherwise trusted file", async t => {
+  const { ledger, start, file } = await fixture(t);
+  await start();
+  await link(file, file + ".alias");
+  await assert.rejects(ledger.status(key), /forward_invalid_store/);
+});
+
+test("ledger checks the immediate parent even when the database is valid", async t => {
+  const { start, dir } = await fixture(t);
+  await start();
+  const alias = join(dir, "parent-alias");
+  await symlink(dir, alias, process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(new ForwardTestLedger(join(alias,"ledger.sqlite")).status(key), /forward_invalid_store/);
+});
+
+test("ledger rejects a group-writable parent of a private regular file", {skip:process.platform === "win32"}, async t => {
+  const { ledger, start, dir } = await fixture(t);
+  await start();
+  await chmod(dir, 0o770);
+  await assert.rejects(ledger.status(key), /forward_invalid_store/);
+});
+
+test("recovery refuses a different regular database at the same path", async t => {
+  const { ledger, start, file } = await fixture(t);
+  await start();
+  await copyFile(file, file + ".replacement");
+  const originalExec = DatabaseSync.prototype.exec, originalClose = DatabaseSync.prototype.close;
+  let interrupted, replaced = false;
+  t.mock.method(DatabaseSync.prototype, "exec", function(sql) {
+    if (!interrupted && sql.includes("SELECT count(*) FROM sqlite_schema")) {
+      interrupted = this;
+      throw Object.assign(new Error("rollback required"), {errcode:776});
+    }
+    return originalExec.call(this, sql);
+  });
+  t.mock.method(DatabaseSync.prototype, "close", function() {
+    originalClose.call(this);
+    if (this === interrupted && !replaced) {
+      renameSync(file + ".replacement", file);
+      replaced = true;
+    }
+  });
+  await assert.rejects(ledger.status(key), /forward_invalid_store/);
+  assert.ok(replaced);
 });

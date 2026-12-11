@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { classifyTradingSessionIntervals } from "../../build/tradingSessionCalendar.js";
+import { classifyTradingSessionIntervals, isScheduledSessionBreak } from "../../build/tradingSessionCalendar.js";
 
 const symbol = "PEPPERSTONE:MXNJPY";
 const metadata = (extra = {}) => ({ source: "tradingview_symbol_info", chartIndex: 0, symbol, fullName: symbol, resolution: "60",
@@ -156,4 +156,14 @@ test("window expansion has its own budget even when weekly aggregation collapses
   const holidays = data.flatMap((bar) => [1, 2, 3, 4].map((day) => new Date(bar.time * 1000 + day * 86400000).toISOString().slice(0, 10).replaceAll("-", ""))).join(",");
   const diagnostics = classify(data, metadata({ session, resolution: "1W", sessionHolidays: holidays }), "1W");
   assert.equal(diagnostics.evidence.reason, "session_schedule_budget_exceeded", "diagnostic default resolution must not swallow its budget error");
+});
+
+test("a break requires both session boundaries and no intervening trading window", () => {
+  const meta = metadata({ resolution:"1D", session:"0900-1600:23456" });
+  const gap = (from, to) => isScheduledSessionBreak(meta,symbol,"1D",0,Date.parse(from),Date.parse(to));
+  const friday = "2026-10-09T16:00Z", monday = "2026-10-12T09:00Z";
+  assert.equal(gap(friday, monday), true);
+  assert.equal(gap("2026-10-09T16:01Z", monday), false);
+  assert.equal(gap(friday, "2026-10-12T08:59Z"), false);
+  assert.equal(gap("2026-10-08T16:00Z", monday), false); // Friday traded between two valid endpoints.
 });

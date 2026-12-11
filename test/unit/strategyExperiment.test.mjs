@@ -8,6 +8,10 @@ import {
   summarizeStrategyEvidence,
 } from "../../build/strategyExperiment.js";
 
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createServer } from "../../build/server.js";
+
 function evidence({ profits = [10, -5], commission = 0.01 } = {}) {
   const trades = profits.map((profit, reportIndex) => ({
     reportIndex,
@@ -171,4 +175,16 @@ test("a missing label cannot turn a shared trade into a confirmed discontinuity"
   assert.equal(result.firstDifference.kind, "unconfirmed");
   assert.equal(result.boundary.positionsMatch, true);
   assert.equal(result.continuity, "unconfirmed");
+});
+
+test("overlap tool rejects an unknown top-level argument over MCP", async t => {
+  const server = createServer({});
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({name:"overlap-test", version:"1"});
+  await Promise.all([server.connect(b), client.connect(a)]);
+  t.after(() => client.close());
+  const result = await client.callTool({name:"diagnose_strategy_trade_overlap",
+    arguments:{...overlappingRuns(), boundaryUtc:"typo"}});
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /boundaryUtc/);
 });

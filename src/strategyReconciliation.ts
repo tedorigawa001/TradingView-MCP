@@ -85,19 +85,39 @@ function safe(n: number) {
   return n;
 }
 
-function amountUnits(amount: number | null, scale: number) {
+// A safe integer in minor units can still lose a cent when expressed as a currency amount.
+function currencyAmount(minor: number, scale: number) {
+  const amount = minor / scale;
+  requireEvidence(Math.round(amount * scale) === minor &&
+    (minor - 1) / scale !== amount && (minor + 1) / scale !== amount, "amount_precision");
+  return amount;
+}
+
+function amountUnits(amount: number | null, scale: number, arithmeticError = 0) {
   requireEvidence(amount !== null, "missing_amount");
   const scaled = amount * scale;
   const minor = safe(Math.round(scaled));
   // Allow cancellation noise in FX price arithmetic, capped in minor currency units.
   // Scaling can itself round away a difference. Check against the original value.
-  const restored = minor / scale;
-  requireEvidence(restored === amount || (minor !== 0 && Math.abs(amount - restored) <= 1e-8 / scale), "amount_precision");
+  const restored = currencyAmount(minor, scale);
+  const tolerance = Math.min(1e-4 / scale, Math.max(1e-8 / scale, arithmeticError));
+  requireEvidence(restored === amount || (minor !== 0 && Math.abs(amount - restored) <= tolerance), "amount_precision");
   return minor;
+}
+
+// Only extend row tolerance when the supplied fills reproduce the reported net
+// in account currency. A large quantity alone is not evidence for rounding a fee.
+function fillRoundoff(row: Row, exitPrice: number) {
+  if (row.profit === null || row.commission === null) return 0;
+  const gross = (exitPrice - row.entry.price) * row.quantity * (row.direction === "long" ? 1 : -1);
+  const net = gross - row.commission;
+  const error = Number.EPSILON * ((exitPrice + row.entry.price) * row.quantity + Math.abs(row.commission));
+  return Number.isFinite(error) && Math.abs(row.profit - net) <= error ? error : 0;
 }
 
 function normalize(l: Ledger, scale: number) {
   const units = (amount: number | null) => amountUnits(amount, scale);
+  const currency = (minor: number) => currencyAmount(minor, scale);
   const start = Date.parse(l.dateRange.from), end = Date.parse(l.dateRange.to);
   requireEvidence(start <= end && l.trades.length > 0, "empty_or_invalid_period");
   const closed = l.trades.filter(t => t.status === "closed");
@@ -143,6 +163,10 @@ function normalize(l: Ledger, scale: number) {
   requireEvidence(initial > 0, "amount_precision");
   let balance = initial, peak = initial, maxDD = 0, maxDDPercent = 0, fees = 0;
   let checkpointCount = 0;
+  let absoluteNet = 0, absoluteFees = 0, netResidual = 0, feeResidual = 0;
+  // Accumulated roundoff from summing floats plus the observed row normalization residuals.
+  const netError = (count: number, initialMagnitude = 0) =>
+    netResidual + Number.EPSILON * (count + 1) * (absoluteNet + initialMagnitude);
   for (let i = 0; i < closed.length;) {
     const time = closed[i].exit!.time;
     const byEntry = new Map<number, Map<number, Fill>>();
@@ -152,7 +176,11 @@ function normalize(l: Ledger, scale: number) {
       const row = closed[i++], price = row.exit!.price;
       const fills = byEntry.get(row.entry.time) ?? new Map<number, Fill>();
       const fill = fills.get(price) ?? { price, quantity: 0, net: 0, fee: 0 };
-      const net = units(row.profit), fee = units(row.commission);
+      const net = amountUnits(row.profit, scale, fillRoundoff(row, price)), fee = units(row.commission);
+      absoluteNet += Math.abs(row.profit!);
+      absoluteFees += Math.abs(row.commission!);
+      netResidual += Math.abs(row.profit! - net / scale);
+      feeResidual += Math.abs(row.commission! - fee / scale);
       fill.quantity = safe(fill.quantity + row.quantity);
       fill.net = safe(fill.net + net);
       fill.fee = safe(fill.fee + fee);
@@ -167,10 +195,10 @@ function normalize(l: Ledger, scale: number) {
     const checkpoint = states.get(time);
     const reported = closed[i - 1].cumulativeProfit;
     const errors: string[] = [];
-    if (reported != null && units(reported) !== safe(balance - initial)) errors.push("cumulativeProfit");
+    if (reported != null && amountUnits(reported, scale, netError(i)) !== safe(balance - initial)) errors.push("cumulativeProfit");
     if (checkpoint) {
-      if (units(checkpoint.balance) !== balance) errors.push("balance");
-      if (units(checkpoint.maxDrawdown) !== maxDD) errors.push("maxDrawdown");
+      if (amountUnits(checkpoint.balance, scale, netError(i, l.initialCapital)) !== balance) errors.push("balance");
+      if (amountUnits(checkpoint.maxDrawdown, scale, 2 * netError(i, l.initialCapital)) !== maxDD) errors.push("maxDrawdown");
       states.delete(time);
       checkpointCount++;
     }
@@ -179,18 +207,19 @@ function normalize(l: Ledger, scale: number) {
       const exits = [...fills.values()].sort((a,b) => a.price - b.price);
       events.push({ time, entryTime, kind: "exit", values: {
         prices: exits.map(f => f.price), quantities: exits.map(f => f.quantity),
-        commission: exits.map(f => f.fee / scale), netProfit: exits.map(f => f.net / scale),
-        ...(entryTime === finalEntry ? { balance: balance / scale, maxDrawdown: maxDD / scale,
+        commission: exits.map(f => currency(f.fee)), netProfit: exits.map(f => currency(f.net)),
+        ...(entryTime === finalEntry ? { balance: currency(balance), maxDrawdown: currency(maxDD),
           stateErrors: errors, ...(errors.length ? { reported: { checkpoint, cumulativeProfit: reported } } : {}) } : {}),
       } });
     }
   }
   requireEvidence(!states.size, "unmatched_checkpoint");
   const open = l.trades.at(-1)!;
-  return { events, summary: { entries: groups.size, closedRows: closed.length,
-    openQuantity: open.status === "open" ? open.quantity : 0, commission: fees / scale,
-    netProfit: safe(balance - initial) / scale, balance: balance / scale,
-    maxDrawdown: maxDD / scale, maxDrawdownPercent: maxDDPercent, checkpointCount } };
+  return { events, reportError: { net: netError(closed.length),
+    fee: feeResidual + Number.EPSILON * (closed.length + 1) * absoluteFees }, summary: { entries: groups.size, closedRows: closed.length,
+    openQuantity: open.status === "open" ? open.quantity : 0, commission: currency(fees),
+    netProfit: currency(safe(balance - initial)), balance: currency(balance),
+    maxDrawdown: currency(maxDD), maxDrawdownPercent: maxDDPercent, checkpointCount } };
 }
 
 const key = (e: Event) => JSON.stringify([e.time, e.entryTime, e.kind]);
@@ -207,11 +236,14 @@ export function reconcileStrategyLedgers(input: Input) {
     const timeline = new Map<string, Event>();
     const series = new Map<Source, Map<string, Event>>();
     const summaries: Partial<Record<Source, ReturnType<typeof normalize>["summary"]>> = {};
+    let reportError = { net: 0, fee: 0 };
     for (const name of sources) {
       source = name;
       const current = name === "tester" ? tester : data[name];
       requireEvidence(scope(current) === expected, "scope_mismatch");
-      const { events, summary } = normalize(current, 10 ** data.moneyDecimals);
+      const normalized = normalize(current, 10 ** data.moneyDecimals);
+      const { events, summary } = normalized;
+      if (name === "tester") reportError = normalized.reportError;
       summaries[name] = summary;
       const map = new Map(events.map(e => [key(e), e]));
       series.set(name, map);
@@ -241,11 +273,11 @@ export function reconcileStrategyLedgers(input: Input) {
     const totals = summaries.tester!;
     source = "tester";
     const report = data.tester.summary;
-    const units = (amount: number) => amountUnits(amount, 10 ** data.moneyDecimals);
+    const units = (amount: number, error = 0) => amountUnits(amount, 10 ** data.moneyDecimals, error);
     const fields: string[] = [];
-    if (report?.netProfit != null && units(report.netProfit) !== units(totals.netProfit)) fields.push("netProfit");
+    if (report?.netProfit != null && units(report.netProfit, reportError.net) !== units(totals.netProfit)) fields.push("netProfit");
     // With an open position the report can already include its opening fee.
-    if (!totals.openQuantity && report?.commissionPaid != null && units(report.commissionPaid) !== units(totals.commission))
+    if (!totals.openQuantity && report?.commissionPaid != null && units(report.commissionPaid, reportError.fee) !== units(totals.commission))
       fields.push("commissionPaid");
     if (fields.length) return { ...evidence, status: "different", matchedEvents: ordered.length,
       firstDifference: { kind: "tester_summary", time: Date.parse(tester.dateRange.to), fields,

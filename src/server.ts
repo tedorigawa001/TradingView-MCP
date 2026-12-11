@@ -5788,7 +5788,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "Records the full inspected UTC interval [from,to), purpose and actual accessed_at. Retries with the same access_id are idempotent; conflicts fail. " +
         "No chart access, orders or file paths. Reporting use is not preregistration or proof of an unused OOS period. " +
         "summary_only:true replaces the listed overlapping records with counts and distinct research IDs.",
-      inputSchema: {...researchPeriodUsageRecordInputSchema.shape, confirm: z.literal(true), summary_only: summaryOnlySchema},
+      inputSchema: z.strictObject({...researchPeriodUsageRecordInputSchema.shape, confirm: z.literal(true), summary_only: summaryOnlySchema}),
     },
     async (request) => {
       try {
@@ -6600,7 +6600,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "Reports the first observed trade difference and boundary state supported by those ledgers. " +
         "Does not read or change charts or produce a combined backtest.",
       annotations: { readOnlyHint: true, openWorldHint: false },
-      inputSchema: strategyOverlapSchema.shape,
+      inputSchema: strategyOverlapSchema,
     },
     async (input) => {
       try { return jsonResult(diagnoseStrategyTradeOverlap(input)); }

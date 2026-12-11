@@ -1071,6 +1071,9 @@ test('research period tools require explicit recording and do not hide storage f
   t.after(()=>client.close());
   const base={series_id:'FX.EURUSD',data_version:'sha256:'+'a'.repeat(64),from:'2024-01-01T00:00:00.000Z',to:'2024-02-01T00:00:00.000Z'};
   const record={...base,access_id:'access-1',research_id:'study-1',purpose:'exploration',accessed_at:'2025-01-01T00:00:00.000Z'};
+  const typo=await client.callTool({name:'record_research_period_usage',arguments:{...record,confirm:true,summaryOnly:true}});
+  assert.equal(typo.isError,true);
+  assert.match(typo.content[0].text,/summaryOnly/);
   const denied=await client.callTool({name:'record_research_period_usage',arguments:record});
   assert.equal(denied.isError,true);
   assert.equal(calls.length,0);

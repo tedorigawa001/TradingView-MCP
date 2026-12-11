@@ -17,7 +17,7 @@ const leg = (open, close, qty, profit, fee, price = 101) => ({
 
 // Exercise the real report normalizer and its Web Crypto ledger digest offline.
 async function fixture(trades = [leg(0,1,2000,-100,10,99),leg(2,3,1000,150,5)], splits = []) {
-  const report = { currency: "JPY", settings: { dateRange: { backtest: { from: t(0), to: t(10) } } },
+  const report = { currency: "JPY", settings: { dateRange: { backtest: { from: t(0), to: Math.max(t(10), ...trades.map(r => r.x.tm)) } } },
     performance: { all: { totalTrades: trades.filter(r => r.x.c).length } }, trades };
   const source = { id: () => "study", metaInfo: () => ({ description: "Test" }), reportData: () => report };
   const chart = {
@@ -33,7 +33,7 @@ async function fixture(trades = [leg(0,1,2000,-100,10,99),leg(2,3,1000,150,5)], 
   const tv = new TradingView({ evaluate: expr => runInNewContext(expr, {
     crypto: webcrypto, TextEncoder, window: { TradingViewApi: api },
   }) });
-  const tester = structuredClone(await tv.getStrategyTradeLedger({ chartIndex: 0, expectedStudyId: "study" }));
+  const tester = structuredClone(await tv.getStrategyTradeLedger({ chartIndex: 0, expectedStudyId: "study", limit: 500 }));
   tester.splitEntries = splits;
   const other = () => ({ ...structuredClone(tester), initialCapital: 500000 });
   return { moneyDecimals: 2, tester, internal: other(), python: other() };
@@ -211,4 +211,46 @@ test("scaling cannot hide an out-of-tolerance difference in the original currenc
   data.python.trades[0].profit = different;
   const result = compare(data);
   assert.deepEqual([result.status, result.reason, result.source], ["held", "amount_precision", "python"]);
+});
+
+test("million-unit price cancellation preserves a one-cent difference", async () => {
+  const qty = 1_000_000;
+  const row = leg(0,1,qty,(185.35 - 185.25) * qty,0,185.35);
+  row.e.p = 185.25;
+  const data = await fixture([row]);
+  data.python.trades[0].profit = 100000;
+  assert.equal(compare(data).status, "matched");
+  data.python.trades[0].profit -= 0.01;
+  assert.ok(compare(data).firstDifference.fields.includes("netProfit"));
+});
+
+test("500 decimal additions reconcile; one extra cent of reported fees is a difference", async () => {
+  const amount = 1234.56;
+  const data = await fixture(Array.from({length:500}, (_,i) => leg(i,i+1,1000,amount,amount)));
+  const sum = Array.from({length:500}, () => amount).reduce((a,b) => a+b);
+  data.tester.summary = {netProfit:sum, commissionPaid:sum};
+  data.python.trades[499].cumulativeProfit = sum;
+  assert.ok(Math.abs(sum - amount*500) > 1e-10);
+  assert.equal(compare(data).status, "matched");
+  data.tester.summary.commissionPaid += 0.01;
+  assert.deepEqual(compare(data).firstDifference.fields, ["commissionPaid"]);
+});
+
+test("large notional alone cannot make a fractional-cent profit admissible", async () => {
+  const entry = 1_000_000, exit = entry + 0.001, qty = 1_000_000;
+  const profit = (exit - entry) * qty;
+  assert.ok(Math.abs(profit - 1000) > 1e-4 / 100);
+  const row = leg(0,1,qty,profit,0,exit);
+  row.e.p = entry;
+  assert.equal(compare(await fixture([row])).reason, "amount_precision");
+});
+
+test("hold when distinct integer-cent totals have the same reported currency value", async () => {
+  const data = await fixture([leg(0,1,1000,40_000_000_000_000,0),
+    leg(2,3,1000,40_000_000_000_000.01,0)]);
+  // The fills total ...001 cents; the report is one cent higher. Both map to the same double.
+  data.tester.summary.netProfit = 80_000_000_000_000.02;
+  const result = compare(data);
+  assert.equal(result.status, "held");
+  assert.equal(result.reason, "amount_precision");
 });
