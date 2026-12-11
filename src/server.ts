@@ -21,6 +21,7 @@ import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.
 import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
 import { runStrategyMonteCarlo, strategyMonteCarloSchema } from "./strategyMonteCarlo.js";
 import { analyzeStrategyTradeDependence, tradeDependenceSchema } from "./strategyTradeDependence.js";
+import { analyzeStrategyContribution, strategyContributionSchema } from "./strategyContribution.js";
 import { stressStrategyCosts, strategyCostStressSchema } from "./strategyCostStress.js";
 import { checkReplayScenario, replayScenarioSchema } from "./replayScenario.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
@@ -6608,6 +6609,19 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     },
     async input => {
       try { return jsonResult(stressStrategyCosts(input), true); }
+      catch (error) { return errorResult(error); }
+    },
+  );
+
+  server.registerTool(
+    "analyze_strategy_contribution",
+    {
+      description: "Attribute booked net profit, MFE, MAE and profit capture by engine, exact vote set and signal-time regime. Measures avoided loss and missed profit on matched skipped opportunities from a comparison ledger.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: strategyContributionSchema.shape,
+    },
+    async input => {
+      try { return jsonResult(analyzeStrategyContribution(input), true); }
       catch (error) { return errorResult(error); }
     },
   );

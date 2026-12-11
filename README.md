@@ -148,7 +148,7 @@ With TradingView running in debug mode, ask your AI agent:
 
 The agent can combine tools such as `get_chart_context` (what is displayed), `get_chart_screenshot` (visual evidence), and `get_ohlcv` (numeric evidence).
 
-## Tools (157 Total)
+## Tools (158 Total)
 
 The AI selects the appropriate tools automatically; you do not need to memorize them.
 
@@ -454,6 +454,7 @@ This enables a read -> modify -> save -> backtest improvement loop:
 | `reconcile_strategy_ledgers` | [Compare supplied internal, Strategy Tester and Python ledgers](docs/STRATEGY_RECONCILIATION.md) offline. Checks split fills, fees, realized balance and drawdown, and reports the first difference. |
 | `check_replay_scenario` | [Pin a Replay scenario and compare saved before/after observations](docs/REPLAY_SCENARIOS.md). Returns differences or missing evidence without moving Replay or authorizing adoption. |
 | `run_strategy_monte_carlo` | [Resample trade blocks for 10,000 simulated equity paths](docs/STRATEGY_MONTE_CARLO.md). Reports return, drawdown, losing streak and trade skips under compound sizing and margin constraints. |
+| `analyze_strategy_contribution` | [Attribute net profit, MFE, MAE and profit capture](docs/STRATEGY_CONTRIBUTION.md) by engine, vote set and signal-time regime. Reports the impact of matched skipped trades. |
 | `analyze_strategy_trade_dependence` | [Measure dependence on individual trades](docs/STRATEGY_TRADE_DEPENDENCE.md) by removing top improvements, winners, signal dates or events from paired ledgers. Reports replacement trades, drawdown and annual or half-year contributions. |
 | `stress_test_execution_costs` | [Stress-test trading costs on saved executions](docs/STRATEGY_COST_STRESS.md). Models entry and exit spreads by UTC session, pre-release widening and post-release decay, delay, slippage and gaps. Reports supplied-fill coverage, modeled P&L, drawdown and break-even cost. |
 | `get_strategy_trade_ledger` | Pages the full Strategy Tester ledger in batches of up to 500, binds it to a SHA-256 ID, rejects cross-page recomputation, exposes available costs/run-up/drawdown/inputs/Pine version, and separates the trailing mark-to-market open row. Small capture and identity modes bind a fixed Pine version to the report state without paging. [Fixed-version check](docs/PINE_HASHES.md#固定版の照合-pine_report_state_v1) |
