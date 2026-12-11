@@ -13,6 +13,10 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const title = z.string().trim().min(1).max(160);
+const recoveryPlots = z.strictObject({
+  continuity_id: title, entry_ms: title, entry_price: title, initial_r: title, stop_loss: title,
+  take_profit: title, pending_units: title, pending_due_ms: title, cooldown_until_ms: title,
+});
 const targetSchema = z.strictObject({
   test_id: id, layout: title, chart_index: z.int().min(0).max(63), study_id: id,
   pine_id: z.string().regex(/^USER;[\w]{8,64}$/), pine_version: z.string().regex(/^\d{1,8}\.\d{1,8}$/),
@@ -20,6 +24,7 @@ const targetSchema = z.strictObject({
   resolution: z.string().regex(/^[1-9]\d{0,3}$/).refine(v => Number(v) <= 1440),
   currency: z.string().regex(/^[A-Z]{3}$/), mode_input_id: id,
   plots: z.strictObject({ close_ms: title, balance: title, position: title, cooldown_minutes: title }),
+  recovery_plots: recoveryPlots.optional(),
 });
 export const forwardStartSchema = targetSchema.extend({ confirm: z.boolean().optional(), binding_sha256: hash.optional() });
 export const forwardStatusSchema = z.strictObject({ test_id: id, limit: z.int().min(1).max(100).optional() });
@@ -27,9 +32,50 @@ export const forwardWriteSchema = z.strictObject({ test_id: id, binding_sha256: 
 type Target = z.infer<typeof targetSchema>;
 type Binding = { target: Target; inputs_sha256: string };
 type Bar = { close_ms: number; balance: number; position: number; cooldown_minutes: number | null };
+const checkpointSchema = z.strictObject({
+  continuity_id: z.int().positive(), entry_ms: z.int().positive().nullable(),
+  entry_price: z.number().positive().nullable(), initial_r: z.number().positive().nullable(),
+  stop_loss: z.number().positive().nullable(), take_profit: z.number().positive().nullable(),
+  pending_units: z.number(), pending_due_ms: z.int().positive().nullable(),
+  cooldown_until_ms: z.int().nonnegative(),
+});
+type Checkpoint = z.infer<typeof checkpointSchema>;
+type Snapshot = Bar & { checkpoint?: Checkpoint };
 type Run = { binding: string; started: number; first_close_ms: number; stopped: number | null };
 function check(ok: unknown, code: string): asserts ok {
   if (!ok) throw new Error("forward_" + code);
+}
+
+function validateCheckpoint(bar: Bar, data: unknown): Checkpoint {
+  const parsed = checkpointSchema.safeParse(data);
+  check(parsed.success, "invalid_checkpoint");
+  const c = parsed.data;
+  const prices = [c.entry_ms, c.entry_price, c.initial_r, c.stop_loss, c.take_profit];
+  if (bar.position === 0) {
+    check(prices.every(v => v === null), "flat_with_position_data");
+  } else {
+    check(prices.every(v => v !== null) && c.entry_ms! <= bar.close_ms &&
+      (bar.position > 0 ? c.take_profit! > Math.max(c.entry_price!, c.stop_loss!)
+        : c.take_profit! < Math.min(c.entry_price!, c.stop_loss!)), "invalid_position");
+  }
+  check(c.pending_units === 0 ? c.pending_due_ms === null :
+    bar.position === 0 && c.pending_due_ms !== null && c.pending_due_ms >= bar.close_ms, "invalid_pending");
+  const remaining = Math.max(0, Math.ceil((c.cooldown_until_ms - bar.close_ms) / 60_000));
+  check(bar.cooldown_minutes === remaining, "invalid_cooldown");
+  return c;
+}
+
+function checkTransition(prior: Snapshot, current: Snapshot) {
+  const previous = prior.checkpoint, next = current.checkpoint;
+  check(previous && next && previous.continuity_id === next.continuity_id, "continuity_reset");
+  if (next.entry_ms === null) return;
+  if (previous.entry_ms === next.entry_ms) {
+    check(previous.initial_r === next.initial_r && previous.entry_price === next.entry_price &&
+      Math.sign(prior.position) === Math.sign(current.position), "entry_changed");
+  } else {
+    // A next-open fill may share the preceding close timestamp.
+    check(next.entry_ms >= prior.close_ms, "entry_backdated");
+  }
 }
 
 async function readIdentity(tv: Reader, t: Target) {
@@ -62,7 +108,7 @@ async function observe(tv: Reader, t: Target, since: number, now: number) {
   const opt = { studyId: t.study_id, chartIndex: t.chart_index };
   const { binding, latest } = await readIdentity(tv, t);
   const p = t.plots;
-  const titles = Object.values(p);
+  const titles = [...Object.values(p), ...Object.values(t.recovery_plots ?? {})];
   check(new Set(titles.map(n => n.toLowerCase())).size === titles.length, "ambiguous_plots");
   const values = await tv.getIndicatorValues({ ...opt, count: 500, plotTitles: titles });
   const v = values[0];
@@ -70,7 +116,7 @@ async function observe(tv: Reader, t: Target, since: number, now: number) {
     v.plots.length === titles.length && titles.every(n => v.plots.some(x => x.title === n)) &&
     v.bars.length > 0 && v.bars.length <= 500 && v.bars.at(-1)?.time === latest, "plots_unavailable");
   const span = Number(t.resolution) * 60_000;
-  const bars: Bar[] = [];
+  const bars: Snapshot[] = [];
   let prior = 0;
   for (const bar of v.bars) {
     const open = bar.time * 1000;
@@ -89,7 +135,14 @@ async function observe(tv: Reader, t: Target, since: number, now: number) {
     check(typeof balance === "number" && Number.isFinite(balance) &&
       typeof position === "number" && Number.isFinite(position) &&
       (cooldown === null || (typeof cooldown === "number" && Number.isSafeInteger(cooldown) && cooldown >= 0)), "invalid_state");
-    bars.push({ close_ms: end, balance, position, cooldown_minutes: cooldown });
+    const snapshot: Snapshot = { close_ms: end, balance, position, cooldown_minutes: cooldown };
+    if (t.recovery_plots) {
+      const fields = Object.entries(t.recovery_plots).map(([key, name]) => [key, x[name]]);
+      snapshot.checkpoint = validateCheckpoint(snapshot, Object.fromEntries(fields));
+      const previous = bars.at(-1);
+      if (previous) checkTransition(previous, snapshot);
+    }
+    bars.push(snapshot);
   }
   return { binding, bars, latest };
 }
@@ -113,6 +166,10 @@ const schema = `
     balance REAL NOT NULL, position REAL NOT NULL, cooldown_minutes INTEGER,
     PRIMARY KEY(run, close_ms)
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS checkpoints (
+    run TEXT NOT NULL, close_ms INTEGER NOT NULL, payload TEXT NOT NULL, sha256 TEXT NOT NULL,
+    PRIMARY KEY(run, close_ms), FOREIGN KEY(run,close_ms) REFERENCES observations(run,close_ms)
+  ) STRICT;
 `;
 function readRun(db: DatabaseSync, key: string) {
   const row = db.prepare("SELECT binding, started, first_close_ms, stopped FROM runs WHERE id=?").get(key) as Run | undefined;
@@ -127,6 +184,41 @@ function summary(db: DatabaseSync, key: string, limit = 1) {
   const recent = db.prepare("SELECT close_ms, balance, position, cooldown_minutes FROM observations WHERE run=? ORDER BY close_ms DESC LIMIT ?")
     .all(key, limit).reverse();
   return { ...run, state: run.stopped === null ? "open" : "stopped", recorded_bars: total, recent, automatic_collection: false };
+}
+
+function signature(binding: string, bar: Bar, payload: string) {
+  return digest([binding, bar.close_ms, bar.balance, bar.position, bar.cooldown_minutes, payload]);
+}
+
+function readCheckpoint(db: DatabaseSync, key: string, binding: string, bar: Bar) {
+  const row = db.prepare("SELECT payload, sha256 FROM checkpoints WHERE run=? AND close_ms=?").get(key, bar.close_ms);
+  check(row && typeof row.payload === "string" && row.sha256 === signature(binding, bar, row.payload), "checkpoint_conflict");
+  return validateCheckpoint(bar, JSON.parse(row.payload));
+}
+
+// Check the persisted time grid independently of the chart's rolling, 500-row window.
+function inspectGrid(db: DatabaseSync, key: string, run: ReturnType<typeof readRun>) {
+  const span = Number(run.binding.target.resolution) * 60_000;
+  const first = run.first_close_ms;
+  check(first > run.started && first <= run.started + span, "invalid_start");
+  const stats = db.prepare(`SELECT count(*) n, min(close_ms) first, max(close_ms) last,
+    sum((close_ms - ?) % ? != 0) off_grid FROM observations WHERE run=?`).get(first, span, key)!;
+  const last = stats.last as number | null;
+  if (last !== null) {
+    check(stats.off_grid === 0 && Number(stats.first) >= first, "invalid_grid");
+    if (stats.n !== (last - first) / span + 1) {
+      const gap = db.prepare(`SELECT min(a.close_ms) t FROM observations a
+        WHERE a.run=? AND a.close_ms<? AND NOT EXISTS
+        (SELECT 1 FROM observations b WHERE b.run=a.run AND b.close_ms=a.close_ms+?)`).get(key, last, span)!;
+      return { last, first_gap_ms: stats.first !== first ? first : Number(gap.t) + span };
+    }
+  }
+  if (run.binding.target.recovery_plots) {
+    const counts = db.prepare(`SELECT count(*) n, count(o.close_ms) matched FROM checkpoints c
+      LEFT JOIN observations o ON o.run=c.run AND o.close_ms=c.close_ms WHERE c.run=?`).get(key)!;
+    check(counts.n === stats.n && counts.matched === stats.n, "checkpoint_missing");
+  }
+  return { last, first_gap_ms: null };
 }
 
 export class ForwardTestLedger {
@@ -186,10 +278,39 @@ export class ForwardTestLedger {
     return this.access("read", db => summary(db, test_id, limit));
   }
 
-  async record(tv: Reader, args: z.input<typeof forwardWriteSchema>) {
+  audit(args: { test_id: string }) {
+    const { test_id } = forwardStatusSchema.pick({ test_id: true }).parse(args);
+    return this.access("read", db => {
+      const run = readRun(db, test_id);
+      const { last, first_gap_ms } = inspectGrid(db, test_id, run);
+      const span = Number(run.binding.target.resolution) * 60_000;
+      const at = run.stopped ?? this.clock();
+      check(at >= (last ?? run.started), "clock_reversed");
+      const expected = last === null ? run.first_close_ms : last + span;
+      const overdue = Math.max(0, Math.floor((at - expected) / span) + 1);
+      const supported = Boolean(run.binding.target.recovery_plots);
+      if (supported && last !== null && first_gap_ms === null) {
+        const bar = db.prepare("SELECT * FROM observations WHERE run=? AND close_ms=?").get(test_id, last);
+        readCheckpoint(db, test_id, run.binding_sha256, bar as Bar);
+      }
+      const reason = first_gap_ms !== null ? "stored_gap" : run.stopped !== null ? "stopped" :
+        !supported ? "observation_only" : last === null ? "no_checkpoint" :
+        overdue > 0 ? "unobserved_intervals" : "chart_check_required";
+      return { test_id, binding_sha256: run.binding_sha256, as_of_ms: at, last_close_ms: last,
+        first_gap_ms, next_expected_ms: expected, unobserved_intervals: overdue, reason, chart_verified: false };
+    });
+  }
+
+  async record(tv: Reader, args: z.input<typeof forwardWriteSchema>, requireRecovery = false) {
     const { test_id, binding_sha256 } = forwardWriteSchema.parse(args);
-    const run = await this.access("read", db => readRun(db, test_id));
-    check(run.stopped === null && run.binding_sha256 === binding_sha256, "inactive_or_mismatch");
+    const run = await this.access("read", db => {
+      const current = readRun(db, test_id);
+      check(current.stopped === null && current.binding_sha256 === binding_sha256, "inactive_or_mismatch");
+      const grid = inspectGrid(db, test_id, current);
+      check(grid.first_gap_ms === null, "stored_gap");
+      if (requireRecovery) check(current.binding.target.recovery_plots && grid.last !== null, "no_checkpoint");
+      return current;
+    });
     const now = this.clock();
     check(now >= run.started, "clock_reversed");
     const { binding, bars, latest } = await stable(tv, run.binding.target, run.started, now);
@@ -199,28 +320,44 @@ export class ForwardTestLedger {
     return this.access("write", db => {
       const current = readRun(db, test_id);
       check(current.stopped === null && current.started === run.started && current.binding_sha256 === binding_sha256, "inactive_or_mismatch");
-      const last = db.prepare("SELECT max(close_ms) AS t FROM observations WHERE run=?").get(test_id)!.t as number | null;
+      const { last, first_gap_ms } = inspectGrid(db, test_id, current);
+      check(first_gap_ms === null, "stored_gap");
+      if (requireRecovery) check(last !== null, "no_checkpoint");
       check(last === null || (bars.at(-1)?.close_ms ?? 0) >= last, "history_regressed");
       check(last === null || bars.some(bar => bar.close_ms === last), "missing_overlap");
       const find = db.prepare("SELECT balance, position, cooldown_minutes FROM observations WHERE run=? AND close_ms=?");
       const insert = db.prepare("INSERT INTO observations VALUES (?,?,?,?,?)");
+      const save = binding.target.recovery_plots ?
+        db.prepare("INSERT INTO checkpoints(run,close_ms,payload,sha256) VALUES (?,?,?,?)") : null;
       let through = last ?? run.first_close_ms - span, added = 0;
       for (const bar of bars) {
         const { close_ms, balance, position, cooldown_minutes } = bar;
         if (close_ms <= through) {
           const old = find.get(test_id, close_ms);
           check(old && old.balance === balance && old.position === position && old.cooldown_minutes === cooldown_minutes, "observation_conflict");
+          if (save) {
+            const prior = readCheckpoint(db, test_id, binding_sha256, bar);
+            check(isDeepStrictEqual(prior, bar.checkpoint), "checkpoint_conflict");
+          }
           continue;
         }
         check(close_ms - span === through, "gap");
         insert.run(test_id, close_ms, balance, position, cooldown_minutes);
+        if (save) {
+          const payload = JSON.stringify(bar.checkpoint);
+          save.run(test_id, close_ms, payload, signature(binding_sha256, bar, payload));
+        }
         through = close_ms;
         added++;
       }
       check(now - through < span && latest * 1000 <= through, "gap");
-      const result = { ...summary(db, test_id), added };
+      const result = summary(db, test_id);
+      const latestBar = result.recent.at(-1);
+      const restored = save && latestBar && last !== null ? {
+        verified_from_ms: last, ...latestBar, ...readCheckpoint(db, test_id, binding_sha256, latestBar as Bar),
+      } : null;
       this.checkReadWindow(now, through + span);
-      return result;
+      return { ...result, added, restored };
     });
   }
 

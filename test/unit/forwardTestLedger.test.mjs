@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -54,7 +56,7 @@ async function fixture(t) {
     await ledger.start(tv, { ...args, ...write });
     return write;
   };
-  return { state, tv, fresh, ledger, start, dir };
+  return { state, tv, fresh, ledger, start, dir, file };
 }
 const key = { test_id: "demo" };
 
@@ -249,9 +251,169 @@ test("MCP lifecycle, mandatory confirmations, no file paths or supplied balances
   state.now += minute;
   state.rows = [bar(0)];
   assert.equal((await ok("record_forward_test", write)).added, 1);
+  assert.equal((await ok("audit_forward_continuity", key)).reason, "observation_only");
+  assert.equal((await call("recover_forward_test", write)).isError, true);
+  assert.equal((await call("recover_forward_test", { ...write, confirm: false })).isError, true);
   const reads = state.reads;
   assert.equal((await ok("get_forward_test_status", key)).recorded_bars, 1);
   assert.equal((await ok("stop_forward_test", write)).state, "stopped");
   assert.equal(state.reads, reads);
   assert.equal(locked, false);
+});
+
+const recovery = { ...target, recovery_plots: {
+  continuity_id: "Origin", entry_ms: "Opened", entry_price: "Entry", initial_r: "Risk",
+  stop_loss: "Stop", take_profit: "Limit", pending_units: "Pending", pending_due_ms: "Due",
+  cooldown_until_ms: "Until",
+} };
+function snap(i, fields = {}) {
+  const row = bar(i, 500000, 0, 0);
+  Object.assign(row.values, { Origin: 100, Opened: null, Entry: null, Risk: null, Stop: null,
+    Limit: null, Pending: 0, Due: null, Until: 0 }, fields);
+  return row;
+}
+const long = { Units: 3000, Opened: base + minute, Entry: 192, Risk: 0.2, Stop: 191.8, Limit: 192.3 };
+async function seeded(t, first = snap(0)) {
+  const f = await fixture(t);
+  const write = await f.start(recovery);
+  f.state.now += minute;
+  f.state.rows = [first];
+  assert.equal((await f.ledger.record(f.tv, write)).restored, null);
+  return { ...f, write };
+}
+test("restart with pending order, position, trailed stop and wait, without sending orders", async t => {
+  const { state, fresh, tv, write } = await seeded(t, snap(0, { Pending: 3000, Due: base + minute }));
+  const pending = await fresh().record(tv, write, true);
+  assert.equal(pending.restored.pending_units, 3000);
+  assert.equal(pending.restored.pending_due_ms, base + minute);
+  assert.equal(pending.added, 0);
+  state.now += 2 * minute;
+  state.rows.push(snap(1, long), snap(2, { ...long, Stop: 192.1 }));
+  const before = await fresh().audit(key);
+  assert.equal(before.unobserved_intervals, 2);
+  assert.equal(before.reason, "unobserved_intervals");
+  assert.equal(before.chart_verified, false);
+  const result = await fresh().record(tv, write);
+  assert.equal(result.added, 2);
+  assert.deepEqual(result.restored, {
+    verified_from_ms: base + minute, close_ms: base + 3 * minute, balance: 500000, position: 3000,
+    cooldown_minutes: 0, continuity_id: 100, entry_ms: base + minute, entry_price: 192, initial_r: 0.2,
+    stop_loss: 192.1, take_profit: 192.3, pending_units: 0, pending_due_ms: null, cooldown_until_ms: 0,
+  });
+  state.now += minute;
+  state.rows.push(snap(3, { Cash: 500900, Wait: 60, Until: base + 64 * minute }));
+  const closed = await fresh().record(tv, write, true);
+  assert.equal(closed.restored.position, 0);
+  assert.equal(closed.restored.balance, 500900);
+  assert.equal(closed.restored.cooldown_until_ms, base + 64 * minute);
+  assert.equal((await fresh().audit(key)).reason, "chart_check_required");
+  assert.equal((await fresh().record(tv, write, true)).added, 0);
+});
+test("a short position retains its initial risk after crossing breakeven", async t => {
+  const short = { ...long, Units: -3000, Stop: 192.2, Limit: 191.7 };
+  const { state, fresh, tv, write } = await seeded(t, snap(0, short));
+  state.rows.push(snap(1, { ...short, Stop: 191.9 }));
+  state.now += minute;
+  const result = await fresh().record(tv, write, true);
+  assert.equal(result.restored.initial_r, 0.2);
+  assert.equal(result.restored.stop_loss, 191.9);
+});
+test("no recovery without a prior checkpoint or after stopping", async t => {
+  const { state, fresh, tv, start } = await fixture(t);
+  const write = await start(recovery);
+  const reads = state.reads;
+  await assert.rejects(fresh().record(tv, write, true), /no_checkpoint/);
+  assert.equal((await fresh().audit(key)).reason, "no_checkpoint");
+  await fresh().stop(write);
+  state.now += 10 * minute;
+  await assert.rejects(fresh().record(tv, write, true), /inactive/);
+  assert.equal((await fresh().audit(key)).unobserved_intervals, 0);
+  assert.equal(state.reads, reads);
+});
+for (const [reason, fields] of [
+  ["continuity_reset", { Origin: 101 }],
+  ["invalid_checkpoint", { Origin: null }],
+  ["invalid_position", { ...long, Risk: null }],
+  ["invalid_position", { ...long, Stop: 192.5 }],
+  ["entry_changed", { ...long, Risk: 0.3 }],
+  ["entry_changed", { ...long, Units: -3000, Stop: 192.2, Limit: 191.7 }],
+  ["entry_backdated", { ...long, Opened: base - minute }],
+  ["invalid_cooldown", { Wait: null }],
+  ["invalid_cooldown", { Wait: 15, Until: base + 2 * minute }],
+  ["invalid_pending", { Pending: 3000, Due: base }],
+  ["flat_with_position_data", { Entry: 192 }],
+]) test("hold recovery on " + reason + " " + JSON.stringify(fields), async t => {
+  const { state, fresh, tv, write } = await seeded(t, snap(0, long));
+  state.now += minute;
+  state.rows.push(snap(1, fields));
+  await assert.rejects(fresh().record(tv, write, true), new RegExp(reason));
+  assert.equal((await fresh().status(key)).recorded_bars, 1);
+});
+test("unchanged balance and units cannot hide a revised stop on the overlap", async t => {
+  const { state, fresh, tv, write } = await seeded(t, snap(0, long));
+  state.rows[0].values.Stop = 191.9;
+  await assert.rejects(fresh().record(tv, write, true), /checkpoint_conflict/);
+});
+test("saved gap outside the current chart window blocks automatic append before chart reads", async t => {
+  const { state, ledger, fresh, tv, write, file } = await seeded(t);
+  state.now += 2 * minute;
+  state.rows.push(snap(1), snap(2));
+  await ledger.record(tv, write);
+  const db = new DatabaseSync(file);
+  try {
+    db.prepare("DELETE FROM checkpoints WHERE close_ms=?").run(base + 2 * minute);
+    db.prepare("DELETE FROM observations WHERE close_ms=?").run(base + 2 * minute);
+  } finally { db.close(); }
+  state.rows = [snap(2)];
+  const reads = state.reads;
+  assert.equal((await fresh().audit(key)).first_gap_ms, base + 2 * minute);
+  await assert.rejects(fresh().record(tv, write), /stored_gap/);
+  assert.equal(state.reads, reads);
+});
+test("equal counts cannot hide a misplaced checkpoint outside the chart overlap", async t => {
+  const { state, fresh, tv, write, file } = await seeded(t);
+  state.now += minute;
+  state.rows.push(snap(1));
+  await fresh().record(tv, write);
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA foreign_keys=OFF");
+    db.prepare("UPDATE checkpoints SET close_ms=? WHERE close_ms=?").run(base, base + minute);
+  } finally { db.close(); }
+  state.rows = [snap(1)];
+  await assert.rejects(fresh().audit(key), /checkpoint_missing/);
+  await assert.rejects(fresh().record(tv, write, true), /checkpoint_missing/);
+});
+test("checkpoint signature covers both saved observations and recovery fields", async t => {
+  const { fresh, tv, write, file } = await seeded(t);
+  const db = new DatabaseSync(file);
+  try { db.exec("UPDATE checkpoints SET payload='{}'"); } finally { db.close(); }
+  await assert.rejects(fresh().audit(key), /checkpoint_conflict/);
+  await assert.rejects(fresh().record(tv, write, true), /checkpoint_conflict/);
+});
+test("two fresh Node processes recover a checkpoint from disk and append the next close only once", async t => {
+  const { file, tv, write, state, ledger } = await seeded(t, snap(0, long));
+  state.now += minute;
+  state.rows.push(snap(1, { ...long, Stop: 192.1 }));
+  const responses = {};
+  for (const method of Object.keys(tv)) {
+    responses[method] = await tv[method]({ studyId: "abc", chartIndex: 1, count: 500,
+      plotTitles: [...Object.values(target.plots), ...Object.values(recovery.recovery_plots)] });
+  }
+  const source = `
+    import {readFileSync} from "node:fs";
+    import {ForwardTestLedger} from ${JSON.stringify(new URL("../../build/forwardTestLedger.js", import.meta.url).href)};
+    const {file, now, write, responses} = JSON.parse(readFileSync(0, "utf8"));
+    const tv = Object.fromEntries(Object.entries(responses).map(([k,v]) => [k, async () => v]));
+    const store = new ForwardTestLedger(file, () => now);
+    const result = await store.record(tv, write, true);
+    process.stdout.write(JSON.stringify(result));`;
+  const run = () => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", source], {
+    input: JSON.stringify({ file, now: state.now, write, responses }), encoding: "utf8", timeout: 10000,
+  }));
+  const a = run(), b = run();
+  assert.deepEqual([a.added, b.added], [1, 0]);
+  assert.equal(a.restored.position, 3000);
+  assert.equal(b.restored.stop_loss, 192.1);
+  assert.equal((await ledger.status(key)).recorded_bars, 2);
 });

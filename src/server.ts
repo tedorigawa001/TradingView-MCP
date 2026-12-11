@@ -5845,7 +5845,8 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
   server.registerTool("start_forward_test", {
     description: "Preview a local forward ledger on an exact own Pine study in Realtime mode. Use a minute resolution, " +
       "its mode input ID and four exact plot titles (confirmed close UTC milliseconds, balance, signed units, wait minutes). " +
-      "Repeat with confirm:true and the preview binding_sha256 to open it. No scheduling, chart changes or orders.",
+      "For restart recovery, supply all nine recovery_plots from the same ledger. Repeat with confirm:true and the preview " +
+      "binding_sha256 to open it. No scheduling, chart changes or orders.",
     inputSchema: forwardStartSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   }, args => forwardCall(() => chartOperations.run(() => forwardTests.start(tv, args))));
@@ -5855,6 +5856,19 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     inputSchema: forwardWriteSchema,
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   }, args => forwardCall(() => chartOperations.run(() => forwardTests.record(tv, args))));
+  server.registerTool("audit_forward_continuity", {
+    description: "Check the local forward ledger for gaps and count elapsed intervals since the last observation. " +
+      "No chart access. Unobserved intervals can include market closures. This never authorizes a restart or orders.",
+    inputSchema: forwardStatusSchema.pick({ test_id: true }),
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, args => forwardCall(() => forwardTests.audit(args)));
+  server.registerTool("recover_forward_test", {
+    description: "With confirm:true and binding_sha256, verify a saved recovery checkpoint against the same chart, " +
+      "append contiguous closed snapshots and return the restored local state. Requires recovery_plots and a prior row. " +
+      "No order submission, Pine or chart changes.",
+    inputSchema: forwardWriteSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, args => forwardCall(() => chartOperations.run(() => forwardTests.record(tv, args, true))));
   server.registerTool("get_forward_test_status", {
     description: "Read the local forward ledger binding, state, count and last 1-100 observations (default 1). " +
       "Open means accepting records, not proof of current monitoring. No chart access.",
