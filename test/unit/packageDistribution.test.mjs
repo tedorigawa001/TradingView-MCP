@@ -113,7 +113,7 @@ test('verifier identity binds runner, core, tests and allowlist before and after
     ['scripts/prepare-package-reverify.mjs',Buffer.from('prepare')],
     ['test/unit/packageDistribution.test.mjs',Buffer.from('tests')],
     ['test/unit/packageApproval.test.mjs',Buffer.from('approval-tests')],
-    ['packaging/npm-js-0.1.52.json',Buffer.from('paths')]
+    ['packaging/npm-js-0.1.53.json',Buffer.from('paths')]
   ]);
   const before=verifier.captureVerifierInputs(p=>inputs.get(p));
   assert.deepEqual(before.record.files.map(f=>f.path),[...inputs.keys()].sort());
@@ -216,34 +216,32 @@ test('actual finalization and writer use Windows paths for success, identity dri
   }
 });
 
-test('development adds the forward, Replay and Monte Carlo modules to the fixed 227 release paths',()=>{
-  const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.52.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
+test('fixed 236 paths add the nine forward, diagnostics, reconciliation, Replay and strategy analysis modules to the published 0.1.52 paths',()=>{
+  const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.53.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
     lock=JSON.parse(readFileSync(new URL('../../package-lock.json',import.meta.url))),
-    previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.51.json',import.meta.url)));
-  // Retain the released manifest and verifier. The next release needs its own pinned manifest.
+    previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.52.json',import.meta.url)));
   const added=['build/forwardTestLedger.js','build/pineCalendarUpdate.js','build/replayScenario.js','build/strategyContribution.js','build/strategyCostStress.js','build/strategyDiagnostics.js','build/strategyMonteCarlo.js','build/strategyReconciliation.js','build/strategyTradeDependence.js'];
-  assert.deepEqual(p.files,[...m.files,...added].sort());
-  const baseline={...p,files:p.files.filter(file=>!added.includes(file))};
-  assert.equal(validateManifest(m,baseline,lock).length,227);
-  assert.throws(()=>validateManifest(m,p,lock),/package_files/);
-  assert.deepEqual([m.files,m.pathsSha256,m.excluded,m.requiredShared],
-    [previous.files,previous.pathsSha256,previous.excluded,previous.requiredShared]);
+  assert.equal(validateManifest(m,p,lock).length,236);
+  assert.deepEqual(m.files,[...previous.files,...added].sort());
+  assert.deepEqual([m.excluded,m.requiredShared],[previous.excluded,previous.requiredShared]);
+  // The published 0.1.52 allowlist no longer describes this package.
+  assert.throws(()=>validateManifest(previous,p,lock),/manifest_count/);
   for(const mutation of ['swap','missing','version','bin']){
-    const a=structuredClone(m),b=structuredClone(baseline);
+    const a=structuredClone(m),b=structuredClone(p);
     if(mutation==='swap')a.files[0]='build/not-approved.js';
     if(mutation==='missing')b.files=b.files.slice(1);
-    if(mutation==='version')b.version='0.1.51';
+    if(mutation==='version')b.version='0.1.52';
     if(mutation==='bin')b.bin.extra='build/not-approved.js';
     assert.throws(()=>validateManifest(a,b,lock));
   }
 });
-test('release candidate is fixed to 0.1.52 across package, lock and distribution metadata',()=>{
-  assert.equal(verifier.RELEASE_VERSION,'0.1.52');
-  assert.equal(verifier.DISTRIBUTION_MANIFEST,'packaging/npm-js-0.1.52.json');
-  const pkg={name:'candidate',version:'0.1.52'},lock={name:'candidate',version:'0.1.52',packages:{'':{name:'candidate',version:'0.1.52'}}},
-    manifest={targetVersion:'0.1.52',verificationVersion:'0.1.52'};
+test('release candidate is fixed to 0.1.53 across package, lock and distribution metadata',()=>{
+  assert.equal(verifier.RELEASE_VERSION,'0.1.53');
+  assert.equal(verifier.DISTRIBUTION_MANIFEST,'packaging/npm-js-0.1.53.json');
+  const pkg={name:'candidate',version:'0.1.53'},lock={name:'candidate',version:'0.1.53',packages:{'':{name:'candidate',version:'0.1.53'}}},
+    manifest={targetVersion:'0.1.53',verificationVersion:'0.1.53'};
   verifier.validateReleaseVersions(manifest,pkg,lock);
-  for(const version of ['0.1.51','0.1.53'])for(const field of ['package','lock','lockRoot','target','verification']){
+  for(const version of ['0.1.52','0.1.54'])for(const field of ['package','lock','lockRoot','target','verification']){
     const p=structuredClone(pkg),l=structuredClone(lock),m=structuredClone(manifest);
     if(field==='package')p.version=version;if(field==='lock')l.version=version;if(field==='lockRoot')l.packages[''].version=version;
     if(field==='target')m.targetVersion=version;if(field==='verification')m.verificationVersion=version;

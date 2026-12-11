@@ -1,15 +1,23 @@
-# 0.1.52 distribution candidate
+# 0.1.53 distribution candidate
 
-Commit `fa20821` changes `src/tradingview.ts` and its regression tests.
-The sandbox hashes bounded Pine text and verifies current initial capital
-against the target strategy. A failed final check withdraws the affected
-scores. The 227 paths in `npm-js-0.1.52.json` match 0.1.51 exactly.
-Their SHA-256 is `1941967d883425b664363faaaf89ae15bd431aaae59c1494784c00148e9a9fee`.
-No dependency versions changed.
+Since 0.1.52 nine source files were added, and all nine ship because
+`src/server.ts` imports them: `src/forwardTestLedger.ts`,
+`src/pineCalendarUpdate.ts`, `src/replayScenario.ts`,
+`src/strategyContribution.ts`, `src/strategyCostStress.ts`,
+`src/strategyDiagnostics.ts`, `src/strategyMonteCarlo.ts`,
+`src/strategyReconciliation.ts` and `src/strategyTradeDependence.ts`.
+`npm-js-0.1.53.json` therefore has 236 paths: the 227 of 0.1.52 plus the
+nine modules, the same list as package.json. Their SHA-256 is
+`d237c93eed55a98bcf5f353fdcd6975d9361774ff140a63f02e3eb4ba5fe91b7`.
+The excluded and required shared modules are unchanged. No dependency
+versions changed. The verifier counts move with the paths:
+
+* TypeScript sources and emitted files: 233 to 242.
+* Regular package files: 230 to 239, of which 236 are JS.
 
 ## Preparation and separate approval B
 
-The 0.1.52 preparation uses the same limits as 0.1.51. The new campaign
+The 0.1.53 preparation uses the same limits as 0.1.52. The new campaign
 in `scripts/package-approval.mjs` has a 64 MiB ceiling.
 
 ```
@@ -17,10 +25,10 @@ in `scripts/package-approval.mjs` has a 64 MiB ceiling.
 + 6,291,456 fixed margin + 6,815,744 unallocated = 67,108,864 bytes
 ```
 
-* Preparation `package-2026-12-07-reverify-0.1.52-prep01` reserves 512 KiB
+* Preparation `package-2026-12-11-reverify-0.1.53-prep01` reserves 512 KiB
   including the future approval B slot. Check its local `status.json` and
   `readback.json` for the outcome. This document is a frozen input.
-* Execution B `package-2026-12-07-reverify-0.1.52` requires a separate receipt
+* Execution B `package-2026-12-11-reverify-0.1.53` requires a separate receipt
   bound to the campaign, preparation status and input manifest. Its 49 MiB
   maximum covers the isolated build, pack and extracted-package checks.
 * Release stages have a separate 2 MiB allowance. Neither margin is available
@@ -29,8 +37,34 @@ in `scripts/package-approval.mjs` has a 64 MiB ceiling.
 
 The prior preparation status, B result, publication readback and publication
 status are verified by SHA-256 and checked as a chain. The prior campaign
-carries no reservation into 0.1.52. Preparation does not authorize execution B,
+carries no reservation into 0.1.53. Preparation does not authorize execution B,
 tagging, pushing, npm authentication or publication.
+
+# 0.1.52 distribution candidate (history)
+
+Commit `fa20821` changes `src/tradingview.ts` and its regression tests.
+The sandbox hashes bounded Pine text and verifies current initial capital
+against the target strategy. A failed final check withdraws the affected
+scores. The 227 paths in `npm-js-0.1.52.json` match 0.1.51 exactly.
+Their SHA-256 is `1941967d883425b664363faaaf89ae15bd431aaae59c1494784c00148e9a9fee`.
+No dependency versions changed.
+
+### Outcome
+
+* Preparation `package-2026-12-07-reverify-0.1.52-prep01` passed 57 tests
+  and six syntax checks with unchanged inputs. With approval B
+  (`933c556b...`), B passed and produced `verified-0.1.52.tgz` (889,815
+  bytes, 230 regular files, 227 JS). SHA-256 was
+  `9f7735cc6fba7043d14e5fa395335103a3073363ad8ff2764c7ac3df58de8342`.
+  The cumulative charge through B was 20,813,678 bytes.
+* CI passed on the candidate `0c72f00` (run 47780611190). Tag `v0.1.52`
+  points to that commit.
+* pub01 sent its second PUT after a web one-time password, and the registry
+  accepted it with HTTP 202. Its readback still saw the pre-publication
+  state, so pub01 recorded `accepted_readback_unconfirmed`. The anonymous
+  verify01 run then confirmed the version, tag, tarball and install metadata
+  with four GETs and zero PUTs. The cumulative release-stage reservation was
+  311,296 bytes.
 
 # 0.1.51 distribution candidate (history)
 
