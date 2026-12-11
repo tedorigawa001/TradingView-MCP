@@ -19,6 +19,7 @@ import { declareForwardPeriodInputSchema, shortenForwardPeriodInputSchema } from
 import { ForwardTestLedger, forwardStartSchema, forwardStatusSchema, forwardWriteSchema } from "./forwardTestLedger.js";
 import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.js";
 import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
+import { checkReplayScenario, replayScenarioSchema } from "./replayScenario.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
   researchPeriodUsagePreflightSchema,
   RESEARCH_PERIOD_USAGE_BATCH_MAX, summarizeAssessment } from "./researchPeriodUsage.js";
@@ -6591,6 +6592,17 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       try { return jsonResult(diagnoseStrategyTradeOverlap(input)); }
       catch (err) { return errorResult(err); }
     },
+  );
+
+  server.registerTool(
+    "check_replay_scenario",
+    {
+      description: "Pin an offline Replay scenario, then compare two supplied observations to its digest and expectations. " +
+        "Diagnostic only. Does not operate Replay, modify a chart, or authorize adoption.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: replayScenarioSchema.shape,
+    },
+    async input => jsonResult(checkReplayScenario(input)),
   );
 
   server.registerTool(

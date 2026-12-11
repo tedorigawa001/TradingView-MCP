@@ -212,6 +212,7 @@
     "build/redact.js",
     "build/replayAdoptionCandidate.js",
     "build/replayAdoptionReader.js",
+    "build/replayScenario.js",
     "build/researchCollectionCli.js",
     "build/researchCollectionHeartbeat.js",
     "build/researchEvidenceCli.js",

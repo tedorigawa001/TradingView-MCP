@@ -216,12 +216,12 @@ test('actual finalization and writer use Windows paths for success, identity dri
   }
 });
 
-test('development adds only the forward ledger, diagnostics and reconciliation to the fixed 227 release paths',()=>{
+test('development adds only the four forward and Replay tools to the fixed 227 release paths',()=>{
   const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.52.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
     lock=JSON.parse(readFileSync(new URL('../../package-lock.json',import.meta.url))),
     previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.51.json',import.meta.url)));
   // Retain the released manifest and verifier. The next release needs its own pinned manifest.
-  const added=['build/forwardTestLedger.js','build/strategyDiagnostics.js','build/strategyReconciliation.js'];
+  const added=['build/forwardTestLedger.js','build/replayScenario.js','build/strategyDiagnostics.js','build/strategyReconciliation.js'];
   assert.deepEqual(p.files,[...m.files,...added].sort());
   const baseline={...p,files:p.files.filter(file=>!added.includes(file))};
   assert.equal(validateManifest(m,baseline,lock).length,227);
