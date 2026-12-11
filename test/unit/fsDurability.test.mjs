@@ -472,61 +472,67 @@ test("a signal while the first destination's link is in flight leaves no first d
   }
 });
 
-test("of two runs that find the same stale lock, only one takes it over, and a third run meanwhile is refused", { timeout: 60_000 }, async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "tv-mcp-publish-takeover-"));
+for (const winner of ["A", "B"]) test(`of two runs that find the same stale lock, only ${winner} takes it over and a third run is refused`, async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "tv-mcp-publish-takeover-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const ended = { pid: await endedPid() };
-  // B judges the stale lock as A does, but places its takeover marker only once A has taken the lock over and is inside;
-  // C starts while A is inside. The lock is never moved but by A, and only A writes (only real calls are reordered).
+  const paths = [1, 2, 3].map(n => join(directory, `set.part0${n}.json`));
+  const lock = join(directory, ".set.part01.json.publish-lock");
+  await writeFile(lock, `${randomUUID()} ${await endedPid()}\n`, { mode: 0o600 });
+
+  // Isolate the fs hooks. Both contenders must judge the original stale lock before either may claim it.
   const module = new URL("../../build/fsDurability.js", import.meta.url).href;
-  const paths = [join(directory, "set.part01.json"), join(directory, "set.part02.json"), join(directory, "set.part03.json")];
-  await writeFile(join(directory, ".set.part01.json.publish-lock"), `${randomUUID()} ${ended.pid}\n`, { mode: 0o600 });
-  const script = `import { createRequire, syncBuiltinESMExports } from "node:module";
+  const script = `import assert from "node:assert/strict";
+    import { createRequire, syncBuiltinESMExports } from "node:module";
     import { AsyncLocalStorage } from "node:async_hooks";
-    const require = createRequire(import.meta.url), fsp = require("fs/promises"), real = { link: fsp.link, rename: fsp.rename };
-    const als = new AsyncLocalStorage();
-    let aInside, cDone;
-    const aIsInside = new Promise((resolve) => { aInside = resolve; }), cIsDone = new Promise((resolve) => { cDone = resolve; });
-    const lockMoves = [];
+    const fsp = createRequire(import.meta.url)("fs/promises");
+    const { link, rename } = fsp;
+    const lock = ${JSON.stringify(lock)}, paths = ${JSON.stringify(paths)}, winner = ${JSON.stringify(winner)};
+    const loser = winner === "A" ? "B" : "A";
+    const who = new AsyncLocalStorage();
+    const ready = { A: Promise.withResolvers(), B: Promise.withResolvers() };
+    const proceed = { A: Promise.withResolvers(), B: Promise.withResolvers() };
+    const holding = Promise.withResolvers(), finish = Promise.withResolvers();
+    const moves = [], writers = [];
     fsp.link = async (from, to) => {
-      if (als.getStore() === "B" && String(to).endsWith(".publish-lock.takeover")) await cIsDone;
-      return real.link(from, to);
+      if (to === lock + ".takeover") {
+        const name = who.getStore();
+        ready[name].resolve();
+        await proceed[name].promise;
+      }
+      return link(from, to);
     };
     fsp.rename = async (from, to) => {
-      if (/[\\\\/]\\.set\\.part01\\.json\\.publish-lock$/.test(String(from))) lockMoves.push(als.getStore());
-      return real.rename(from, to);
+      await rename(from, to);
+      if (from === lock) moves.push(who.getStore());
     };
     syncBuiltinESMExports();
     const { publishImmutableFiles } = await import(${JSON.stringify(module)});
-    let inside = 0, most = 0;
-    const run = (who, bytesOf) => als.run(who, () => publishImmutableFiles(${JSON.stringify(paths)}, bytesOf, "test set", { stem: "set" }))
-      .then((result) => who + ": " + JSON.stringify(result), (error) => who + ": " + error.message.replace(/: (?:\\/|[A-Za-z]:\\\\).*$/, ""));   // the lock's path, POSIX or Windows
-    const body = async (index) => "part " + (index + 1) + "\\n";
-    const A = run("A", async (index) => {
-      if (index === 0) { inside += 1; most = Math.max(most, inside); aInside(); await cIsDone; await new Promise((r) => setTimeout(r, 100)); inside -= 1; }
-      return body(index);
-    });
-    const B = run("B", async (index) => { inside += 1; most = Math.max(most, inside); inside -= 1; return body(index); });
-    // Should A not get inside (refused, or failed), C is not started and the outcomes are printed as they are.
-    if (await Promise.race([aIsInside.then(() => false), A.then(() => true)])) {
-      cDone();   // B may be waiting for C at the marker
-      process.stdout.write(JSON.stringify({ outcomes: [await A, await B, "C: not started"], most, lockMoves }) + "\\n");
-      process.exit(0);
-    }
-    const C = run("C", async (index) => { inside += 1; most = Math.max(most, inside); inside -= 1; return body(index); }).finally(() => cDone());
-    const outcomes = await Promise.all([A, B, C]);
-    process.stdout.write(JSON.stringify({ outcomes, most, lockMoves }) + "\\n");`;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "pipe", "inherit"] });
-  t.after(() => child.kill("SIGKILL"));
-  let output = "";
-  child.stdout.on("data", (chunk) => { output += chunk; });
-  await once(child, "close");
-  const { outcomes, most, lockMoves } = JSON.parse(output);
-  assert.deepEqual(outcomes, [`A: ${JSON.stringify({ published: true, results: ["created", "created", "created"] })}`,
-    "B: another test set of the same files is running (process " + outcomes[1].match(/process (\d+)/)?.[1] + ")",
-    "C: another test set of the same files is running (process " + outcomes[2].match(/process (\d+)/)?.[1] + ")"]);
-  assert.deepEqual([most, lockMoves], [1, ["A"]], "only A ran, and only A moved the stale lock");
-  assert.deepEqual((await readdir(directory)).sort(), ["set.part01.json", "set.part02.json", "set.part03.json"]);
+    const run = name => who.run(name, () => publishImmutableFiles(paths, async index => {
+      writers.push(name);
+      if (name === winner && index === 0) {
+        holding.resolve();
+        await finish.promise;
+      }
+      return name + " part " + (index + 1);
+    }, "test set", { stem: "set" }));
+    const denied = { message: "another test set of the same files is running (process " + process.pid + "): " + lock + "; nothing was written" };
+    const publication = run(winner);
+    const refusal = assert.rejects(run(loser), denied);
+    await Promise.all([ready.A.promise, ready.B.promise]);
+    proceed[winner].resolve();
+    await holding.promise;
+    const owner = await fsp.readFile(lock, "utf8");
+    await assert.rejects(run("C"), denied);
+    proceed[loser].resolve();
+    await refusal;
+    assert.equal(await fsp.readFile(lock, "utf8"), owner);
+    finish.resolve();
+    assert.deepEqual(await publication, { published: true, results: ["created", "created", "created"] });
+    assert.deepEqual(moves, [winner]);
+    assert.deepEqual(writers, [winner, winner, winner]);`;
+  execFileSync(process.execPath, ["--input-type=module", "-e", script], { timeout: 30_000, killSignal: "SIGKILL" });
+  assert.deepEqual(await Promise.all(paths.map(path => readFile(path, "utf8"))), [1, 2, 3].map(n => `${winner} part ${n}`));
+  assert.deepEqual((await readdir(directory)).sort(), paths.map(path => basename(path)));
 });
 
 test("a lock moved away for a moment by another run is still this run's, and its released lock is never put back", { timeout: 30_000 }, async (t) => {
