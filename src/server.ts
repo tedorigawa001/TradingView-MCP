@@ -20,6 +20,7 @@ import { ForwardTestLedger, forwardStartSchema, forwardStatusSchema, forwardWrit
 import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.js";
 import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
 import { runStrategyMonteCarlo, strategyMonteCarloSchema } from "./strategyMonteCarlo.js";
+import { analyzeStrategyTradeDependence, tradeDependenceSchema } from "./strategyTradeDependence.js";
 import { checkReplayScenario, replayScenarioSchema } from "./replayScenario.js";
 import { ResearchPeriodUsageStore, researchPeriodUsageRecordInputSchema, researchPeriodUsageCheckSchema, researchPeriodUsageBatchInputSchema,
   researchPeriodUsagePreflightSchema,
@@ -6592,6 +6593,20 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     async (input) => {
       try { return jsonResult(diagnoseStrategyTradeOverlap(input)); }
       catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "analyze_strategy_trade_dependence",
+    {
+      description: "Compare paired baseline and candidate ledgers using booked net P&L. Exclude the top " +
+        "1/3/5 improvements or winners, or selected signal days, events and opportunities. Includes replacements and UTC periods.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: tradeDependenceSchema.shape,
+    },
+    async input => {
+      try { return jsonResult(analyzeStrategyTradeDependence(input), true); }
+      catch (error) { return errorResult(error); }
     },
   );
 

@@ -244,6 +244,7 @@
     "build/strategyRegimeEvaluation.js",
     "build/strategyResearchJournal.js",
     "build/strategyStress.js",
+    "build/strategyTradeDependence.js",
     "build/strategyWalkForward.js",
     "build/strategyWalkForwardFalsificationAudit.js",
     "build/syntheticNullSeries.js",
