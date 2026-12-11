@@ -188,3 +188,27 @@ test("MCP transport accepts the supplied tester output without accessing a chart
   assert.ok(!result.isError, result.content[0].text);
   assert.equal(JSON.parse(result.content[0].text).status, "matched");
 });
+
+test("price arithmetic noise and report noise reconcile at the declared currency precision", async () => {
+  const data = await fixture([leg(0,1,1000,(185.35-185.25)*1000,0.1)]);
+  data.python.trades[0].profit = 100;
+  assert.equal(compare(data).status, "matched");
+  const small = await fixture([leg(0,1,1000,0.1,0.1),leg(2,3,1000,0.2,0.2)]);
+  small.tester.summary = { netProfit: 0.1 + 0.2, commissionPaid: 0.1 + 0.2 };
+  assert.equal(compare(small).status, "matched");
+  small.tester.summary.netProfit = 1e-13;
+  assert.equal(compare(small).reason, "amount_precision");
+  small.tester.summary.netProfit = 0.31;
+  assert.deepEqual(compare(small).firstDifference.fields, ["netProfit"]);
+});
+
+test("scaling cannot hide an out-of-tolerance difference in the original currency amount", async () => {
+  const exact = 1000000.00000004, different = 1000000.0000000399;
+  assert.notEqual(exact, different);
+  assert.equal(exact * 1e8, different * 1e8);
+  const data = await fixture([leg(0,1,1000,exact,0)]);
+  data.moneyDecimals = 8;
+  data.python.trades[0].profit = different;
+  const result = compare(data);
+  assert.deepEqual([result.status, result.reason, result.source], ["held", "amount_precision", "python"]);
+});

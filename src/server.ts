@@ -4,7 +4,7 @@ import { z } from "zod";
 import { indicatorTableStudySchema, runIndicatorTableStudy } from "./indicatorTableStudy.js";
 import { withIndicatorTableHashes, withPineSourceHash, withPineSaveHashes } from "./pineHashes.js";
 import { createHash, randomUUID } from "node:crypto";
-import type { CdpClient } from "./cdp.js";
+import { TradingViewNotAvailableError, type CdpClient } from "./cdp.js";
 import type { OhlcvBar, StrategyPineIdentity, StrategyReport, StrategyTradeLedger, TradingView } from "./tradingview.js";
 import { assertStrategyInputSweepOptions } from "./tradingview.js";
 import { BacktestLedgerStore, backtestLedgerSummarySchema, summarizeBacktestLedger } from "./backtestLedger.js";
@@ -5846,7 +5846,16 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
   const forwardCall = async (operation: () => Promise<unknown>): Promise<ToolResult> => {
     try { return jsonResult(await operation()); }
     catch (e) {
-      const code = e instanceof Error && /^(forward|diagnostics)_[a-z_]+$/.test(e.message) ? e.message : "forward_unavailable";
+      const message = e instanceof Error ? e.message : "";
+      const sqlite = e instanceof Error && "errcode" in e && typeof e.errcode === "number" ? e.errcode & 255 : 0;
+      let code = "forward_unavailable";
+      if (/^(forward|diagnostics)_[a-z_]+$/.test(message)) code = message;
+      else if (message.includes("ambiguous requested plot title")) code = "forward_ambiguous_plots";
+      else if (message.includes("chart operation lock")) code = "forward_chart_lock_unavailable";
+      else if (e instanceof TradingViewNotAvailableError || message === "CDP connection closed") code = "forward_tradingview_unavailable";
+      else if (sqlite === 11 || sqlite === 26) code = "forward_store_corrupt";
+      else if (sqlite === 5 || sqlite === 6) code = "forward_store_busy";
+      else if (sqlite) code = "forward_store_unavailable";
       return errorResult(new Error(code));
     }
   };
@@ -5894,7 +5903,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     description: "Permanently close this local ledger ID with confirm:true and binding_sha256. Preserve history. " +
       "Does not change charts, collectors, alerts or positions.",
     inputSchema: forwardWriteSchema,
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, args => forwardCall(() => forwardTests.stop(args)));
 
   server.registerTool(
@@ -6605,7 +6614,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       description: "Compare supplied fills with offline execution-cost scenarios using session and event spreads, decay, " +
         "delayed mid prices, slippage, additional gaps, commissions and lot rounding. Returns net P&L, drawdown and break-even cost.",
       annotations: { readOnlyHint: true, openWorldHint: false },
-      inputSchema: strategyCostStressSchema.shape,
+      inputSchema: strategyCostStressSchema,
     },
     async input => {
       try { return jsonResult(stressStrategyCosts(input), true); }
@@ -6618,7 +6627,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     {
       description: "Attribute booked net profit, MFE, MAE and profit capture by engine, exact vote set and signal-time regime. Measures avoided loss and missed profit on matched skipped opportunities from a comparison ledger.",
       annotations: { readOnlyHint: true, openWorldHint: false },
-      inputSchema: strategyContributionSchema.shape,
+      inputSchema: strategyContributionSchema,
     },
     async input => {
       try { return jsonResult(analyzeStrategyContribution(input), true); }
@@ -6632,7 +6641,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       description: "Compare paired baseline and candidate ledgers using booked net P&L. Exclude the top " +
         "1/3/5 improvements or winners, or selected signal days, events and opportunities. Includes replacements and UTC periods.",
       annotations: { readOnlyHint: true, openWorldHint: false },
-      inputSchema: tradeDependenceSchema.shape,
+      inputSchema: tradeDependenceSchema,
     },
     async input => {
       try { return jsonResult(analyzeStrategyTradeDependence(input), true); }
@@ -6646,7 +6655,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       description: "Run 10,000 seeded circular block-bootstrap paths over supplied closed trades. " +
         "Resizes from realized equity using per-lot risk, costs and margin. Returns drawdown, return, skips and loss probabilities.",
       annotations: { readOnlyHint: true, openWorldHint: false },
-      inputSchema: strategyMonteCarloSchema.shape,
+      inputSchema: strategyMonteCarloSchema,
     },
     async (input, extra) => {
       try { return jsonResult(await runStrategyMonteCarlo(input, extra.signal)); }
@@ -6660,7 +6669,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       description: "Pin an offline Replay scenario, then compare two supplied observations to its digest and expectations. " +
         "Diagnostic only. Does not operate Replay, modify a chart, or authorize adoption.",
       annotations: { readOnlyHint: true, openWorldHint: false },
-      inputSchema: replayScenarioSchema.shape,
+      inputSchema: replayScenarioSchema,
     },
     async input => jsonResult(checkReplayScenario(input)),
   );
@@ -6672,7 +6681,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "Require a complete tester page, matching settings, integer units and net profits after commission. " +
         "Returns the first observed mismatch and realized drawdown at exit timestamps. No chart access or execution.",
       annotations: { readOnlyHint: true, openWorldHint: false },
-      inputSchema: reconciliationSchema.shape,
+      inputSchema: reconciliationSchema,
     },
     async input => jsonResult(reconcileStrategyLedgers(input)),
   );
@@ -11391,7 +11400,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     {
       description: "Read a pinned user Pine version with an MCP_CALENDAR_V1 schedule and compare its releases with the economic calendar. Returns expiry, differences, hold reasons and the exact proposed new source for review.",
       annotations: { readOnlyHint: true },
-      inputSchema: calendarUpdateSchema.shape,
+      inputSchema: calendarUpdateSchema,
     },
     async input => {
       try { return jsonResult(await preparePineCalendarUpdate(input, tv, calendar), true); }
@@ -11404,7 +11413,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     {
       description: "After the user approves the exact preview hash, recheck the fixed source and calendar, then save a new private copy. Check the returned compilation and readback details. No chart operation.",
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-      inputSchema: { ...calendarUpdateSchema.shape, approved_proposal_sha256: calendarDigest, confirm: z.literal(true) },
+      inputSchema: calendarUpdateSchema.extend({ approved_proposal_sha256: calendarDigest, confirm: z.literal(true) }),
     },
     async ({ approved_proposal_sha256, confirm, ...input }) => {
       try {

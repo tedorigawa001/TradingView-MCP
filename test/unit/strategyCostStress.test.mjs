@@ -124,3 +124,9 @@ test("MCP evaluates an offline scenario without chart or ledger access",async t=
   assert.ok(!res.isError,res.content[0].text);
   assert.deepEqual(JSON.parse(res.content[0].text),run(d));
 });
+
+test("unmatched case-sensitive event rule cannot silently omit release costs", () => {
+  const data = fixture();
+  data.scenarios[1].eventRules[0].type = "cpi";
+  assert.throws(() => run(data), /event rule type absent/);
+});

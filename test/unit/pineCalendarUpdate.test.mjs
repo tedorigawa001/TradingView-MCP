@@ -97,3 +97,15 @@ test("MCP separates preview and save; missing confirmation never writes",async t
   assert.equal((await save({})).isError,true);assert.equal(f.saves.length,0);
   const result=await save({confirm:true});assert.ok(!result.isError,result.content[0].text);assert.equal(f.saves.length,1);
 });
+
+test("explicit rollover previews and binds removal of pre-window history only", async () => {
+  const f = fixture(), retained = await f.preview();
+  f.input.prune_before_window = true;
+  const rolled = await f.preview();
+  assert.equal(rolled.status, "proposed");
+  assert.deepEqual(rolled.changes.filter(c => c.status === "pruned").map(c => c.key), ["US/history"]);
+  assert.ok(!rolled.proposedSource.includes("// US/history"));
+  assert.ok(f.fixed.source.includes("// US/history"));
+  await assert.rejects(f.save(retained.proposalSha256), /proposal changed/);
+  assert.equal(f.saves.length, 0);
+});

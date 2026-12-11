@@ -65,11 +65,11 @@ test("a skipped opportunity preserves an existing losing streak",async () => {
   assert.equal(r.chronological.maxLosingStreak,2);
 });
 test("circular block distribution agrees with an independent draw-by-draw reference", async () => {
-  const d=args([100,-20,30,-70,40]);
+  const d=args([117,-2719,353,-7013,41,3907,-2371,8732,-542,239,4431,-603,2187]);
   d.blockLength=3;
-  d.initialBalanceMinor=10000;
+  d.initialBalanceMinor=10000000;
   d.riskBps=10000;
-  for(const row of d.sample.trades) Object.assign(row,{marginPerLotMinor:6000,stopLossPerLotMinor:1,roundTripCostPerLotMinor:0});
+  for(const row of d.sample.trades) Object.assign(row,{marginPerLotMinor:6000000,stopLossPerLotMinor:1,roundTripCostPerLotMinor:0});
   d.marginPolicy="reduce_to_affordable"; // All sampled paths afford exactly one lot.
   const result=await run(d);
   const random=createRandom(d.seed), profits=d.sample.trades.map(t=>t.grossProfitPerLotMinor);
@@ -89,6 +89,7 @@ test("circular block distribution agrees with an independent draw-by-draw refere
     reference.sort((a,b)=>a-b);
     for(const pct of [5,50,95,99]) assert.equal(result.distribution[name]["p"+String(pct).padStart(2,"0")],reference[pct*100-1]);
   }
+  assert.ok([5,50,95,99].some(pct => nets[pct*100-1] !== nets[pct*100]), "fixture distinguishes adjacent ranks");
   assert.equal(result.trialCount,10000);
   assert.deepEqual(result,await run({...d,expectedSampleSha256:result.sampleSha256}));
   assert.notEqual(result.runSha256,(await run({...d,seed:43})).runSha256);
@@ -117,6 +118,18 @@ test("MCP runs from supplied executions offline",async t=>{
   const [a,b]=InMemoryTransport.createLinkedPair();
   const c=new Client({name:"monte-carlo-test",version:"1"});
   await Promise.all([server.connect(b),c.connect(a)]);t.after(()=>c.close());
+  const digest = "sha256:" + "0".repeat(64);
+  const wrong = await c.callTool({name:"run_strategy_monte_carlo",arguments:{...args([150]),expectedSampleSha256:digest}});
+  assert.match(wrong.content[0].text, /sample digest mismatch/);
+  for (const name of ["run_strategy_monte_carlo", "stress_test_execution_costs", "analyze_strategy_contribution",
+    "analyze_strategy_trade_dependence", "check_replay_scenario", "reconcile_strategy_ledgers",
+    "prepare_pine_calendar_update", "save_pine_calendar_update"]) {
+    const input = name === "run_strategy_monte_carlo" ? args([150]) : {};
+    const rejected = await c.callTool({name, arguments:{...input, expected_sample_sha256:digest}});
+    assert.equal(rejected.isError,true,name);
+    assert.match(rejected.content[0].text,/unrecognized key/i,name);
+    assert.match(rejected.content[0].text,/expected_sample_sha256/,name);
+  }
   const res=await c.callTool({name:"run_strategy_monte_carlo",arguments:args([150])});
   assert.ok(!res.isError,res.content[0].text);
   assert.equal(JSON.parse(res.content[0].text).trialCount,10000);

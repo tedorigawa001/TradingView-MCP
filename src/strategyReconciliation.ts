@@ -33,7 +33,7 @@ const ledger = z.object({
   // Optional independently reported realized state after all exits at a timestamp.
   checkpoints: z.array(z.object({ time: ms, balance: z.number().finite(), maxDrawdown: z.number().finite().nonnegative() })).max(500).optional(),
 });
-export const reconciliationSchema = z.object({
+export const reconciliationSchema = z.strictObject({
   moneyDecimals: z.number().int().min(0).max(8),
   internal: ledger,
   tester: ledger.extend({
@@ -85,14 +85,19 @@ function safe(n: number) {
   return n;
 }
 
+function amountUnits(amount: number | null, scale: number) {
+  requireEvidence(amount !== null, "missing_amount");
+  const scaled = amount * scale;
+  const minor = safe(Math.round(scaled));
+  // Allow cancellation noise in FX price arithmetic, capped in minor currency units.
+  // Scaling can itself round away a difference. Check against the original value.
+  const restored = minor / scale;
+  requireEvidence(restored === amount || (minor !== 0 && Math.abs(amount - restored) <= 1e-8 / scale), "amount_precision");
+  return minor;
+}
+
 function normalize(l: Ledger, scale: number) {
-  function units(amount: number | null) {
-    requireEvidence(amount !== null, "missing_amount");
-    const scaled = amount * scale;
-    const minor = safe(Math.round(scaled));
-    requireEvidence(minor / scale === amount, "amount_precision");
-    return minor;
-  }
+  const units = (amount: number | null) => amountUnits(amount, scale);
   const start = Date.parse(l.dateRange.from), end = Date.parse(l.dateRange.to);
   requireEvidence(start <= end && l.trades.length > 0, "empty_or_invalid_period");
   const closed = l.trades.filter(t => t.status === "closed");
@@ -234,11 +239,13 @@ export function reconcileStrategyLedgers(input: Input) {
           observations: Object.fromEntries(sources.map((name,i) => [name, values[i]])) } };
     }
     const totals = summaries.tester!;
+    source = "tester";
     const report = data.tester.summary;
+    const units = (amount: number) => amountUnits(amount, 10 ** data.moneyDecimals);
     const fields: string[] = [];
-    if (report?.netProfit != null && report.netProfit !== totals.netProfit) fields.push("netProfit");
+    if (report?.netProfit != null && units(report.netProfit) !== units(totals.netProfit)) fields.push("netProfit");
     // With an open position the report can already include its opening fee.
-    if (!totals.openQuantity && report?.commissionPaid != null && report.commissionPaid !== totals.commission)
+    if (!totals.openQuantity && report?.commissionPaid != null && units(report.commissionPaid) !== units(totals.commission))
       fields.push("commissionPaid");
     if (fields.length) return { ...evidence, status: "different", matchedEvents: ordered.length,
       firstDifference: { kind: "tester_summary", time: Date.parse(tester.dateRange.to), fields,

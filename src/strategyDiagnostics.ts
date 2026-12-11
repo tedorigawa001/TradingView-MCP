@@ -1,3 +1,5 @@
+import { isScheduledSessionBreak } from "./tradingSessionCalendar.js";
+import type { TradingView } from "./tradingview.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { readStudyIdentity, studyTargetSchema, validateDiagnosticState, type StudyReader } from "./forwardTestLedger.js";
@@ -23,7 +25,9 @@ function requireValid(ok: unknown, code: string): asserts ok {
   if (!ok) throw new Error("diagnostics_" + code);
 }
 
-async function sample(tv: StudyReader, args: Args, now: number) {
+type DiagnosticReader = StudyReader & Partial<Pick<TradingView, "getTradingSessionMetadata">>;
+
+async function sample(tv: DiagnosticReader, args: Args, now: number) {
   const { mode, expected_inputs_sha256, ...target } = args;
   const identity = await readStudyIdentity(tv, target, mode);
   requireValid(!expected_inputs_sha256 || expected_inputs_sha256 === identity.binding.inputs_sha256, "inputs_changed");
@@ -51,7 +55,10 @@ async function sample(tv: StudyReader, args: Args, now: number) {
   requireValid(values.every(v => v === null || (typeof v === "number" && Number.isFinite(v))), "invalid_value");
   const data = Object.fromEntries(fields.map((k, i) => [k, values[i]])) as Record<typeof fields[number], number | null>;
   requireValid(data.mode === (mode === "Realtime" ? 1 : 0), "mode_mismatch");
-  return { identity, open, close, current, end, data };
+  const calendarBar = target.resolution === "1D" || target.resolution === "1W";
+  const session = close !== current && calendarBar && tv.getTradingSessionMetadata ?
+    await tv.getTradingSessionMetadata(target.chart_index) : null;
+  return { identity, open, close, current, end, data, session };
 }
 
 function interpret(s: Awaited<ReturnType<typeof sample>>, at: number) {
@@ -70,7 +77,9 @@ function interpret(s: Awaited<ReturnType<typeof sample>>, at: number) {
   if (ledger_consistent !== 1) holds.push(ledger_consistent === 0 ? "ledger_mismatch" : "ledger_unknown");
   if (calendar_valid !== 1 || calendar_until_ms === null) holds.push("calendar_unverified");
   if (calendar_until_ms !== null && calendar_until_ms <= at) holds.push("calendar_expired");
-  if (s.current !== s.close) holds.push("non_adjacent_bars");
+  const target = s.identity.binding.target;
+  if (s.current !== s.close && !(s.session && isScheduledSessionBreak(s.session, target.symbol,
+    target.resolution, target.chart_index, s.close, s.current))) holds.push("non_adjacent_bars");
   if (entry_allowed !== null && reason !== null && ((entry_allowed === 1) !== (reason === 0))) {
     holds.push("decision_conflict");
   }
@@ -95,7 +104,7 @@ function interpret(s: Awaited<ReturnType<typeof sample>>, at: number) {
 }
 
 /** Read-only. A Pine gate describes the preceding close, never permission to submit an order. */
-export async function getStrategyDiagnostics(tv: StudyReader, input: z.input<typeof diagnosticSchema>, clock = Date.now) {
+export async function getStrategyDiagnostics(tv: DiagnosticReader, input: z.input<typeof diagnosticSchema>, clock = Date.now) {
   const args = diagnosticSchema.parse(input);
   const start = clock();
   const a = await sample(tv, args, start);

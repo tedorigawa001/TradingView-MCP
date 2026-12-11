@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { openExclusiveFile } from "./fsDurability.js";
 import { mkdir, lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,7 +22,7 @@ const recoveryPlots = z.strictObject({
 export const studyTargetSchema = z.strictObject({
   layout: title, chart_index: z.int().min(0).max(63), study_id: id,
   pine_id: z.string().regex(/^USER;[\w]{8,64}$/), pine_version: z.string().regex(/^\d{1,8}\.\d{1,8}$/),
-  symbol: z.string().regex(/^[\w.-]{1,40}:[\w.-]{1,60}$/),
+  symbol: z.string().regex(/^[\w.-]{1,40}:[\w.!-]{1,60}$/),
   resolution: z.string().regex(/^[1-9]\d{0,3}$/).refine(v => Number(v) <= 1440),
   currency: z.string().regex(/^[A-Z]{3}$/), mode_input_id: id,
 });
@@ -263,21 +264,52 @@ export class ForwardTestLedger {
     // Load lazily so older Node 22 runtimes can still use unrelated MCP tools.
     const { DatabaseSync } = await import("node:sqlite").catch(() => { throw new Error("forward_sqlite_unavailable"); });
     if (mode === "create") await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-    const st = await lstat(this.path).catch((e: NodeJS.ErrnoException) => {
-      if (e.code !== "ENOENT") throw e;
-      return null;
+    const parent = await lstat(dirname(this.path)).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === "ENOENT") throw new Error("forward_unknown_test");
+      throw e;
     });
-    check(st ? st.isFile() && st.nlink === 1 : mode === "create", st ? "invalid_store" : "unknown_test");
-    const db = new DatabaseSync(this.path, { readOnly: mode === "read" });
+    const trusted = (stat: typeof parent) => process.platform === "win32" ||
+      (stat.uid === process.geteuid?.() && (stat.mode & 0o022) === 0);
+    check(parent.isDirectory() && trusted(parent), "invalid_store");
+    const inspect = async (path: string) => {
+      const st = await lstat(path).catch((e: NodeJS.ErrnoException) => {
+        if (e.code !== "ENOENT") throw e;
+        return null;
+      });
+      if (st) check(st.isFile() && st.nlink === 1 && trusted(st), "invalid_store");
+      return st;
+    };
+    let original = await inspect(this.path);
+    if (!original && mode === "create") {
+      try { await (await openExclusiveFile(this.path, "forward ledger")).close(); }
+      catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+      original = await inspect(this.path);
+    }
+    check(original, "unknown_test");
+    for (const suffix of ["-journal", "-wal", "-shm"]) await inspect(this.path + suffix);
+    let db: DatabaseSync | undefined = new DatabaseSync(this.path, { readOnly: mode === "read" });
     try {
       db.exec("PRAGMA busy_timeout=2000; PRAGMA trusted_schema=OFF");
-      db.exec(mode === "read" ? "BEGIN" : "BEGIN IMMEDIATE");
+      if (mode === "read") {
+        try {
+          db.exec("BEGIN; SELECT count(*) FROM sqlite_schema");
+        } catch (e) {
+          // SQLITE_READONLY_ROLLBACK: only SQLite may undo the interrupted writer.
+          if ((e as { errcode?: number }).errcode !== 776) throw e;
+          db.close();
+          db = undefined;
+          const same = await inspect(this.path);
+          check(same && same.dev === original.dev && same.ino === original.ino, "invalid_store");
+          db = new DatabaseSync(this.path);
+          db.exec("PRAGMA busy_timeout=2000; PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; BEGIN; SELECT count(*) FROM sqlite_schema");
+        }
+      } else db.exec("BEGIN IMMEDIATE");
       if (mode === "create") db.exec(schema);
       const result = fn(db);
       db.exec("COMMIT");
       return result;
     } finally {
-      db.close(); // SQLite rolls back an unfinished transaction.
+      db?.close(); // SQLite rolls back an unfinished transaction.
     }
   }
 

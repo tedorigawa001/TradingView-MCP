@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readdir } from "node:fs/promises";
+import { mkdtemp, rm, readdir, chmod, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -416,4 +416,78 @@ test("two fresh Node processes recover a checkpoint from disk and append the nex
   assert.equal(a.restored.position, 3000);
   assert.equal(b.restored.stop_loss, 192.1);
   assert.equal((await ledger.status(key)).recorded_bars, 2);
+});
+
+test("ledger must be a regular file even when ownership and link count are valid", async t => {
+  const { ledger, file } = await fixture(t);
+  // A symlink has link count one on all supported platforms.
+  await writeFile(file + ".target", "");
+  const { symlink } = await import("node:fs/promises");
+  try { await symlink(file + ".target", file); }
+  catch (err) { if (err.code === "EPERM") { t.skip("symlink privilege unavailable"); return; } throw err; }
+  await assert.rejects(ledger.status(key), /forward_invalid_store/);
+});
+
+test("new ledgers are private; writable-by-others files are refused", {skip:process.platform === "win32"}, async t => {
+  const { ledger, start, file } = await fixture(t);
+  await start();
+  assert.equal((await stat(file)).mode & 0o077, 0);
+  await chmod(file, 0o666);
+  await assert.rejects(ledger.status(key), /forward_invalid_store/);
+});
+
+for (const phase of ["start", "record"]) test("stale chart rejected at " + phase, async t => {
+  const { ledger, state, tv, start } = await fixture(t);
+  const write = phase === "record" ? await start() : null;
+  const stale = bar(0);
+  state.now = base + (phase === "record" ? 2 : 1)*minute;
+  tv.getPineStudyStatus = async () => ({ ...state.study, latestTime:stale.time });
+  tv.getIndicatorValues = async ({plotTitles}) => [{ id:"abc", hasError:false, plots:plotTitles.map(title => ({title})), bars:[stale] }];
+  await assert.rejects(write ? ledger.record(tv, write) : ledger.start(tv,target), /forward_stale_chart/);
+  if (write) assert.equal((await ledger.status(key)).recorded_bars, 0);
+});
+
+test("read-only status recovers a real interrupted SQLite transaction exactly once", async t => {
+  const { ledger, start, file } = await fixture(t);
+  await start();
+  const before = await ledger.status(key);
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA cache_size=2; BEGIN IMMEDIATE; UPDATE runs SET stopped=1; CREATE TABLE spill(payload);");
+    const insert = db.prepare("INSERT INTO spill VALUES (zeroblob(8192))");
+    for(let n=0;n<80;n++) insert.run();
+    process.kill(process.pid, "SIGKILL");
+  `, file]);
+  assert.ok(child.signal === "SIGKILL" || (process.platform === "win32" && child.status !== 0), child.stderr.toString());
+  const ro = new DatabaseSync(file, {readOnly:true});
+  try { assert.throws(() => ro.prepare("SELECT * FROM runs").all(), e => e.errcode === 776); }
+  finally { ro.close(); }
+  assert.deepEqual(await ledger.status(key), before);
+  const clean = new DatabaseSync(file, {readOnly:true});
+  try { assert.equal(clean.prepare("SELECT count(*) AS n FROM sqlite_schema WHERE name='spill'").get().n, 0); }
+  finally { clean.close(); }
+});
+
+test("MCP returns distinct safe causes without exposing upstream details", async t => {
+  const { TradingViewNotAvailableError } = await import("../../build/cdp.js");
+  let failure;
+  const fake = {status: async () => { throw failure; }};
+  const server = createServer({forwardTests:fake});
+  const [a,b] = InMemoryTransport.createLinkedPair();
+  const client = new Client({name:"diagnostic-errors",version:"1"});
+  await Promise.all([server.connect(b),client.connect(a)]);
+  t.after(() => client.close());
+  for (const [error, code] of [
+    [new TradingViewNotAvailableError("private detail"), "forward_tradingview_unavailable"],
+    [Object.assign(new Error("private detail"), {errcode:26}), "forward_store_corrupt"],
+    [new Error("timed out acquiring chart operation lock at private detail"), "forward_chart_lock_unavailable"],
+    [new Error("Page evaluation failed: ambiguous requested plot title private detail"), "forward_ambiguous_plots"],
+  ]) {
+    failure = error;
+    const result = await client.callTool({name:"get_forward_test_status",arguments:key});
+    assert.equal(result.isError,true);
+    assert.ok(result.content[0].text.includes(code));
+    assert.ok(!result.content[0].text.includes("private detail"));
+  }
 });

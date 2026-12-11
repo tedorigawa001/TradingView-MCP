@@ -187,3 +187,30 @@ test("MCP diagnostics hold the shared lock, reject supplied decisions and never 
   assert.equal(JSON.parse(result.content[0].text).status, "observed");
   assert.equal(locked, false);
 });
+
+for (const resolution of ["1D","1W"]) test(resolution + " recognizes only a provider-confirmed weekend closure across DST", async () => {
+  const f = fixture(resolution);
+  const close = Date.parse("2026-03-06T22:00:00Z"), reopen = Date.parse("2026-03-08T21:00:00Z");
+  Object.assign(f.state, { open: close - (resolution === "1W" ? 5 : 1)*86400000, latest: reopen,
+    now: reopen+1000, end: reopen+86400000 });
+  Object.assign(f.row, {close_ms: close, end_ms: close, calendar_until_ms: reopen+86400000});
+  const meta = {source:"tradingview_symbol_info", chartIndex:0, symbol:f.args.symbol, fullName:f.args.symbol,
+    resolution, timezone:"America/New_York", session:"1700-1700:23456", sessionHolidays:null,
+    corrections:null, subsessionId:null, subsessions:[]};
+  f.tv.getTradingSessionMetadata = async () => meta;
+  assert.equal((await f.read()).status, "observed");
+  meta.session = "24x7";
+  assert.deepEqual((await f.read()).holds, ["non_adjacent_bars"]);
+});
+test("diagnostics require the independently reported latest bar time", async () => {
+  const f = fixture();
+  const status = f.tv.getPineStudyStatus;
+  f.tv.getPineStudyStatus = async () => ({...await status(), latestTime:f.state.latest/1000 + 60});
+  await assert.rejects(f.read(), /diagnostics_bar_boundary/);
+});
+
+test("continuous futures symbols are accepted by the shared target validator", async () => {
+  const f = fixture();
+  f.args.symbol = "CME:6B1!";
+  assert.equal((await f.read()).target.symbol, f.args.symbol);
+});

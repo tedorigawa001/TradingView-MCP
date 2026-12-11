@@ -10,6 +10,7 @@ export const calendarUpdateSchema = z.strictObject({
   version: z.string().regex(/^[0-9]{1,6}(\.[0-9]{1,3})?$/),
   source_sha256: calendarDigest,
   new_script_name: z.string().trim().min(1).max(100),
+  prune_before_window: z.literal(true).optional(),
   from: z.iso.datetime({ offset: true }),
   to: z.iso.datetime({ offset: true }),
 });
@@ -18,7 +19,7 @@ type Request = z.infer<typeof calendarUpdateSchema>;
 type Reader = Pick<TradingView, "getPineSource">;
 type Feed = Pick<EconomicCalendar, "getEvents">;
 type Row = { key: string; time: number };
-type Change = { key: string; status: "added" | "advanced" | "postponed" | "unconfirmed"; previous: number | null; scheduled: number | null };
+type Change = { key: string; status: "added" | "advanced" | "postponed" | "unconfirmed" | "pruned"; previous: number | null; scheduled: number | null };
 const begin = "// MCP_CALENDAR_V1 ";
 const end = "// END_MCP_CALENDAR_V1";
 const arrayLine = "var array<int> mcpCalendarTimes = array.new_int()";
@@ -113,6 +114,10 @@ export async function preparePineCalendarUpdate(input: Request, tv: Reader, cale
     next.set(key, scheduled);
   }
   for (const [key, previous] of block.rows) {
+    if (input.prune_before_window && previous < from) {
+      changes.push({ key, previous, scheduled: null, status: "pruned" });
+      next.delete(key);
+    }
     if (previous >= from && !seen.has(key)) {
       reasons.add("missing_scheduled_event");
       changes.push({ key, previous, scheduled: null, status: "unconfirmed" });

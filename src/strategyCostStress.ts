@@ -61,6 +61,7 @@ function validate(s: Sample, scenarios: Scenario[]) {
       o.entryMs < t.entry.decisionMs || o.exitMs < t.exit.decisionMs || o.exitMs < o.entryMs))
       throw new Error("invalid observed fill chronology or quantity");
   }
+  const eventTypes = new Set(s.events.map(event => event.type));
   for (const model of scenarios) {
     let end = 0;
     for (const band of model.sessions) {
@@ -69,6 +70,7 @@ function validate(s: Sample, scenarios: Scenario[]) {
     }
     if (end !== 1440) throw new Error("incomplete UTC day");
     unique(model.eventRules.map(r=>r.type),"duplicate event rule");
+    if (model.eventRules.some(rule => !eventTypes.has(rule.type))) throw new Error("event rule type absent from sample (case-sensitive)");
   }
 }
 

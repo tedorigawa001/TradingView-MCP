@@ -115,6 +115,40 @@ function removedWindows(base: Window[], actual: Window[], reason: string): Closu
   });
 }
 
+function sessionRules(metadata: TradingSessionMetadata) {
+  if (!metadata.timezone || checkTimeZoneName(metadata.timezone) !== "ok" || !metadata.session) throw new Error("invalid_session_timezone_or_hours");
+  if ([metadata.sessionHolidays, metadata.corrections, metadata.subsessionId].some((value) => value !== null && typeof value !== "string")
+    || !Array.isArray(metadata.subsessions) || metadata.subsessions.length > 16) throw new Error("invalid_session_metadata_fields");
+  if (metadata.subsessionId && metadata.subsessions.length > 0) {
+    const selected = metadata.subsessions.filter((item) => item.id === metadata.subsessionId);
+    if (selected.length !== 1 || selected[0].session !== metadata.session) throw new Error("session_subsession_mismatch");
+  }
+  const schedule = weeklySchedule(metadata.session);
+  const exceptions = exceptionDates(metadata.sessionHolidays, metadata.corrections);
+  return { schedule, exceptions };
+}
+
+/** Exactly bounded by two provider sessions with no active window in between. */
+export function isScheduledSessionBreak(metadata: TradingSessionMetadata, symbol: string, resolution: string,
+  chartIndex: number, close: number, nextOpen: number) {
+  try {
+    assertTradingSessionBinding(metadata, symbol, resolution, chartIndex);
+    if (nextOpen <= close || nextOpen - close > 7 * DAY) return false;
+    const { schedule, exceptions } = sessionRules(metadata);
+    let closes = false, opens = false;
+    // Session offsets can refer to earlier civil days (F through F6).
+    for (let date = dateAt(close - 8 * DAY), last = dateAt(nextOpen + 8 * DAY); date <= last; date = addDays(date, 1)) {
+      const ranges = exceptions.overrides.get(date) ?? (exceptions.closed.has(date) ? [] : schedule.days.get(weekday(date)) ?? []);
+      for (const w of windows(metadata.timezone!, date, ranges)) {
+        if (w.start < nextOpen && w.end > close) return false;
+        if (w.end === close) closes = true;
+        if (w.start === nextOpen) opens = true;
+      }
+    }
+    return closes && opens;
+  } catch { return false; }
+}
+
 /** A bound provider calendar is evidence about expected bars, not proof that a vendor never omits a holiday. */
 export function classifyTradingSessionIntervals(metadata: TradingSessionMetadata | null | undefined, symbol: string, timeframe: string,
   bars: OhlcvBar[], gapLimitSeconds: number) {
@@ -128,15 +162,7 @@ export function classifyTradingSessionIntervals(metadata: TradingSessionMetadata
   if (!metadata) return unavailable("session_metadata_not_available");
   assertTradingSessionBinding(metadata, symbol, tf);
   try {
-    if (!metadata.timezone || checkTimeZoneName(metadata.timezone) !== "ok" || !metadata.session) throw new Error("invalid_session_timezone_or_hours");
-    if ([metadata.sessionHolidays, metadata.corrections, metadata.subsessionId].some((value) => value !== null && typeof value !== "string")
-      || !Array.isArray(metadata.subsessions) || metadata.subsessions.length > 16) throw new Error("invalid_session_metadata_fields");
-    if (metadata.subsessionId && metadata.subsessions.length > 0) {
-      const selected = metadata.subsessions.filter((item) => item.id === metadata.subsessionId);
-      if (selected.length !== 1 || selected[0].session !== metadata.session) throw new Error("session_subsession_mismatch");
-    }
-    const schedule = weeklySchedule(metadata.session);
-    const exceptions = exceptionDates(metadata.sessionHolidays, metadata.corrections);
+    const { schedule, exceptions } = sessionRules(metadata);
     const first = bars[0]?.time, last = bars.at(-1)?.time;
     if (first === undefined || last === undefined) return unavailable("no_native_bars_for_session_alignment");
     const from = dateAt(first * 1000 - 8 * DAY), to = dateAt(last * 1000 + 8 * DAY);
