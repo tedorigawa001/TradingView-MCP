@@ -3,6 +3,8 @@ import { nativeSeriesContextSchema } from "./nativeBarEvidence.js";
 import type { NativeBarSeriesContext } from "./nativeBarEvidence.js";
 import { SMA_TEN_STUDY_ID, type MovingAverageSnapshot } from "./movingAverageContext.js";
 
+export class AlertChangeNotSentError extends Error {}
+
 export interface AlertEventCursor {
   alert_id: number;
   fire_id: number;
@@ -2319,9 +2321,9 @@ export class TradingView {
   }
 
   async changeAuditAlerts(action: "create_alert" | "stop_alerts" | "delete_alerts", payload: Record<string, unknown>, account: number): Promise<number | null> {
-    return this.cdp.evaluate(`(async()=>{
+    const result = await this.cdp.evaluate<number | null | "session_changed_before_send">(`(async()=>{
       const endpoint=new URL(${JSON.stringify("https://pricealerts.tradingview.com/" + action)});
-      if (!globalThis.user?.username || globalThis.user.id!==${JSON.stringify(account)} || !globalThis.BUILD_TIME) throw new Error("alert session changed");
+      if (!globalThis.user?.username || globalThis.user.id!==${JSON.stringify(account)} || !globalThis.BUILD_TIME) return "session_changed_before_send";
       endpoint.searchParams.set("log_username",globalThis.user.username);
       endpoint.searchParams.set("build_time",String(globalThis.BUILD_TIME));
       const r=await fetch(endpoint,{method:"POST",credentials:"include",redirect:"error",signal:AbortSignal.timeout(8000),
@@ -2333,6 +2335,8 @@ export class TradingView {
       if(!Number.isSafeInteger(id) || id<=0) throw new Error("created alert ID unconfirmed; do not resend");
       return id;
     })()`);
+    if (result === "session_changed_before_send") throw new AlertChangeNotSentError("alert session changed before send");
+    return result;
   }
 
   getAlertEvents(alertId: number, cursor?: AlertEventCursor, archive = false) {

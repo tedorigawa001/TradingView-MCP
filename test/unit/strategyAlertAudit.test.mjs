@@ -301,6 +301,92 @@ test("an unavailable name check before the first claim leaves the same plan retr
   assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "create_alert"]);
 });
 
+const otherPairId = "7656eb4d-3d01-48cb-8388-d3b283c9e65d";
+
+test("partial creation cannot stop alerts registered under another UUID", async t => {
+  for (const action of ["resume", "cancel_creation", "resume_cancelled"]) {
+    const f = fixture(), dir = await directory(t), now = Date.parse(base);
+    const pair = await createAuditPair(f.tv, dir, create, now);
+    // Model a crash after both issued IDs were saved but before registration.
+    await unlink(join(dir, pair_id + ".json"));
+    await manageAuditPair(f.tv, dir, { ...register, pair_id: otherPairId, order_id: pair.order.id, calls_id: pair.calls.id });
+    if (action === "resume_cancelled") {
+      const intent = JSON.parse(await readFile(join(dir, pair_id + ".create"), "utf8"));
+      await writeFile(join(dir, pair_id + ".cancelled"), JSON.stringify({ hash: intent.hash }), {mode:0o600});
+    }
+    f.changes.length = 0;
+    const result = action === "cancel_creation"
+      ? await manageAuditPair(f.tv, dir, {action, pair_id, confirm:true})
+      : await createAuditPair(f.tv, dir, create, now);
+    assert.deepEqual(f.changes, [], action);
+    assert.equal(result.status, "held");
+    assert.ok(f.alerts.get(pair.order.id).active && f.alerts.get(pair.calls.id).active);
+  }
+});
+
+test("an unreadable registration blocks even the first create without consuming the UUID", async t => {
+  const f = fixture(), dir = await directory(t), path = join(dir, otherPairId + ".json");
+  await writeFile(path, "{", {mode:0o600});
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(createAuditPair(f.tv, dir, create, Date.parse(base)), /invalid alert pair record/);
+    assert.deepEqual(f.changes, []);
+    assert.deepEqual(await readdir(dir), [otherPairId + ".json"]);
+  }
+  await unlink(path);
+  assert.equal((await createAuditPair(f.tv, dir, create, Date.parse(base))).status, "registered");
+});
+
+test("pre-send failures and delayed issued-ID readback resume without stops or duplicate creates", async t => {
+  for (const failure of ["second_name_lookup", "name_collision", "first_readback_empty", "second_readback_error"]) {
+    const f = fixture(), dir = await directory(t), now = Date.parse(base);
+    const read = f.tv.getAuditAlerts, list = f.tv.listAlerts;
+    f.tv.listAlerts = async () => {
+      if (f.alerts.has(102)) {
+        if (failure === "second_name_lookup") throw Error("list unavailable");
+        if (failure === "name_collision") return [{name:"MCP audit " + pair_id + " alerts"}];
+      }
+      return list();
+    };
+    f.tv.getAuditAlerts = async (...args) => {
+      if (failure === "first_readback_empty" && args[0][0] === 102) return [];
+      if (failure === "second_readback_error" && args[0][0] === 103) throw Error("read unavailable");
+      return read(...args);
+    };
+    if (failure.endsWith("lookup") || failure.endsWith("error")) {
+      await assert.rejects(createAuditPair(f.tv, dir, create, now), /unavailable/);
+    } else {
+      assert.equal((await createAuditPair(f.tv, dir, create, now)).status, "held");
+    }
+    assert.ok(!(await readdir(dir)).includes(pair_id + ".cancelled"), failure);
+    assert.ok(f.alerts.get(102).active, failure);
+    f.tv.getAuditAlerts = read;
+    f.tv.listAlerts = list;
+    assert.equal((await createAuditPair(f.tv, dir, create, now)).status, "registered", failure);
+    assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "create_alert"], failure);
+  }
+});
+
+test("the browser's pre-send refusal releases only the unsent claim", async t => {
+  const { TradingView, AlertChangeNotSentError } = await import("../../build/tradingview.js");
+  const { runInNewContext } = await import("node:vm");
+  const f = fixture(), dir = await directory(t), now = Date.parse(base), send = f.tv.changeAuditAlerts;
+  let requests = 0;
+  const switched = new TradingView({evaluate: expr => runInNewContext(expr, {
+    URL, BUILD_TIME:"test", user:{username:"other", id:701}, fetch: () => { requests++; }
+  })});
+  f.tv.changeAuditAlerts = (action, payload, account) => payload.conditions?.[0].strategy_mode === "alerts"
+    ? switched.changeAuditAlerts(action, payload, account) : send(action, payload, account);
+  await assert.rejects(createAuditPair(f.tv, dir, create, now), AlertChangeNotSentError);
+  assert.equal(requests, 0);
+  assert.deepEqual(f.changes.map(([action]) => action), ["create_alert"]);
+  const files = await readdir(dir);
+  assert.ok(files.includes(pair_id + ".strategy.issued"));
+  assert.ok(!files.includes(pair_id + ".alerts") && !files.includes(pair_id + ".cancelled"));
+  f.tv.changeAuditAlerts = send;
+  assert.equal((await createAuditPair(f.tv, dir, create, now)).status, "registered");
+  assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "create_alert"]);
+});
+
 test("a failed second create stops the issued first ID; uncertainty never adopts a replacement", async t=>{
   const f=fixture(), dir=await directory(t), send=f.tv.changeAuditAlerts;
   f.tv.changeAuditAlerts=async(action,payload,account)=>{
