@@ -13,7 +13,7 @@ function relocate(text,url){
     .replace(/import\((["'])(\.[^"']+)\1\)/g,(_,q,path)=>`import(${q}${resolve(path)}${q})`)
     .replace(/new URL\((["'])(\.[^"']+)\1,\s*import\.meta\.url\)/g,(_,q,path)=>`new URL(${q}${resolve(path)}${q})`);
 }
-export function runMutation(moduleURL,testURL,change,pattern,entryURL){
+export function runMutation(moduleURL,testURL,change,pattern,entryURL, timeoutMs = 30_000){
   const original=readFileSync(moduleURL,"utf8"),changed=change(original);
   const dataURL="data:text/javascript;base64,"+Buffer.from(relocate(changed,moduleURL)).toString("base64");
   let target=moduleURL.href,replacement=dataURL;
@@ -25,7 +25,7 @@ export function runMutation(moduleURL,testURL,change,pattern,entryURL){
   const testSource=relocate(readFileSync(testURL,"utf8"),testURL).replace(target,replacement);
   const {NODE_TEST_CONTEXT,...environment}=process.env;
   const run=spawnSync(process.execPath,["--input-type=module",`--test-name-pattern=${pattern}`],{
-    input:testSource,encoding:"utf8",timeout:30000,maxBuffer:2*1024**2,
+    input:testSource,encoding:"utf8",timeout:timeoutMs,maxBuffer:2*1024**2,
     env:{...environment,NODE_OPTIONS:""}});
   return {code:run.status,error:run.error,output:run.stdout+run.stderr,hash:createHash("sha256").update(changed).digest("hex")};
 }

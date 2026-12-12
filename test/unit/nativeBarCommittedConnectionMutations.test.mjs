@@ -39,10 +39,14 @@ const semantic=[
 ];
 for(const [group,module,cases,wrapper] of [["wire",entry,wire,undefined],["semantic",shared,semantic,entry]])
  test(`connection ${group} mutations preserve passing controls and are detected`,()=>{
+  // C09 and C17 exercise production-sized work/receipt limits. The child
+  // timeout includes fixture generation and time waiting for CPU in the full suite.
+  const run = (change, pattern) => runMutation(module, tests, change, pattern, wrapper,
+    pattern === small ? undefined : 120_000);
   const patterns=new Set(cases.map(([, ,pattern])=>pattern??small));
-  for(const pattern of patterns){const control=runMutation(module,tests,s=>s,pattern,wrapper);
+  for(const pattern of patterns){const control=run(s=>s,pattern);
    assert.equal(control.code,0,control.output);assert.match(control.output,/tests [1-9][0-9]*\b/);}
-  for(const [name,change,pattern] of cases){const r=runMutation(module,tests,change,pattern??small,wrapper);
+  for(const [name,change,pattern] of cases){const r=run(change,pattern??small);
    assert.equal(r.error,undefined,`${name}: ${r.error}`);assert.notEqual(r.code,0,`${name} survived`);assert.match(r.output,/AssertionError/,r.output);
    console.log(`${name} detected ${r.hash.slice(0,12)}`);}
  });
