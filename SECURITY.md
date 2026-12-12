@@ -45,9 +45,7 @@ and the README's [Security](README.md#security) section):
 - **The Chrome DevTools Protocol port is the main trust boundary.** While TradingView Desktop runs with
   `--remote-debugging-port=9222`, any program on the same machine can control the signed-in TradingView session. Enable
   it only while you use the AI, and do not use this setup on a shared machine. This risk is accepted, not mitigated.
-- **The server is read-oriented.** It places no orders and has no Replay Trading, webhooks, watchlist changes or
-  deletion of existing alerts. Its few writes (owned Pine versions, owned studies, expiring alerts, Bar Replay steps) are
-  behind confirmation gates.
+- **The server is read-oriented.** It places no orders and has no Replay Trading, webhooks, watchlist changes or general alert editing. Confirmed alert writes include expiring analysis alerts and log-only strategy pairs copied from a user's active template. Explicit registration also grants stop/delete authority over the two specified existing alerts, including externally created ones. Partial creation recovery stops attributable issued IDs. Pair cleanup checks account, identity, history and the exit or expiry condition. Other writes include owned Pine versions, owned studies and Bar Replay steps.
 - **What the AI provider sees.** Tool results go to your AI agent and its provider. `get_chart_screenshot` sends
   everything visible on the screen, including watchlists.
 - **Credentials.** API credentials, such as the OANDA account ID and access token, are read from the environment (the

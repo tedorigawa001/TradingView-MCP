@@ -9,7 +9,7 @@ export interface AlertEventCursor {
 }
 
 // Serialized into the authenticated TradingView page. Keep all runtime dependencies local.
-async function readAlertEvents(alertId: number, cursor: AlertEventCursor | null) {
+async function readAlertEvents(alertId: number, cursor: AlertEventCursor | null, maxEvents: number) {
   function id(value: unknown) {
     const n = typeof value === "string" && /^[1-9]\d*$/.test(value) ? Number(value) : value;
     if (typeof n !== "number" || !Number.isSafeInteger(n) || n <= 0) throw new Error("invalid alert or fire ID");
@@ -56,7 +56,7 @@ async function readAlertEvents(alertId: number, cursor: AlertEventCursor | null)
     return {
       alert_id: alertId, fire_id: id(row.fire_id), fire_time: time(row.fire_time),
       bar_time: row.bar_time == null ? null : time(row.bar_time),
-      message: row.message.slice(0, 4096), message_truncated: row.message.length > 4096,
+      message: row.message.length > 4096 ? row.message.slice(0, 4096).replace(/[\uD800-\uDBFF]$/, "") : row.message, message_truncated: row.message.length > 4096,
     };
   }
 
@@ -69,11 +69,12 @@ async function readAlertEvents(alertId: number, cursor: AlertEventCursor | null)
   let found = false;
   let end = false;
   let newestTime: string | null = null;
-  for (let page = 0; page < 4; page++) {
-    const params: Record<string, unknown> = { limit: pageSize };
+  for (let page = 0; page <= maxEvents / pageSize; page++) {
+    const limit = pending.length === maxEvents ? 1 : Math.min(pageSize, maxEvents - pending.length);
+    const params: Record<string, unknown> = { limit };
     if (previous) params.before = previous.fire_id;
     const rows = await read("list_fires", params);
-    if (rows.length > pageSize) return hold("page_size_exceeded");
+    if (rows.length > limit) return hold("page_size_exceeded");
     for (const row of rows) {
       const current = event(row);
       if (previous && (current.fire_id >= previous.fire_id ||
@@ -84,9 +85,10 @@ async function readAlertEvents(alertId: number, cursor: AlertEventCursor | null)
         found = true;
         break;
       }
+      if (pending.length === maxEvents) return hold("scan_limit");
       pending.push(current);
     }
-    end = rows.length < pageSize;
+    end = rows.length === 0;
     if (end || found) break;
   }
   const finish = await metadata();
@@ -2299,11 +2301,12 @@ export class TradingView {
     return this.cdp.evaluate(`(${readAuditStudy.toString()})(${JSON.stringify(target)},${includeFills})`);
   }
 
-  getAuditAlerts(ids: number[]): Promise<AuditAlert[]> {
+  getAuditAlerts(ids: number[], eligibleOnly = false): Promise<AuditAlert[]> {
     return this.cdp.evaluate(`(async()=>{const ids=${JSON.stringify(ids)};
       const rows=await (${readAuditAlertRows.toString()})(ids);
       if(rows.some(r=>!ids.includes(Number(r.alert_id))) || new Set(rows.map(r=>Number(r.alert_id))).size!==rows.length) throw new Error("unexpected alert identity");
-      return rows.map(${projectAuditAlert.toString()});
+      const eligible = ${eligibleOnly} ? rows.filter(r => r.condition?.type === "strategy" && typeof r.name === "string" && Number.isFinite(Date.parse(r.expiration))) : rows;
+      return eligible.map(${projectAuditAlert.toString()});
     })()`);
   }
 
@@ -2332,9 +2335,9 @@ export class TradingView {
     })()`);
   }
 
-  getAlertEvents(alertId: number, cursor?: AlertEventCursor) {
+  getAlertEvents(alertId: number, cursor?: AlertEventCursor, archive = false) {
     return this.cdp.evaluate<Awaited<ReturnType<typeof readAlertEvents>>>(
-      `(${readAlertEvents.toString()})(${JSON.stringify(alertId)}, ${JSON.stringify(cursor ?? null)})`,
+      `(${readAlertEvents.toString()})(${JSON.stringify(alertId)}, ${JSON.stringify(cursor ?? null)}, ${archive ? 2000 : 200})`,
       30_000,
     );
   }
@@ -2353,7 +2356,8 @@ export class TradingView {
           throw new Error("alerts API returned HTTP " + res.status + " — is the app logged in?");
         }
         const json = await res.json();
-        const list = Array.isArray(json.r) ? json.r : [];
+        if (json.s !== "ok" || !Array.isArray(json.r)) throw new Error("alert list unavailable");
+        const list = json.r;
         // symbol may be a plain ticker or an expression like ={"symbol":"OANDA:USDJPY",...}
         const parseSymbol = (s) => {
           if (typeof s !== "string") return "";
@@ -4839,7 +4843,8 @@ function projectAuditAlert(row: Record<string, any>) {
     !Number.isFinite(Date.parse(row.create_time)) || !Number.isFinite(Date.parse(row.expiration)) ||
     typeof row.name !== "string" || typeof row.resolution !== "string" || row.resolution !== cond.resolution) throw new Error("alert metadata incomplete");
   if (!("last_error" in row) || (row.last_fire_time !== null && !Number.isFinite(Date.parse(row.last_fire_time)))) throw new Error("alert fire metadata unavailable");
-  const { __profile, pineFeatures, ...inputs } = series.inputs;
+  const { __profile, pineFeatures, pineId, pineVersion, text, ...inputs } = series.inputs;
+  if ((pineId !== undefined && pineId !== series.pine_id) || (pineVersion !== undefined && pineVersion !== series.pine_version)) throw new Error("alert Pine binding differs");
   return {
     id: Number(row.alert_id), name: row.name, created: String(row.create_time), expires: String(row.expiration),
     hasError: !!row.last_error, lastFire: row.last_fire_time as string | null,

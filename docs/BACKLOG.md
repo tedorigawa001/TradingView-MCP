@@ -2875,7 +2875,7 @@ EURGBP, AUDNZD, XAUUSD, EURJPY, GBPJPY)、内包足→片側フェイクブレ�
 
 1. **発火履歴の差分取得（`get_alert_events`）**　指定したアラートの発火を古い順に返す。発火IDを使い、同じ5分間のエントリーと決済、再取得、履歴欠落、未発火を区別する。
 2. **約定通知とテスター明細の照合（`reconcile_strategy_fill_alert`）**　対象の戦略・固定版・設定を揃え、注文ID・約定価格・時刻で突合する。同一足の複数約定や部分決済では候補が一意の場合だけ一致とする。
-3. **検証用アラート2件の作成・期限管理（`create_strategy_alert_pair`・`manage_strategy_alert_pair`）**　注文約定専用と `alert()` 専用を対で記録し、外部通知の設定を読み戻す。照合完了または期限到達時には、作成時に記録したIDの2件だけを終了する。
+3. **検証用アラート2件の作成・期限管理（`create_strategy_alert_pair`・`manage_strategy_alert_pair`）**　注文約定専用と `alert()` 専用を対で記録し、外部通知の設定を読み戻す。照合完了または期限到達時には、作成時または明示登録時に記録した2件のIDだけを終了する。外部で作成したアラートも登録対象となる。
 4. **元版と診断版の設定差分（`get_strategy_settings_snapshot`・`compare_strategy_settings`）**　Pine固定版、銘柄、時間足、Inputs、Propertiesを記録する。「ティックごとに再計算」など検証で許可した差を明示し、予定外の差があれば照合を保留する。
 
 ## 運用メモ

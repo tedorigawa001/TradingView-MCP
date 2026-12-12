@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAuditPair, manageAuditPair, compareAlertSettings, pinAuditSnapshot, reconcileStrategyFill } from "../../build/analysisAlerts.js";
@@ -82,7 +82,7 @@ test("order ID from filled orders, exit comment, direction, size, bar and firing
   assert.equal(r.order_type, "STOP");
   assert.equal(r.tester_time_precision, "bar");
   assert.equal(r.report_index, 5);
-  assert.notEqual(r.tester_time, r.fire_time);
+  assert.notEqual(Date.parse(r.tester_time), Date.parse(r.fire_time));
 });
 test("reused IDs, partial quantities, alert calls, duplicate fires, time or settings drift cannot match", async () => {
   for (const mutate of [
@@ -119,14 +119,16 @@ test("explicit registration and deadline clean only the two pinned IDs, archive 
   assert.deepEqual(await readdir(dir), []);
   assert.equal((await manageAuditPair(tv, dir, register)).status, "registered");
   assert.equal((await manageAuditPair(tv, dir, check, Date.parse(expires) - 1)).status, "monitoring");
+  assert.equal((await manageAuditPair(tv, dir, check, Date.parse(expires))).reason, "server_expiry_unconfirmed");
+  alerts.get(100).active = alerts.get(101).active = false;
   assert.equal((await manageAuditPair(tv, dir, { ...check, confirm: false }, Date.parse(expires))).status, "cleanup_preview");
   assert.deepEqual(changes, []);
   assert.equal((await manageAuditPair(tv, dir, check, Date.parse(expires))).status, "closed");
-  assert.deepEqual(changes.map(x => x[0]), ["stop_alerts", "delete_alerts"]);
+  assert.deepEqual(changes.map(x => x[0]), ["delete_alerts"]);
   assert.deepEqual([...alerts.keys()], [99]);
   assert.equal(JSON.parse(await readFile(join(dir, pair_id + ".json.events"))).logs[0].events[0].fire_id, 77);
   assert.equal((await manageAuditPair(tv, dir, check, Date.parse(expires))).status, "closed");
-  assert.equal(changes.length, 2);
+  assert.equal(changes.length, 1);
 });
 test("before deadline a verified protective exit is required; edited identity blocks mutations", async t => {
   const dir = await directory(t), f = fixture(), now = Date.parse(fired);
@@ -140,12 +142,28 @@ test("before deadline a verified protective exit is required; edited identity bl
   f.alerts.get(101).externalOff = true; f.study.fills[0].type = "LIMIT";
   assert.equal((await manageAuditPair(f.tv, dir, { ...check, fill: reconcile }, now)).reason, "matched_exit");
 });
+test("resuming cleanup requires a recognized reason and the matched exit's fire ID", async t => {
+  const dir = await directory(t), f = fixture(), now = Date.parse(fired);
+  await manageAuditPair(f.tv, dir, register);
+  const change = f.tv.changeAuditAlerts;
+  f.tv.changeAuditAlerts = async () => {};
+  assert.equal((await manageAuditPair(f.tv, dir, { ...check, fill: reconcile }, now)).reason, "stop_not_verified");
+  f.tv.changeAuditAlerts = change;
+  const path = join(dir, pair_id + ".json.closing");
+  const marker = JSON.parse(await readFile(path, "utf8"));
+  for (const fields of [{ reason: "other" }, { reason: "matched_exit", fire_id: null }]) {
+    await writeFile(path, JSON.stringify({ ...marker, ...fields }));
+    assert.equal((await manageAuditPair(f.tv, dir, check, now)).reason, "cleanup_record_mismatch");
+    assert.deepEqual(f.changes, []);
+  }
+});
+
 test("stop readback failure and missing history preserve alerts", async t => {
   const dir = await directory(t), f = fixture();
   await manageAuditPair(f.tv, dir, register);
   const mutate = f.tv.changeAuditAlerts;
   f.tv.changeAuditAlerts = async () => { };
-  assert.equal((await manageAuditPair(f.tv, dir, check, Date.parse(expires))).reason, "stop_not_verified");
+  assert.equal((await manageAuditPair(f.tv, dir, { ...check, fill: reconcile }, Date.parse(fired))).reason, "stop_not_verified");
   f.tv.changeAuditAlerts = mutate;
   f.tv.getAlertEvents = async () => ({ status: "history_gap", reason: "cursor_missing", events: [] });
   assert.equal((await manageAuditPair(f.tv, dir, check, Date.parse(expires))).reason, "incomplete_history_before_delete");
@@ -168,7 +186,7 @@ test("lost create response cannot adopt a same-name replacement or send another 
   const send = f.tv.changeAuditAlerts;
   f.tv.changeAuditAlerts = async (...args) => { await send(...args); throw new Error("connection lost"); };
   await assert.rejects(createAuditPair(f.tv, dir, create, now), /connection lost/);
-  assert.equal((await createAuditPair(f.tv, dir, create, now)).reason, "creation_uncertain_do_not_resend");
+  assert.deepEqual((await createAuditPair(f.tv, dir, create, now)).unresolved, ["MCP audit " + pair_id + " strategy"]);
   assert.equal(f.changes.length, 1);
 });
 
@@ -186,6 +204,7 @@ test("partial server deletion resumes with the surviving owned ID and archived e
   const dir = await directory(t);
   const f = fixture();
   await manageAuditPair(f.tv, dir, register);
+  f.alerts.get(100).active = f.alerts.get(101).active = false;
   const send = f.tv.changeAuditAlerts;
   f.tv.changeAuditAlerts = async (action, payload) => {
     if (action === "delete_alerts") {
@@ -251,7 +270,219 @@ test("an event becoming visible after archive readback prevents deletion", async
     }
     return read(ids);
   };
-  const result = await manageAuditPair(f.tv, dir, check, Date.parse(expires));
-  assert.equal(result.status, "held");
+  const result = await manageAuditPair(f.tv, dir, {...check, fill:reconcile}, Date.parse(fired));
+  assert.equal(result.reason, "archived_history_changed");
   assert.deepEqual(f.changes.map(([action]) => action), ["stop_alerts"]);
+});
+
+test("create preview, deadline limits, template availability and name collisions gate every create", async t => {
+  const f=fixture(), dir=await directory(t), now=Date.parse(base);
+  assert.equal((await createAuditPair(f.tv,dir,{...create,confirm:false},now)).status,"preview");
+  assert.deepEqual(await readdir(dir),[]);
+  for (const offset of [0, 30*86400000+1000]) {
+    await assert.rejects(createAuditPair(f.tv,dir,{...create,expires:new Date(now+offset).toISOString()},now),/30 days/);
+  }
+  f.alerts.get(100).active=false;
+  assert.equal((await createAuditPair(f.tv,dir,create,now)).reason,"active_strategy_template_required");
+  f.alerts.get(100).active=true;
+  f.alerts.get(99).name="MCP audit "+pair_id+" strategy";
+  assert.equal((await createAuditPair(f.tv,dir,create,now)).reason,"alert_name_collision");
+  assert.deepEqual(f.changes,[]);
+});
+
+test("an unavailable name check before the first claim leaves the same plan retryable", async t => {
+  const f = fixture(), dir = await directory(t), now = Date.parse(base);
+  const list = f.tv.listAlerts;
+  f.tv.listAlerts = async () => { throw new Error("list unavailable"); };
+  await assert.rejects(createAuditPair(f.tv, dir, create, now), /list unavailable/);
+  assert.deepEqual(f.changes, []);
+  f.tv.listAlerts = list;
+  assert.equal((await createAuditPair(f.tv, dir, create, now)).status, "registered");
+  assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "create_alert"]);
+});
+
+test("a failed second create stops the issued first ID; uncertainty never adopts a replacement", async t=>{
+  const f=fixture(), dir=await directory(t), send=f.tv.changeAuditAlerts;
+  f.tv.changeAuditAlerts=async(action,payload,account)=>{
+    if(action==="create_alert" && payload.conditions[0].strategy_mode==="alerts") throw Error("second create unavailable");
+    return send(action,payload,account);
+  };
+  await assert.rejects(createAuditPair(f.tv,dir,create,Date.parse(base)),/second create unavailable/);
+  assert.equal(f.alerts.get(102).active,false);
+  assert.equal(f.alerts.get(99).active,true);
+  f.alerts.delete(100);
+  const recovery=await manageAuditPair(f.tv,dir,{action:"cancel_creation",pair_id,confirm:true});
+  assert.equal(recovery.reason,"partial_creation_needs_review");
+  assert.deepEqual(recovery.unresolved,["MCP audit "+pair_id+" alerts"]);
+  assert.equal(f.changes.length,2);
+});
+
+test("restore from a pinned intent with the template removed; registered pair status survives its expiry", async t=>{
+  const f=fixture(), dir=await directory(t);
+  await createAuditPair(f.tv,dir,create,Date.parse(base));
+  f.alerts.delete(100);
+  assert.equal((await createAuditPair(f.tv,dir,create,Date.parse(expires))).reason,"server_expiry_unconfirmed");
+  await unlink(join(dir,pair_id+".json"));
+  await unlink(join(dir,pair_id+".alerts.issued"));
+  await unlink(join(dir,pair_id+".alerts"));
+  f.alerts.delete(103);
+  assert.equal((await createAuditPair(f.tv,dir,create,Date.parse(base))).status,"registered");
+  assert.equal(f.changes.length,3);
+  assert.equal((await createAuditPair(f.tv,dir,{...create,template_alert_id:99},Date.parse(base))).reason,"pair_id_already_bound");
+});
+
+test("each incorrect creation readback holds registration",async t=>{
+  for(const [field,value] of Object.entries({name:"different",message:"different",condition:{},expires:base,externalOff:false,timeframe:"1D",symbol:"OTHER",active:false})){
+    const f=fixture(),dir=await directory(t),read=f.tv.getAuditAlerts;
+    f.tv.getAuditAlerts=async(ids,...rest)=>(await read(ids,...rest)).map(a=>a.id===102?{...a,[field]:value}:a);
+    assert.equal((await createAuditPair(f.tv,dir,create,Date.parse(base))).reason,"created_alert_readback_mismatch",field);
+    assert.ok(!(await readdir(dir)).includes(pair_id+".json"));
+  }
+});
+
+test("all pair identity gates are required and the later server expiration is recorded",async t=>{
+  const f=fixture(),dir=await directory(t),initial=f.alerts.get(101);
+  for(const [field,value] of Object.entries({mode:"strategy",externalOff:false,active:false,hasError:true,symbol:"OTHER",timeframe:"1D",pineId:"OTHER",version:"2.0",sourceSymbol:"OTHER",condition:{}})){
+    f.alerts.set(101,{...initial,[field]:value});
+    await assert.rejects(manageAuditPair(f.tv,dir,register),/identity/,field);
+  }
+  f.alerts.set(101,{...initial,expires:"2026-10-29T00:00:00Z"});
+  const rec=await manageAuditPair(f.tv,dir,{...register,pair_id:pair_id.toUpperCase()});
+  assert.equal(rec.expires,"2026-10-29T00:00:00.000Z");
+  assert.equal(rec.pair_id,pair_id);
+  assert.equal((await manageAuditPair(f.tv,dir,{...register,order_id:99})).reason,"pair_id_already_bound");
+  assert.equal((await manageAuditPair(f.tv,dir,{...register,pair_id:"7656eb4d-3d01-48cb-8388-d3b283c9e65d"})).reason,"alert_already_registered");
+  let count=0;f.tv.getAuditAccount=async()=>++count===1?700:701;
+  assert.equal((await manageAuditPair(f.tv,dir,register)).reason,"alert_account_changed");
+});
+
+test("interrupted writes leave no partial public record; stale staging is retryable",async t=>{
+  const f=fixture(),dir=await directory(t);
+  const {open}=await import("node:fs/promises"), file=await open(join(dir,"probe"),"wx");
+  const proto=Object.getPrototypeOf(file), write=proto.writeFile;
+  await file.close();
+  proto.writeFile=async function(){await write.call(this,"{");throw Error("disk full")};
+  try{await assert.rejects(manageAuditPair(f.tv,dir,register),/disk full/);}
+  finally{proto.writeFile=write;}
+  assert.ok(!(await readdir(dir)).includes(pair_id+".json"));
+  await writeFile(join(dir,pair_id+".json.pending"),"{");
+  assert.equal((await manageAuditPair(f.tv,dir,register)).status,"registered");
+  assert.ok(!(await readdir(dir)).includes(pair_id+".json.pending"));
+});
+
+test("fill parsing and the notification validity interval reject malformed or unrelated executions",async()=>{
+  for(const edit of [
+    m=>m.replace("side=sell","side=unknown"),m=>m.replace("price=0.65","price= "),m=>m.replace("price=0.65","price=Infinity"),
+    m=>m.replace("qty=1000","qty=0"),m=>m.replace("id=Exit_L","id="),m=>m+" | side=sell",m=>m+" | broken",
+    m=>m.replace(bar,"yesterday"),m=>m.replace(fired,base),
+  ]){
+    const f=fixture();f.events[0].message=edit(message);
+    assert.equal((await reconcileStrategyFill(f.tv,reconcile)).reason,"fill_time_or_message_unconfirmed");
+  }
+  for(const [field,value] of Object.entries({created:expires, expires:base, symbol:"OTHER",timeframe:"1D",pineId:"OTHER",version:"2.0"})){
+    const f=fixture();f.alerts.get(100)[field]=value;
+    assert.equal((await reconcileStrategyFill(f.tv,reconcile)).status,"held",field);
+  }
+});
+test("the three final rereads each independently prevent a fill match",async()=>{
+  for(const [method,reason] of Object.entries({getAlertEvents:"fire_log_changed",getAuditStudy:"tester_changed",getAuditAlerts:"alert_changed"})){
+    const f=fixture(),read=f.tv[method];let n=0;
+    f.tv[method]=async(...args)=>{
+      const v=await read(...args);if(++n===2){
+        if(method==="getAlertEvents")v.status="history_gap";
+        if(method==="getAuditStudy")v.exits[0].price++;
+        if(method==="getAuditAlerts")v[0].name+=" changed";
+      }return v;
+    };
+    assert.equal((await reconcileStrategyFill(f.tv,reconcile)).reason,reason);
+  }
+});
+test("separate Pine IDs need a named binding; incompatible or unrelated tester snapshots hold",async()=>{
+  const f=fixture(), original=pinAuditSnapshot(snap), diagnostic=pinAuditSnapshot({...snap,pine_id:"USER;diagnostic"});
+  const args={original,diagnostic,allowed:[]};
+  assert.equal(compareAlertSettings(args).status,"held");
+  const pinned={...args,pine_pair:{original:snap.pine_id,diagnostic:"USER;diagnostic"}};
+  assert.equal(compareAlertSettings(pinned).status,"compatible");
+  f.alerts.get(100).pineId="USER;diagnostic";
+  assert.equal((await reconcileStrategyFill(f.tv,{...reconcile,comparison:args})).reason,"version_comparison_unconfirmed");
+  assert.equal((await reconcileStrategyFill(f.tv,{...reconcile,comparison:pinned})).status,"matched");
+  f.study.snapshot.study_id="other";
+  assert.equal((await reconcileStrategyFill(f.tv,{...reconcile,comparison:pinned})).reason,"version_comparison_unconfirmed");
+});
+
+test("serialized page readers project strategy alert delivery, hidden inputs, roles and exit direction", async()=>{
+  const {TradingView}=await import("../../build/tradingview.js");
+  const {runInNewContext}=await import("node:vm");
+  const series={type:"study",pine_id:target.pine_id,pine_version:"1.0",inputs:{text:"hidden",pineId:target.pine_id,pineVersion:"1.0",in_1:100000,in_5:true}};
+  const condition={type:"strategy",strategy_mode:"strategy",resolution:"1W",series:[series]};
+  const raw={condition,conditions:[condition],alert_id:100,symbol:'={"symbol":"FX_IDC:AUDUSD"}',name:"test",resolution:"1W",
+    active:true,create_time:base,expiration:expires,last_error:null,last_fire_time:null,message:"msg",
+    email:false,sms_over_email:false,mobile_push:false,popup:false,web_hook:null,sound_file:""};
+  let result={s:"ok",r:[raw]};
+  const orders=[{e:true},{e:false,id:"L",c:"stop",b:false,q:1000,p:0.65,tp:"STOP"},{e:false,id:"S",c:"limit",b:true,q:1000,p:0.66,tp:"LIMIT"}];
+  const trades=orders.slice(1).map(o=>({q:o.q,x:{tp:o.b?"sx":"lx",tm:Date.parse(bar),p:o.p,c:o.c}}));
+  const strategy={id:()=>target.study_id,reportData:()=>({performance:{all:{totalTrades:2}},firstTradeIndex:0,trades,filledOrders:orders})};
+  const chart={chartModel:()=>({dataSources:()=>[strategy]}),symbol:()=>snap.symbol,resolution:()=>snap.timeframe,
+    getStudyById:()=>({isLoading:()=>false,getInputsInfo:()=>settings,getInputValues:()=>[...settings,{id:"pineId",value:target.pine_id},{id:"pineVersion",value:"1.0"}]})};
+  const tv=new TradingView({evaluate:async expr=>structuredClone(await runInNewContext(expr,{
+    window:{TradingViewApi:{chart:()=>chart}},AbortSignal,fetch:async()=>new Response(JSON.stringify(result)),
+  }))});
+  const [a]=await tv.getAuditAlerts([100]);
+  assert.deepEqual([a.symbol,a.externalOff,a.mode,a.inputs],[snap.symbol,true,"strategy",{in_1:100000,in_5:true}]);
+  for(const [field,value] of Object.entries({email:true,sms_over_email:true,mobile_push:true,popup:true,web_hook:"enabled",sound_file:"enabled"})){
+    result.r=[{...raw,[field]:value}];assert.equal((await tv.getAuditAlerts([100]))[0].externalOff,false,field);
+  }
+  condition.strategy_mode="alerts"; result.r=[raw];
+  assert.equal((await tv.getAuditAlerts([100]))[0].mode,"alerts");
+  for(const other of [{...raw,condition:{type:"price"}},{...raw,name:null},{...raw,expiration:null}]){
+    result.r=[raw,{...other,alert_id:99}];
+    assert.deepEqual((await tv.getAuditAlerts([100,99],true)).map(x=>x.id),[100]);
+  }
+  result={s:"error",r:[]};await assert.rejects(tv.listAlerts(),/unavailable/);
+  const s=await tv.getAuditStudy(target,true);
+  assert.deepEqual(s.fills.map(x=>[x.id,x.type,x.buy]),[["L","STOP",false],["S","LIMIT",true]]);
+  assert.deepEqual(s.exits.map(x=>[x.label,x.buy]),[["stop",false],["limit",true]]);
+  for(const change of [{version:"2.0"},{pine_id:"other"},{study_id:"missing"}]){
+    await assert.rejects(tv.getAuditStudy({...target,...change},true));
+  }
+});
+test("archiving holds truncated history, errors, missing alerts and unconfirmed deletion",async t=>{
+  for(const scenario of ["truncated","error","missing","not_deleted","archive_readback","archive_changed","metadata"]){
+    const f=fixture(),dir=await directory(t);await manageAuditPair(f.tv,dir,register);
+    f.alerts.get(100).active=f.alerts.get(101).active=false;
+    if(scenario==="truncated") f.events[0].message_truncated=true;
+    if(scenario==="error") f.alerts.get(100).hasError=true;
+    if(scenario==="missing") f.alerts.delete(100);
+    if(scenario==="not_deleted") f.tv.changeAuditAlerts=async()=>null;
+    if(scenario==="metadata"){
+      const read=f.tv.getAuditAlerts;
+      f.tv.getAuditAlerts=async(...args)=>{
+        if((await readdir(dir)).includes(pair_id+".json.events")) f.alerts.get(101).active=true;
+        return read(...args);
+      };
+    }
+    if(scenario==="archive_changed" || scenario==="archive_readback"){
+      // Keep the signed receipt but change the archive before the retry / readback.
+      if(scenario==="archive_changed"){
+        const send=f.tv.changeAuditAlerts; f.tv.changeAuditAlerts=async()=>null;
+        assert.equal((await manageAuditPair(f.tv,dir,check,Date.parse(expires))).reason,"delete_not_verified");
+        f.tv.changeAuditAlerts=send;f.events[0].fire_id++;
+      }else{
+        const {open}=await import("node:fs/promises"),probe=await open(join(dir,"probe"),"wx");
+        const proto=Object.getPrototypeOf(probe),write=proto.writeFile;
+        await probe.close();
+        proto.writeFile=async function(data,...rest){
+          const v=JSON.parse(data);
+          return write.call(this,v.logs?JSON.stringify({...v,logs:[]}):data,...rest);
+        };
+        try{assert.equal((await manageAuditPair(f.tv,dir,check,Date.parse(expires))).reason,"archive_readback_mismatch");}
+        finally{proto.writeFile=write;}
+        assert.deepEqual(f.changes,[]);continue;
+      }
+    }
+    const expected={truncated:"truncated_history_before_delete",error:"alert_error_before_cleanup",missing:"registered_alert_missing_before_cleanup",
+      not_deleted:"delete_not_verified",archive_changed:"archived_history_changed",metadata:"pair_changed_before_delete"};
+    assert.equal((await manageAuditPair(f.tv,dir,check,Date.parse(expires))).reason,expected[scenario],scenario);
+    assert.deepEqual(f.changes,[]);
+  }
 });

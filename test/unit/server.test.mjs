@@ -7357,13 +7357,19 @@ test("get_dxy_context_gate_template returns the fixed Pine and plot contract", a
   assert.match(parsed.source, /barmerge\.gaps_on/);
 });
 
-test("strategy alert audit tools expose actionable schemas, compare pinned snapshots, and reject invalid lifecycle actions", async () => {
+test("strategy alert audit tools expose actionable schemas, compare pinned snapshots, and reject invalid lifecycle actions", async t => {
   const target = {chart_index:0,study_id:"s1",pine_id:"USER;example",version:"1.0"};
   const snapshot = {...target,symbol:"FX_IDC:AUDUSD",timeframe:"1W",settings:[
     {id:"in_2",name:"Calculate Strategy on every Tick(s)",value:true},
     {id:"in_0",name:"Initial Capital",value:100000},
   ]};
-  const client = await connectedClient(makeDeps({tv:{getAuditStudy:async () => ({snapshot})}}));
+  const dir = await mkdtemp(join(tmpdir(), "mcp-pair-server-")); t.after(() => rm(dir,{recursive:true,force:true}));
+  let locked = false;
+  const client = await connectedClient({...makeDeps({
+    chartOperationLock:{acquire:async()=>{locked=true;return async()=>{locked=false};}},
+    tv:{getAuditStudy:async()=>{assert.ok(locked);return {snapshot}},
+      getAuditAlerts:async()=>{assert.ok(locked);return []},getAuditAccount:async()=>17}
+  }),alertPairDirectory:dir});
   try {
     const {tools} = await client.listTools();
     const manage = tools.find(x=>x.name==="manage_strategy_alert_pair");
@@ -7372,6 +7378,9 @@ test("strategy alert audit tools expose actionable schemas, compare pinned snaps
     assert.ok(manage.inputSchema.properties.fill);
     const call=(name,args)=>client.callTool({name,arguments:args});
     const captured=JSON.parse((await call("get_strategy_settings_snapshot",target)).content[0].text);
+    const heldFill=await call("reconcile_strategy_fill_alert",{alert_id:100,fire_id:77,target});
+    assert.equal(JSON.parse(heldFill.content[0].text).reason,"order_fill_alert_required");
+    assert.equal(locked,false);
     const result=await call("compare_strategy_settings",{original:captured,diagnostic:captured,allowed:[]});
     assert.equal(JSON.parse(result.content[0].text).status,"compatible");
     for(const args of [{action:"register"}, {action:"check",order_id:23}]) {

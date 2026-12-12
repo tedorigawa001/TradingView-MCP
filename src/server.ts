@@ -287,6 +287,7 @@ export interface ServerDeps {
   /** Test seam; production uses the process-wide file lock by default. */
   chartOperationLock?: Pick<ChartOperationLock, "acquire">;
   backtestSandboxPath?: string;
+  alertPairDirectory?: string;
 }
 
 const FIELD_SCHEMA = z.string().regex(/^[\w.|]{1,64}$/);
@@ -481,7 +482,7 @@ const SERVER_VERSION: string = (() => {
   }
 })();
 
-export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
+export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, alertPairDirectory, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
   const chartOperations = new SerialOperationQueue(chartOperationLock ?? new ChartOperationLock());
   const sandboxPath = backtestSandboxPath ?? (chartOperationLock ? undefined : `${resolveChartOperationLockPath()}.backtest-pending.json`);
   const backtestOperation = (operation: () => Promise<ToolResult>) => chartOperations.run(async () => {
@@ -8152,13 +8153,13 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       }),
   );
 
-  const pairDirectory = resolveChartOperationLockPath() + ".alert-pairs";
+  const pairDirectory = alertPairDirectory ?? resolveChartOperationLockPath() + ".alert-pairs";
   const readAudit = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
   server.registerTool("get_strategy_settings_snapshot", {
     description: "Capture settings and Properties for one fixed Pine strategy on a named pane, with a settings digest.",
     inputSchema: auditTarget, annotations: readAudit,
   }, async args => {
-    try { return jsonResult(pinAuditSnapshot((await tv.getAuditStudy(args)).snapshot)); } catch (e) { return errorResult(e); }
+    try { return jsonResult(await chartOperations.run(async () => pinAuditSnapshot((await tv.getAuditStudy(args)).snapshot))); } catch (e) { return errorResult(e); }
   });
   server.registerTool("compare_strategy_settings", {
     description: "Compare two captured fixed-version settings snapshots. Only explicitly allowed value transitions pass.",
@@ -8170,7 +8171,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     description: "Match one retained order-fill event to a unique tester exit fill and trade on the same fixed strategy. Report bar-time precision separately.",
     inputSchema: reconcileFillSchema, annotations: readAudit,
   }, async args => {
-    try { return jsonResult(await reconcileStrategyFill(tv, args)); } catch (e) { return errorResult(e); }
+    try { return jsonResult(await chartOperations.run(() => reconcileStrategyFill(tv, args))); } catch (e) { return errorResult(e); }
   });
   server.registerTool("create_strategy_alert_pair", {
     description: "Preview or explicitly create two log-only strategy alerts from an existing strategy alert snapshot with a server expiration. Use one stable pair UUID on retries.",
@@ -8179,7 +8180,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     try { return jsonResult(await chartOperations.run(() => createAuditPair(tv, pairDirectory, args))); } catch (e) { return errorResult(e); }
   });
   server.registerTool("manage_strategy_alert_pair", {
-    description: "Register two exact alert IDs, check deadlines, or confirm cleanup after expiry or a matched protective exit. Reads back the owned identities before stop/delete.",
+    description: "Register two exact alert IDs, check deadlines, stop acknowledged alerts from a partial creation (cancel_creation), or confirm cleanup after expiry or a matched protective exit. Reads back the owned identities before stop/delete.",
     inputSchema: pairSchema, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   }, async args => {
     try { return jsonResult(await chartOperations.run(() => manageAuditPair(tv, pairDirectory, args))); } catch (e) { return errorResult(e); }

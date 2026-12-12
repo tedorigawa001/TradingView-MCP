@@ -30,8 +30,9 @@ function fixture(rows, options = {}) {
             last_fire_time: rows[0]?.fire_time ?? null, ...options.metadata?.(++reads) }];
         } else {
           assert.equal(route, "/list_fires");
-          assert.equal(payload.limit, 50);
-          r = rows.filter(x => payload.before === undefined || x.fire_id < payload.before).slice(0, payload.limit);
+          assert.ok([1, 50].includes(payload.limit) || (payload.limit > 1 && payload.limit < 50));
+          r = rows.filter(x => payload.before === undefined || x.fire_id < payload.before).slice(0, options.pageCap ?? payload.limit);
+          if (options.overflow) r = Array(51).fill(rows[0]);
         }
         return new Response(JSON.stringify({ s: options.status ?? "ok", r }), {status: options.http ?? 200});
       },
@@ -77,7 +78,7 @@ test("cleared or expired checkpoint and a changing last fire hold the entire bat
   }
 });
 
-test("exclusive pagination finds an earlier cursor and stops after four pages on exhaustion", async () => {
+test("exclusive pagination finds an earlier cursor and probes the exclusive boundary on exhaustion", async () => {
   const rows = Array.from({length: 250}, (_, i) => fire(250-i,"fill"));
   const f = fixture(rows);
   const batch = await f.read({alert_id: alertId, fire_id: 199});
@@ -87,7 +88,7 @@ test("exclusive pagination finds an earlier cursor and stops after four pages on
   const r = await limited.read();
   assert.equal(r.reason,"scan_limit");
   assert.deepEqual(r.events,[]);
-  assert.equal(limited.requests.filter(x=>x.route==="/list_fires").length, 4);
+  assert.equal(limited.requests.filter(x=>x.route==="/list_fires").length, 5);
 });
 
 test("duplicate fires, foreign identities, unavailable history and wrong-alert cursors fail closed", async () => {
@@ -98,4 +99,20 @@ test("duplicate fires, foreign identities, unavailable history and wrong-alert c
   const f=fixture([]);
   await assert.rejects(f.read({alert_id: 5,fire_id: 1}),/another alert/);
   assert.equal(f.requests.length,0);
+});
+
+test("an empty continuation proves the end, including 200 rows and short nonterminal pages", async () => {
+  const rows = Array.from({length:200}, (_,i) => fire(200-i,"fill"));
+  assert.equal((await fixture(rows).read()).events.length, 200);
+  const f = fixture(rows.slice(0, 7), {pageCap: 2});
+  assert.deepEqual((await f.read()).events.map(e=>e.fire_id), [194,195,196,197,198,199,200]);
+  assert.equal((await fixture(rows, {pageCap: 2}).read()).reason, "scan_limit");
+  assert.equal((await fixture(rows, {overflow:true}).read()).reason, "page_size_exceeded");
+});
+test("out-of-order time and incorrect metadata ID cannot advance a cursor; long messages are bounded", async () => {
+  assert.equal((await fixture([fire(3,"new",t),fire(2,"old",later)]).read()).reason, "unstable_event_order");
+  await assert.rejects(fixture([], {metadata:()=>({alert_id:alertId+1})}).read(), /identity/);
+  const r=await fixture([fire(1,"x".repeat(4095)+"😀")]).read();
+  assert.equal(r.events[0].message_truncated,true);
+  assert.equal(r.events[0].message,"x".repeat(4095));
 });
