@@ -239,7 +239,7 @@ Review of `get_indicator_values` and `get_indicator_inputs`:
 - Compile failures include `compileOk`, line-specific `compileErrors`, and `revertHint`; source is read back and verified.
 - The `USER;` gate exists at Zod and TradingView layers.
 - `add_pine_to_chart` only adds. The later #16 tool handles confirmed removal of one verified owned study.
-- Orders, existing-alert modification, webhooks, watchlist writes, Pine-library deletion, and Replay buy/sell remain unavailable.
+- Orders, general alert editing, webhooks, watchlist writes, Pine-library deletion, and Replay buy/sell remain unavailable. The later strategy pair tools add scoped stop and delete permissions described below.
 
 ## Addendum: Backlog #12 (2026-07-09)
 
@@ -553,6 +553,7 @@ The response marks caller quotes and units unverified; `computed` is arithmetic 
 
 ## Handoff for Future Phases
 
-- Keep trading and Replay Trading APIs private. Alert exposure remains limited to #26's confirmed creation path; modification, restart, deletion, and webhooks remain unavailable.
+- Keep trading and Replay Trading APIs private. Alongside #26's confirmed analysis alerts, `create_strategy_alert_pair` can create two log-only alerts from a user-selected active template. Confirmed registration through `manage_strategy_alert_pair` authorizes scoped stop and deletion of both recorded IDs, including existing alerts created outside MCP. Cleanup requires a verified protective exit or expiry with both alerts inactive, plus history verification before deletion.
+- A lost creation response can trigger a stop of verified sibling IDs. Confirmed `cancel_creation` stops attributable IDs and preserves logs. Both paths exclude IDs registered to other pairs on the account. Unknown IDs require manual review. General alert editing, restart and webhooks remain unavailable.
 - External scanner response validation was completed in Phase 4 with Zod.
 - CI was introduced in #30. Update the Node matrix and `engines` at LTS/EOL transitions and periodically review pinned GitHub Actions SHAs as dependencies.

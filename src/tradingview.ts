@@ -4,6 +4,11 @@ import type { NativeBarSeriesContext } from "./nativeBarEvidence.js";
 import { SMA_TEN_STUDY_ID, type MovingAverageSnapshot } from "./movingAverageContext.js";
 
 export class AlertChangeNotSentError extends Error {}
+export class AlertCreateRejectedError extends Error {}
+const explicitCreateRefusals = [
+  "alerts_limit_exceeded", "alert_limit_exceeded", "too_many_alerts", "alerts_limit",
+  "alert_limit", "max_alerts_reached", "invalid_expiration", "invalid_condition"
+];
 
 export interface AlertEventCursor {
   alert_id: number;
@@ -2321,7 +2326,7 @@ export class TradingView {
   }
 
   async changeAuditAlerts(action: "create_alert" | "stop_alerts" | "delete_alerts", payload: Record<string, unknown>, account: number): Promise<number | null> {
-    const result = await this.cdp.evaluate<number | null | "session_changed_before_send">(`(async()=>{
+    const result = await this.cdp.evaluate<number | null | "session_changed_before_send" | { rejected: string }>(`(async()=>{
       const endpoint=new URL(${JSON.stringify("https://pricealerts.tradingview.com/" + action)});
       if (!globalThis.user?.username || globalThis.user.id!==${JSON.stringify(account)} || !globalThis.BUILD_TIME) return "session_changed_before_send";
       endpoint.searchParams.set("log_username",globalThis.user.username);
@@ -2329,13 +2334,27 @@ export class TradingView {
       const r=await fetch(endpoint,{method:"POST",credentials:"include",redirect:"error",signal:AbortSignal.timeout(8000),
         body:JSON.stringify({payload:${JSON.stringify(payload)}})});
       const response=await r.json();
-      if(!r.ok || response.s!=="ok") throw new Error("alert change unconfirmed; read back before retry");
+      // Only a specific refusal without a result can release a create claim.
+      // A server failure or an ambiguous error may follow a successful write.
+      const code=response?.err?.code;
+      if (${JSON.stringify(action)}==="create_alert" && (r.ok || [400,403,422,429].includes(r.status)) &&
+          ["error","err"].includes(response?.s) && response.r == null && response.alert_id == null &&
+          typeof code==="string" && ${JSON.stringify(explicitCreateRefusals)}.includes(code.toLowerCase())) {
+        return {rejected:code.toLowerCase()};
+      }
+      if(!r.ok || response?.s!=="ok" || response.err) throw new Error("alert change unconfirmed; read back before retry");
       if(${JSON.stringify(action)}!=="create_alert") return null;
       const id=Number(response.r?.alert_id);
       if(!Number.isSafeInteger(id) || id<=0) throw new Error("created alert ID unconfirmed; do not resend");
       return id;
     })()`);
     if (result === "session_changed_before_send") throw new AlertChangeNotSentError("alert session changed before send");
+    if (result && typeof result === "object") {
+      if (action === "create_alert" && explicitCreateRefusals.includes(result.rejected) && Object.keys(result).length === 1) {
+        throw new AlertCreateRejectedError("alert creation rejected: " + result.rejected);
+      }
+      throw new Error("alert change unconfirmed; read back before retry");
+    }
     return result;
   }
 

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AlertChangeNotSentError, type AuditAlert, type AuditStudy, type TradingView } from "./tradingview.js";
+import { AlertChangeNotSentError, AlertCreateRejectedError, type AuditAlert, type AuditStudy, type TradingView } from "./tradingview.js";
 import { canonicalDefinitionHash as digest } from "./canonicalDefinition.js";
 import { lstat, mkdir, readdir, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -465,6 +465,23 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
     return manageAuditPair(tv, dir, { action: "check", pair_id: pairId, confirm: false }, now);
   }
   if (await loadRecord(dir, pairId + ".cancelled")) return stopIssuedAlerts(tv, dir, pairId, account, args.confirm);
+  // Check both requests before reading back an earlier alert that recovery
+  // may already have stopped. Neither a preview nor a retry can resolve a lost ID.
+  const requests = [];
+  for (const mode of ["strategy", "alerts"]) {
+    const claimName = pairId + "." + mode;
+    const issuedName = claimName + ".issued";
+    const name = "MCP audit " + pairId + " " + mode;
+    const claim = await loadRecord(dir, claimName);
+    const issued = await loadRecord(dir, issuedName);
+    if (claim || issued) {
+      if (!intent || !claim || !issued || claim.hash !== intent.hash || issued.hash !== intent.hash ||
+          !id.safeParse(issued.id).success) {
+        return { ...held("creation_uncertain_do_not_resend"), unresolved: [name], next_action: "cancel_creation" };
+      }
+    }
+    requests.push({mode, name, claimName, issuedName, issued});
+  }
   if (Date.parse(expires) <= now || Date.parse(expires) > now + 30 * 86400000) throw new Error("expiration must be within the next 30 days");
   const candidate: AuditAlert | undefined = intent?.template ?? (await tv.getAuditAlerts([args.template_alert_id], true))[0];
   if (!candidate?.active) return held("active_strategy_template_required");
@@ -474,20 +491,20 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
   if (intent && intent.hash !== planHash) return held("pair_id_already_bound");
   if (await tv.getAuditAccount() !== account) return held("alert_account_changed");
   const occupied = await registeredAlertIds(dir, pairId, plan.account);
-  const names = ["strategy", "alerts"].map(mode => "MCP audit " + pairId + " " + mode);
+  if (requests.some(request => request.issued && occupied.has(request.issued.id))) {
+    return { ...held("alert_already_registered"), next_action: "cancel_creation" };
+  }
+  const names = requests.map(request => request.name);
   if (!args.confirm) return { status: "preview", names, expires, pair_id: pairId, template_alert_id: template.id, external_notifications: false };
   if (!intent) await saveOnce(dir, intentName, { hash: planHash, plan, template });
   const created: AuditAlert[] = [];
-  for (const [index, mode] of ["strategy", "alerts"].entries()) {
-    const name = names[index], claimName = pairId + "." + mode;
+  for (const request of requests) {
+    const {name, mode, claimName, issuedName} = request;
     const condition = { ...template.condition, strategy_mode: mode };
-    const message = index === 0 ? fillTemplate : "";
-    const claim = await loadRecord(dir, claimName);
-    const named = async () => (await tv.listAlerts()).filter(a => a.name === name);
-    const issuedName = claimName + ".issued";
-    let issued = await loadRecord(dir, issuedName);
-    if (!claim) {
-      if (issued || (await named()).length) return held("alert_name_collision");
+    const message = mode === "strategy" ? fillTemplate : "";
+    let issued = request.issued;
+    if (!issued) {
+      if ((await tv.listAlerts()).some(a => a.name === name)) return held("alert_name_collision");
       await saveOnce(dir, claimName, { hash: planHash });
       try {
         const alertId = await tv.changeAuditAlerts("create_alert", {
@@ -497,23 +514,30 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
         }, account);
         issued = { id: id.parse(alertId), hash: planHash };
       } catch (error) {
-        if (error instanceof AlertChangeNotSentError) {
-          // The browser positively confirmed that fetch was never called.
-          await unlink(join(dir, claimName));
-          await syncDirectoryEntry(dir);
+        if (error instanceof AlertChangeNotSentError || error instanceof AlertCreateRejectedError) {
+          try {
+            await unlink(join(dir, claimName));
+            await syncDirectoryEntry(dir);
+          } catch (releaseError) {
+            throw new Error(`${error}; claim release failed: ${releaseError}`, { cause: error });
+          }
           throw error;
         }
-        const recovery = await stopIssuedAlerts(tv, dir, pairId, account, true, "uncertain");
-        throw new Error(String(error) + "; partial creation recovery: " + JSON.stringify(recovery), { cause: error });
+        let detail: string;
+        try {
+          const recovery = await stopIssuedAlerts(tv, dir, pairId, account, true, "uncertain");
+          detail = JSON.stringify(recovery);
+        } catch (recoveryError) {
+          detail = "failed: " + String(recoveryError);
+        }
+        throw new Error(`${error}; partial creation recovery: ${detail}; use cancel_creation`, { cause: error });
       }
-      await saveOnce(dir, issuedName, issued);
+      try {
+        await saveOnce(dir, issuedName, issued);
+      } catch (error) {
+        throw new Error(`Could not confirm storage of ${mode} alert ID ${issued.id}: ${error}. Check TradingView before cancel_creation; do not resend.`, { cause: error });
+      }
     }
-    // An interrupted caller may have sent the request. Only an explicit
-    // cancellation may stop another known ID on the strength of this old claim.
-    if (!issued && claim?.hash === planHash) {
-      return { ...held("creation_uncertain_do_not_resend"), unresolved: [name] };
-    }
-    if (!issued || issued.hash !== planHash || (claim && claim.hash !== planHash)) return held("creation_uncertain_do_not_resend");
     if (occupied.has(issued.id)) return held("alert_already_registered");
     const [a] = await tv.getAuditAlerts([id.parse(issued.id)]);
     if (!a || a.name !== name || !a.active || !a.externalOff || a.symbol !== template.symbol || a.timeframe !== template.timeframe ||
@@ -529,17 +553,20 @@ async function stopIssuedAlerts(tv: AuditApi, dir: string, pairId: string, accou
   if (!intent?.plan || intent.plan.account !== digest(account) || intent.plan.pairId !== pairId ||
     digest(intent.plan) !== intent.hash) return held("creation_ownership_unconfirmed");
   const occupied = await registeredAlertIds(dir, pairId, intent.plan.account);
-  const ids: number[] = [], unresolved: string[] = [];
+  const ids: number[] = [], unresolved: string[] = [], protectedIds: number[] = [];
   for (const mode of ["strategy", "alerts"]) {
     const claim = await loadRecord(dir, pairId + "." + mode);
-    if (!claim) continue;
     const issued = await loadRecord(dir, pairId + "." + mode + ".issued");
+    if (!claim && !issued) continue;
     const name = "MCP audit " + pairId + " " + mode;
-    if (claim.hash !== intent.hash || issued?.hash !== intent.hash || !id.safeParse(issued.id).success) {
+    if (claim?.hash !== intent.hash || issued?.hash !== intent.hash || !id.safeParse(issued.id).success) {
       unresolved.push(name);
       continue;
     }
-    if (occupied.has(issued.id)) return held("alert_already_registered");
+    if (occupied.has(issued.id)) {
+      protectedIds.push(issued.id);
+      continue;
+    }
     const [a] = await tv.getAuditAlerts([issued.id], true).catch(() => []);
     if (!a || a.id !== issued.id || a.id === intent.plan.template.id || a.name !== name || a.mode !== mode) {
       unresolved.push(name);
@@ -547,14 +574,17 @@ async function stopIssuedAlerts(tv: AuditApi, dir: string, pairId: string, accou
     }
     if (a.active) ids.push(a.id);
   }
+  const details = { ids, unresolved, protected_ids: protectedIds };
   if (confirm) {
     if (recovery === "explicit" && !await loadRecord(dir, pairId + ".cancelled")) await saveOnce(dir, pairId + ".cancelled", { hash: intent.hash });
     if (ids.length) {
       await tv.changeAuditAlerts("stop_alerts", { alert_ids: ids }, account);
       const rows = await tv.getAuditAlerts(ids);
-      if (rows.length !== ids.length || rows.some(a => a.active)) return held("partial_stop_unconfirmed");
+      if (rows.length !== ids.length || ids.some(id => !rows.some(a => a.id === id && !a.active))) {
+        return { ...held("partial_stop_unconfirmed"), ...details };
+      }
     }
   }
-  if (confirm && unresolved.length) return { ...held("partial_creation_needs_review"), ids, unresolved };
-  return { status: confirm ? "creation_cancelled" : "cancel_preview", ids, unresolved };
+  if (confirm && (unresolved.length || protectedIds.length)) return { ...held("partial_creation_needs_review"), ...details };
+  return { status: confirm ? "creation_cancelled" : "cancel_preview", ...details };
 }

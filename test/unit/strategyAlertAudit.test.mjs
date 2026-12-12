@@ -403,6 +403,172 @@ test("a failed second create stops the issued first ID; uncertainty never adopts
   assert.equal(f.changes.length,2);
 });
 
+test("an unknown second result directs retries to cancellation before rechecking the stopped first ID", async t => {
+  const f = fixture(), dir = await directory(t), now = Date.parse(base);
+  const send = f.tv.changeAuditAlerts;
+  f.tv.changeAuditAlerts = async (action, payload, account) => {
+    if (payload.conditions?.[0].strategy_mode === "alerts") throw Error("response lost");
+    return send(action, payload, account);
+  };
+  await assert.rejects(createAuditPair(f.tv, dir, create, now), /response lost/);
+  assert.equal(f.alerts.get(102).active, false);
+  for (const confirm of [false, true]) {
+    const result = await createAuditPair(f.tv, dir, {...create, confirm}, now);
+    assert.equal(result.reason, "creation_uncertain_do_not_resend");
+    assert.equal(result.next_action, "cancel_creation");
+    assert.deepEqual(result.unresolved, ["MCP audit " + pair_id + " alerts"]);
+  }
+  assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "stop_alerts"]);
+});
+
+test("an explicit quota refusal releases only the rejected claim, and an ambiguous response never does", async t => {
+  const { TradingView } = await import("../../build/tradingview.js");
+  const { runInNewContext } = await import("node:vm");
+  const denial = {s:"error", err:{code:"alerts_limit_exceeded", message:"PRIVATE"}};
+  for (const [status, response, retryable] of [
+    [200, denial, true], [429, denial, true], [500, denial, false],
+    [200, {...denial, r:{alert_id:123}}, false], [200, {s:"error"}, false],
+    [200, {s:"error", err:{code:"internal_error"}}, false],
+    [200, {s:"ok", err:denial.err, r:{alert_id:123}}, false]
+  ]) {
+    const f = fixture(), dir = await directory(t), now = Date.parse(base), send = f.tv.changeAuditAlerts;
+    const adapter = new TradingView({evaluate: expr => runInNewContext(expr, {
+      URL, AbortSignal, BUILD_TIME:"test", user:{username:"test",id:700},
+      fetch:async () => new Response(JSON.stringify(response), {status})
+    })});
+    f.tv.changeAuditAlerts = (action, payload, account) => payload.conditions?.[0].strategy_mode === "alerts"
+      ? adapter.changeAuditAlerts(action, payload, account) : send(action, payload, account);
+    await assert.rejects(createAuditPair(f.tv, dir, create, now), error => {
+      assert.doesNotMatch(error.message, /PRIVATE/);
+      if (retryable) assert.match(error.message, /alerts_limit_exceeded/);
+      return true;
+    });
+    assert.equal(f.alerts.get(102).active, retryable);
+    assert.equal((await readdir(dir)).includes(pair_id + ".alerts"), !retryable);
+    f.tv.changeAuditAlerts = send;
+    const resumed = await createAuditPair(f.tv, dir, create, now);
+    assert.equal(resumed.status, retryable ? "registered" : "held");
+    assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", retryable ? "create_alert" : "stop_alerts"]);
+  }
+});
+
+async function issuedPairWithoutRegistration(t) {
+  const f = fixture(), dir = await directory(t);
+  await createAuditPair(f.tv, dir, create, Date.parse(base));
+  await unlink(join(dir, pair_id + ".json"));
+  f.changes.length = 0;
+  return {...f, dir};
+}
+
+const cancelCreation = {action:"cancel_creation", pair_id, confirm:true};
+
+test("cancellation verifies the original account, pair UUID and plan digest before any stop", async t => {
+  const { canonicalDefinitionHash } = await import("../../build/canonicalDefinition.js");
+  for (const fault of ["account", "pair", "digest"]) {
+    const f = await issuedPairWithoutRegistration(t);
+    const path = join(f.dir, pair_id + ".create");
+    const intent = JSON.parse(await readFile(path, "utf8"));
+    if (fault === "account") f.tv.getAuditAccount = async () => 701;
+    if (fault === "pair") {
+      intent.plan.pairId = otherPairId;
+      intent.hash = canonicalDefinitionHash(intent.plan);
+    }
+    if (fault === "digest") intent.plan.expires = base;
+    await writeFile(path, JSON.stringify(intent));
+    assert.equal((await manageAuditPair(f.tv, f.dir, cancelCreation)).reason, "creation_ownership_unconfirmed", fault);
+    assert.deepEqual(f.changes, []);
+    assert.ok(!(await readdir(f.dir)).includes(pair_id + ".cancelled"));
+  }
+});
+
+test("a missing claim or a mismatched claim or receipt hash prevents stopping that ID", async t => {
+  for (const suffix of ["missing", ".strategy", ".strategy.issued"]) {
+    const f = await issuedPairWithoutRegistration(t);
+    if (suffix === "missing") await unlink(join(f.dir, pair_id + ".strategy"));
+    else {
+      const path = join(f.dir, pair_id + suffix);
+      const record = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({...record, hash:"0".repeat(64)}));
+    }
+    const result = await manageAuditPair(f.tv, f.dir, cancelCreation);
+    assert.equal(result.reason, "partial_creation_needs_review", suffix);
+    assert.deepEqual(result.unresolved, ["MCP audit " + pair_id + " strategy"]);
+    assert.deepEqual(f.changes, [["stop_alerts", {alert_ids:[103]}]]);
+  }
+});
+
+test("cancel checks each issued ID independently and protects either registered sibling", async t => {
+  for (const protectedId of [102, 103]) {
+    const f = await issuedPairWithoutRegistration(t);
+    const other = {...register, pair_id:otherPairId};
+    if (protectedId === 102) other.order_id = protectedId;
+    else other.calls_id = protectedId;
+    assert.equal((await manageAuditPair(f.tv, f.dir, other)).status, "registered");
+    const remaining = protectedId === 102 ? 103 : 102;
+    const preview = await manageAuditPair(f.tv, f.dir, {...cancelCreation, confirm:false});
+    assert.deepEqual(preview.ids, [remaining]);
+    assert.deepEqual(preview.protected_ids, [protectedId]);
+    assert.deepEqual(f.changes, []);
+    const result = await manageAuditPair(f.tv, f.dir, cancelCreation);
+    assert.equal(result.status, "held");
+    assert.deepEqual(result.protected_ids, [protectedId]);
+    assert.deepEqual(f.changes, [["stop_alerts", {alert_ids:[remaining]}]]);
+    assert.ok(f.alerts.get(protectedId).active);
+    await manageAuditPair(f.tv, f.dir, cancelCreation);
+    assert.equal(f.changes.length, 1);
+  }
+});
+
+for (const mismatch of ["missing", "wrong_id", "template", "wrong_name", "wrong_mode"]) {
+  test("partial stop rejects identity mismatch: " + mismatch, async t => {
+    const f = await issuedPairWithoutRegistration(t);
+    const read = f.tv.getAuditAlerts;
+    const row = f.alerts.get(102);
+    if (mismatch === "template") {
+      const path = join(f.dir, pair_id + ".strategy.issued");
+      const issued = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({...issued, id:100}));
+      f.alerts.set(100, {...row, id:100});
+    }
+    f.tv.getAuditAlerts = async (ids, ...rest) => {
+      if (ids.length === 1 && ids[0] === 102) {
+        if (mismatch === "missing") return [];
+        if (mismatch === "wrong_id") return [{...row, id:99}];
+        if (mismatch === "wrong_name") return [{...row, name:"edited"}];
+        if (mismatch === "wrong_mode") return [{...row, mode:"alerts"}];
+      }
+      return read(ids, ...rest);
+    };
+    const result = await manageAuditPair(f.tv, f.dir, cancelCreation);
+    assert.equal(result.reason, "partial_creation_needs_review");
+    assert.deepEqual(result.unresolved, ["MCP audit " + pair_id + " strategy"]);
+    assert.deepEqual(f.changes, [["stop_alerts", {alert_ids:[103]}]]);
+    assert.ok(f.alerts.get(100).active && f.alerts.get(102).active);
+  });
+}
+
+test("create errors retain the original failure when stopping the first alert also fails", async t => {
+  const f = fixture(), dir = await directory(t), send = f.tv.changeAuditAlerts;
+  f.tv.changeAuditAlerts = async (action, payload, account) => {
+    if (action === "stop_alerts") throw Error("stop failed");
+    if (payload.conditions?.[0].strategy_mode === "alerts") throw Error("create failed");
+    return send(action, payload, account);
+  };
+  await assert.rejects(createAuditPair(f.tv, dir, create, Date.parse(base)), /create failed.*stop failed/);
+});
+
+test("failure to persist an acknowledged ID exposes its number and prevents resend", async t => {
+  const f = fixture(), dir = await directory(t), send = f.tv.changeAuditAlerts;
+  f.tv.changeAuditAlerts = async (...args) => {
+    const result = await send(...args);
+    await writeFile(join(dir, pair_id + ".strategy.issued"), "{}", {mode:0o600});
+    return result;
+  };
+  await assert.rejects(createAuditPair(f.tv, dir, create, Date.parse(base)), /102.*already exists/);
+  assert.equal((await createAuditPair(f.tv, dir, create, Date.parse(base))).status, "held");
+  assert.equal(f.changes.length, 1);
+});
+
 test("restore from a pinned intent with the template removed; registered pair status survives its expiry", async t=>{
   const f=fixture(), dir=await directory(t);
   await createAuditPair(f.tv,dir,create,Date.parse(base));
