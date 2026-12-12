@@ -367,6 +367,96 @@ test("pre-send failures and delayed issued-ID readback resume without stops or d
   }
 });
 
+test("second request reports the first active ID and next action on holds and exceptions", async t => {
+  for (const fault of ["list", "collision", "read", "mismatch"]) {
+    const f=fixture(), dir=await directory(t), list=f.tv.listAlerts, read=f.tv.getAuditAlerts;
+    f.tv.listAlerts=async()=>{
+      if(f.alerts.has(102) && fault==="list") throw Error("list unavailable");
+      if(f.alerts.has(102) && fault==="collision") return [{name:"MCP audit "+pair_id+" alerts"}];
+      return list();
+    };
+    f.tv.getAuditAlerts=async(ids,...rest)=>{
+      if(ids[0]===103 && fault==="read") throw Error("read unavailable");
+      if(ids[0]===103 && fault==="mismatch") return [{...f.alerts.get(103),message:"different"}];
+      return read(ids,...rest);
+    };
+    const result=createAuditPair(f.tv,dir,create,Date.parse(base));
+    if(fault==="list" || fault==="read") {
+      await assert.rejects(result, e=>{
+        assert.match(e.message,/mode=alerts.*102.*active.*unavailable.*cancel_creation/);
+        return true;
+      });
+    } else {
+      const held=await result;
+      assert.equal(held.reason,fault==="collision"?"alert_name_collision":"created_alert_readback_mismatch");
+      assert.equal(held.mode,"alerts");
+      assert.equal(held.previous_alert_id,102);
+      assert.equal(held.previous_active_at_readback,true);
+      assert.equal(held.next_action,"cancel_creation");
+    }
+    assert.ok(f.alerts.get(102).active);
+    assert.equal(f.changes.length,fault==="list" || fault==="collision"?1:2);
+  }
+});
+
+test("only a confirmed CDP connection failure before dispatch permits retry", async t => {
+  const {TradingView}=await import("../../build/tradingview.js");
+  const {CdpClient, TradingViewNotAvailableError}=await import("../../build/cdp.js");
+  for (const before of [true,false]) {
+    const f=fixture(), dir=await directory(t), send=f.tv.changeAuditAlerts;
+    const cdp=new CdpClient(), offline=new TradingViewNotAvailableError("offline");
+    let sent=0;
+    cdp.ensureConnected=async()=>{
+      if(before) throw offline;
+      const pending=new Map();
+      return {pending, ws:{send(){ sent++; [...pending.values()][0].reject(new Error(offline.message)); }}};
+    };
+    const adapter=new TradingView(cdp);
+    f.tv.changeAuditAlerts=(action,payload,account)=>payload.conditions?.[0].strategy_mode==="alerts"
+      ? adapter.changeAuditAlerts(action,payload,account) : send(action,payload,account);
+    await assert.rejects(createAuditPair(f.tv,dir,create,Date.parse(base)), /offline/);
+    assert.equal(sent,before?0:1);
+    assert.equal(f.alerts.get(102).active,before);
+    assert.equal((await readdir(dir)).includes(pair_id+".alerts"),!before);
+    f.tv.changeAuditAlerts=send;
+    assert.equal((await createAuditPair(f.tv,dir,create,Date.parse(base))).status,before?"registered":"held");
+  }
+});
+
+test("a removed unsent claim permits retry when directory sync fails", {skip:process.platform==="win32"}, async t=>{
+  const {default:fs}=await import("node:fs/promises");
+  const {syncBuiltinESMExports}=await import("node:module");
+  const {AlertChangeNotSentError}=await import("../../build/tradingview.js");
+  const f=fixture(), dir=await directory(t), send=f.tv.changeAuditAlerts, open=fs.open;
+  let releasing=false;
+  f.tv.changeAuditAlerts=async(action,payload,account)=>{
+    if(payload.conditions?.[0].strategy_mode==="alerts") {
+      releasing=true;
+      throw new AlertChangeNotSentError("session changed");
+    }
+    return send(action,payload,account);
+  };
+  const mock=t.mock.method(fs,"open",async(path,...args)=>{
+    if(releasing && path===dir) throw Error("sync failed");
+    return open(path,...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(createAuditPair(f.tv,dir,create,Date.parse(base)),e=>{
+      assert.match(e.message,/102.*session changed.*sync failed.*retry/);
+      assert.doesNotMatch(e.message,/do not resend/i);
+      return true;
+    });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(!(await readdir(dir)).includes(pair_id+".alerts"));
+  f.tv.changeAuditAlerts=send;
+  assert.equal((await createAuditPair(f.tv,dir,create,Date.parse(base))).status,"registered");
+  assert.deepEqual(f.changes.map(([action])=>action),["create_alert","create_alert"]);
+});
+
 test("the browser's pre-send refusal releases only the unsent claim", async t => {
   const { TradingView, AlertChangeNotSentError } = await import("../../build/tradingview.js");
   const { runInNewContext } = await import("node:vm");
@@ -590,6 +680,17 @@ test("read failures are retryable separately from identity mismatches, including
   }
 });
 
+test("unconfirmed stop lists requested IDs separately from read failures", async t=>{
+  const f=await issuedPairWithoutRegistration(t);
+  f.tv.changeAuditAlerts=async()=>null;
+  const result=await manageAuditPair(f.tv,f.dir,cancelCreation);
+  assert.equal(result.reason,"partial_stop_unconfirmed");
+  assert.deepEqual(result.ids,[102,103]);
+  assert.deepEqual(result.read_failed_ids,[]);
+  assert.equal(result.stopped_ids,undefined);
+  assert.equal(result.next_action,"cancel_creation");
+});
+
 test("a newly returned ID already registered to another pair is protected before the next create", async t => {
   const f = fixture(), dir = await directory(t);
   await manageAuditPair(f.tv, dir, {...register, pair_id:otherPairId});
@@ -767,14 +868,89 @@ test("separate Pine IDs need a named binding; incompatible or unrelated tester s
   assert.equal((await reconcileStrategyFill(f.tv,{...reconcile,comparison:pinned})).reason,"version_comparison_unconfirmed");
 });
 
-test("serialized page readers project strategy alert delivery, hidden inputs, roles and exit direction", async()=>{
-  const {TradingView}=await import("../../build/tradingview.js");
-  const {runInNewContext}=await import("node:vm");
+function rawAuditRow() {
   const series={type:"study",pine_id:target.pine_id,pine_version:"1.0",inputs:{text:"hidden",pineId:target.pine_id,pineVersion:"1.0",in_1:100000,in_5:true}};
   const condition={type:"strategy",strategy_mode:"strategy",resolution:"1W",series:[series]};
   const raw={condition,conditions:[condition],alert_id:100,symbol:'={"symbol":"FX_IDC:AUDUSD"}',name:"test",resolution:"1W",
     active:true,create_time:base,expiration:expires,last_error:null,last_fire_time:null,message:"msg",
     email:false,sms_over_email:false,mobile_push:false,popup:false,web_hook:null,sound_file:""};
+  return raw;
+}
+
+test("adapter classifies invalid IDs and Pine bindings as manual review before and after stop", async t => {
+  const {TradingView}=await import("../../build/tradingview.js");
+  const {runInNewContext}=await import("node:vm");
+  for (const stage of ["before", "after"]) {
+    for (const failure of ["unexpected alert identity", "alert Pine binding differs"]) {
+      const f=await issuedPairWithoutRegistration(t);
+      const adapter=new TradingView({evaluate:async expr=>structuredClone(await runInNewContext(expr,{
+        AbortSignal, fetch:async (_url, init)=>{
+          const ids=JSON.parse(init.body).payload.alert_ids;
+          const rows=ids.map(id=>{
+            const row=rawAuditRow(), current=f.alerts.get(id);
+            Object.assign(row,{alert_id:id,name:current.name,active:current.active});
+            row.condition.strategy_mode=current.mode;
+            if (id===102 && stage===(current.active?"before":"after")) {
+              if (failure==="unexpected alert identity") row.alert_id=999;
+              else row.condition.series[0].inputs.pineId="WRONG";
+            }
+            return row;
+          });
+          return new Response(JSON.stringify({s:"ok",r:rows}));
+        }
+      }))});
+      f.tv.getAuditAlerts=adapter.getAuditAlerts.bind(adapter);
+      const result=await manageAuditPair(f.tv,f.dir,cancelCreation);
+      assert.equal(result.status,"held");
+      assert.equal(result.next_action,"manual_review");
+      assert.deepEqual(result.read_failed_ids,[]);
+      assert.equal(result.identity_errors[0].reason,failure);
+      assert.deepEqual(result.identity_errors[0].ids,stage==="before"?[102]:[102,103]);
+      assert.deepEqual(f.changes,[["stop_alerts",{alert_ids:stage==="before"?[103]:[102,103]}]]);
+      if (stage==="after") assert.equal(result.stopped_ids,undefined);
+    }
+  }
+});
+
+test("adapter metadata transport failures keep the affected ID retryable", async t=>{
+  const {TradingView}=await import("../../build/tradingview.js");
+  const {runInNewContext}=await import("node:vm");
+  for (const response of [
+    ()=>new Response("PRIVATE RESPONSE",{status:503}),
+    ()=>({ok:true, json:async()=>{throw new TypeError("stream interrupted");}})
+  ]) {
+    const f=await issuedPairWithoutRegistration(t), read=f.tv.getAuditAlerts;
+    const tv=new TradingView({evaluate:expr=>runInNewContext(expr,{AbortSignal,fetch:async()=>response()})});
+    f.tv.getAuditAlerts=async(ids,eligible)=>ids.includes(102)?tv.getAuditAlerts(ids,eligible):read(ids,eligible);
+    const result=await manageAuditPair(f.tv,f.dir,cancelCreation);
+    assert.equal(result.reason,"partial_creation_read_failed");
+    assert.deepEqual(result.read_failed_ids,[102]);
+    assert.deepEqual(result.identity_errors,[]);
+    assert.deepEqual(result.stopped_ids,[103]);
+    assert.equal(result.next_action,"cancel_creation");
+    assert.doesNotMatch(JSON.stringify(result),/PRIVATE/);
+  }
+});
+
+test("invalid JSON in alert reads never exposes the response body", async()=>{
+  const {TradingView}=await import("../../build/tradingview.js");
+  const {runInNewContext}=await import("node:vm");
+  const tv=new TradingView({evaluate:expr=>runInNewContext(expr,{
+    AbortSignal,fetch:async()=>new Response("PRIVATE RESPONSE")
+  })});
+  for (const read of [()=>tv.getAuditAlerts([100]),()=>tv.listAlerts()]) {
+    await assert.rejects(read(), e=>{
+      assert.doesNotMatch(e.message,/PRIVATE/);
+      assert.match(e.message,/unavailable|invalid/i);
+      return true;
+    });
+  }
+});
+
+test("serialized page readers project strategy alert delivery, hidden inputs, roles and exit direction", async()=>{
+  const {TradingView}=await import("../../build/tradingview.js");
+  const {runInNewContext}=await import("node:vm");
+  const raw=rawAuditRow(), condition=raw.condition;
   let result={s:"ok",r:[raw]};
   const orders=[{e:true},{e:false,id:"L",c:"stop",b:false,q:1000,p:0.65,tp:"STOP"},{e:false,id:"S",c:"limit",b:true,q:1000,p:0.66,tp:"LIMIT"}];
   const trades=orders.slice(1).map(o=>({q:o.q,x:{tp:o.b?"sx":"lx",tm:Date.parse(bar),p:o.p,c:o.c}}));

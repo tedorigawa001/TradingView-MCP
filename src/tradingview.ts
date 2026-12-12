@@ -4,6 +4,7 @@ import type { NativeBarSeriesContext } from "./nativeBarEvidence.js";
 import { SMA_TEN_STUDY_ID, type MovingAverageSnapshot } from "./movingAverageContext.js";
 
 export class AlertChangeNotSentError extends Error {}
+export class InvalidAuditAlertError extends Error {}
 
 export interface AlertEventCursor {
   alert_id: number;
@@ -2303,13 +2304,24 @@ export class TradingView {
     return this.cdp.evaluate(`(${readAuditStudy.toString()})(${JSON.stringify(target)},${includeFills})`);
   }
 
-  getAuditAlerts(ids: number[], eligibleOnly = false): Promise<AuditAlert[]> {
-    return this.cdp.evaluate(`(async()=>{const ids=${JSON.stringify(ids)};
+  async getAuditAlerts(ids: number[], eligibleOnly = false): Promise<AuditAlert[]> {
+    // CDP serializes thrown page errors to text. Return validation failures as
+    // data so an invalid row cannot be mistaken for a transport interruption.
+    const result = await this.cdp.evaluate<AuditAlert[] | { invalid: string }>(`(async()=>{const ids=${JSON.stringify(ids)};
       const rows=await (${readAuditAlertRows.toString()})(ids);
-      if(rows.some(r=>!ids.includes(Number(r.alert_id))) || new Set(rows.map(r=>Number(r.alert_id))).size!==rows.length) throw new Error("unexpected alert identity");
-      const eligible = ${eligibleOnly} ? rows.filter(r => r.condition?.type === "strategy" && typeof r.name === "string" && Number.isFinite(Date.parse(r.expiration))) : rows;
-      return eligible.map(${projectAuditAlert.toString()});
+      if(!rows) return {invalid:"invalid alert metadata response"};
+      try {
+        if(rows.some(r=>!r || !ids.includes(Number(r.alert_id))) || new Set(rows.map(r=>Number(r.alert_id))).size!==rows.length)
+          return {invalid:"unexpected alert identity"};
+        const eligible = ${eligibleOnly} ? rows.filter(r => r.condition?.type === "strategy" && typeof r.name === "string" && Number.isFinite(Date.parse(r.expiration))) : rows;
+        return eligible.map(${projectAuditAlert.toString()});
+      } catch (error) {
+        const known = ["strategy alert binding unavailable", "alert metadata incomplete", "alert fire metadata unavailable", "alert Pine binding differs"];
+        return {invalid:known.includes(error?.message) ? error.message : "invalid alert metadata"};
+      }
     })()`);
+    if (!Array.isArray(result)) throw new InvalidAuditAlertError(result?.invalid ?? "invalid alert metadata");
+    return result;
   }
 
   getAuditAccount(): Promise<number> {
@@ -2361,8 +2373,8 @@ export class TradingView {
         if (!res.ok) {
           throw new Error("alerts API returned HTTP " + res.status + " — is the app logged in?");
         }
-        const json = await res.json();
-        if (json.s !== "ok" || !Array.isArray(json.r)) throw new Error("alert list unavailable");
+        const json = await res.json().catch(() => null);
+        if (json?.s !== "ok" || !Array.isArray(json.r)) throw new Error("alert list unavailable");
         const list = json.r;
         // symbol may be a plain ticker or an expression like ={"symbol":"OANDA:USDJPY",...}
         const parseSymbol = (s) => {
@@ -4830,8 +4842,13 @@ async function readAuditAlertRows(ids: number[]) {
     signal: AbortSignal.timeout(8000), body: JSON.stringify({ payload: { alert_ids: ids } }),
   });
   if (!res.ok) throw new Error("alert metadata HTTP " + res.status);
-  const json = await res.json();
-  if (json.s !== "ok" || !Array.isArray(json.r)) throw new Error("alert metadata unavailable");
+  const json = await res.json().catch((error: unknown) => {
+    // A parse error may contain body fragments. An interrupted body read is retryable.
+    if ((error as Error)?.name === "SyntaxError") return null;
+    throw new Error("alert metadata transfer failed");
+  });
+  if (!json || typeof json.s !== "string" || (json.s === "ok" && !Array.isArray(json.r))) return null;
+  if (json.s !== "ok") throw new Error("alert metadata unavailable");
   return json.r as Record<string, any>[];
 }
 
