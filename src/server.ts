@@ -8174,8 +8174,8 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     try { return jsonResult(await chartOperations.run(() => reconcileStrategyFill(tv, args))); } catch (e) { return errorResult(e); }
   });
   server.registerTool("create_strategy_alert_pair", {
-    description: "Preview or explicitly create two log-only strategy alerts from an existing strategy alert snapshot with a server expiration. Use one stable pair UUID on retries.",
-    inputSchema: createPairSchema, annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    description: "Preview or explicitly create two log-only strategy alerts from an existing strategy alert snapshot with a server expiration. Keep the same UUID for safe retries. Recovery can stop verified alerts after an uncertain send or cancellation.",
+    inputSchema: createPairSchema, annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   }, async args => {
     try { return jsonResult(await chartOperations.run(() => createAuditPair(tv, pairDirectory, args))); } catch (e) { return errorResult(e); }
   });

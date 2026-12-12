@@ -319,7 +319,8 @@ test("partial creation cannot stop alerts registered under another UUID", async 
       ? await manageAuditPair(f.tv, dir, {action, pair_id, confirm:true})
       : await createAuditPair(f.tv, dir, create, now);
     assert.deepEqual(f.changes, [], action);
-    assert.equal(result.status, "held");
+    assert.equal(result.status, action === "resume" ? "held" : "creation_cancelled");
+    if (action !== "resume") assert.deepEqual(result.protected_ids, [pair.order.id, pair.calls.id]);
     assert.ok(f.alerts.get(pair.order.id).active && f.alerts.get(pair.calls.id).active);
   }
 });
@@ -376,7 +377,11 @@ test("the browser's pre-send refusal releases only the unsent claim", async t =>
   })});
   f.tv.changeAuditAlerts = (action, payload, account) => payload.conditions?.[0].strategy_mode === "alerts"
     ? switched.changeAuditAlerts(action, payload, account) : send(action, payload, account);
-  await assert.rejects(createAuditPair(f.tv, dir, create, now), AlertChangeNotSentError);
+  await assert.rejects(createAuditPair(f.tv, dir, create, now), error => {
+    assert.ok(error instanceof AlertChangeNotSentError);
+    assert.match(error.message, /mode=alerts.*102.*active.*retry.*cancel_creation/);
+    return true;
+  });
   assert.equal(requests, 0);
   assert.deepEqual(f.changes.map(([action]) => action), ["create_alert"]);
   const files = await readdir(dir);
@@ -385,6 +390,49 @@ test("the browser's pre-send refusal releases only the unsent claim", async t =>
   f.tv.changeAuditAlerts = send;
   assert.equal((await createAuditPair(f.tv, dir, create, now)).status, "registered");
   assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "create_alert"]);
+});
+
+test("claim release failure after a proven pre-send failure preserves both causes and blocks replay", async t => {
+  const { default: fs } = await import("node:fs/promises");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { AlertChangeNotSentError } = await import("../../build/tradingview.js");
+  const f = fixture(), dir = await directory(t), now = Date.parse(base);
+  const send = f.tv.changeAuditAlerts;
+  f.tv.changeAuditAlerts = async (action, payload, account) => {
+    if (payload.conditions?.[0].strategy_mode === "alerts") throw new AlertChangeNotSentError("session changed");
+    return send(action, payload, account);
+  };
+  const originalUnlink = fs.unlink;
+  const mock = t.mock.method(fs, "unlink", async path => {
+    if (path === join(dir, pair_id + ".alerts")) throw Error("release unavailable");
+    return originalUnlink(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(createAuditPair(f.tv, dir, create, now), /mode=alerts.*102.*session changed.*release unavailable.*cancel_creation/);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok(f.alerts.get(102).active);
+  f.tv.changeAuditAlerts = send;
+  assert.equal((await createAuditPair(f.tv, dir, create, now)).reason, "creation_uncertain_do_not_resend");
+  assert.equal((await manageAuditPair(f.tv, dir, cancelCreation)).reason, "partial_creation_needs_review");
+  assert.deepEqual(f.changes.map(([action]) => action), ["create_alert","stop_alerts"]);
+});
+
+test("a malformed response cannot expose the body in the creation error", async () => {
+  const { TradingView } = await import("../../build/tradingview.js");
+  const { runInNewContext } = await import("node:vm");
+  const adapter = new TradingView({evaluate: expr => runInNewContext(expr, {
+    URL, AbortSignal, BUILD_TIME:"test", user:{username:"test",id:700},
+    fetch:async () => new Response("PRIVATE RESPONSE", {status:502})
+  })});
+  await assert.rejects(adapter.changeAuditAlerts("create_alert", {}, 700), error => {
+    assert.doesNotMatch(error.message, /PRIVATE/);
+    assert.match(error.message, /unconfirmed.*502/);
+    return true;
+  });
 });
 
 test("a failed second create stops the issued first ID; uncertainty never adopts a replacement", async t=>{
@@ -421,34 +469,38 @@ test("an unknown second result directs retries to cancellation before rechecking
   assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "stop_alerts"]);
 });
 
-test("an explicit quota refusal releases only the rejected claim, and an ambiguous response never does", async t => {
+test("unverified refusal codes never release a claim, even without a result ID", async t => {
   const { TradingView } = await import("../../build/tradingview.js");
   const { runInNewContext } = await import("node:vm");
   const denial = {s:"error", err:{code:"alerts_limit_exceeded", message:"PRIVATE"}};
-  for (const [status, response, retryable] of [
-    [200, denial, true], [429, denial, true], [500, denial, false],
-    [200, {...denial, r:{alert_id:123}}, false], [200, {s:"error"}, false],
-    [200, {s:"error", err:{code:"internal_error"}}, false],
-    [200, {s:"ok", err:denial.err, r:{alert_id:123}}, false]
+  for (const [status, response] of [
+    [200, denial], [429, denial], [500, denial],
+    [400, {s:"err", err:{code:"invalid_condition"}}],
+    [200, {s:"error", err:{code:"invalid_expiration"}}],
+    [200, {...denial, r:{alert_id:123}}], [200, {s:"error"}],
+    [200, {s:"error", err:{code:"internal_error"}}],
+    [200, {s:"ok", err:denial.err, r:{alert_id:123}}]
   ]) {
     const f = fixture(), dir = await directory(t), now = Date.parse(base), send = f.tv.changeAuditAlerts;
+    let sends = 0;
     const adapter = new TradingView({evaluate: expr => runInNewContext(expr, {
       URL, AbortSignal, BUILD_TIME:"test", user:{username:"test",id:700},
-      fetch:async () => new Response(JSON.stringify(response), {status})
+      fetch:async () => { sends++; return new Response(JSON.stringify(response), {status}); }
     })});
     f.tv.changeAuditAlerts = (action, payload, account) => payload.conditions?.[0].strategy_mode === "alerts"
       ? adapter.changeAuditAlerts(action, payload, account) : send(action, payload, account);
     await assert.rejects(createAuditPair(f.tv, dir, create, now), error => {
       assert.doesNotMatch(error.message, /PRIVATE/);
-      if (retryable) assert.match(error.message, /alerts_limit_exceeded/);
+      assert.match(error.message, /mode=alerts.*102.*"stopped_ids":\[102\].*cancel_creation/);
       return true;
     });
-    assert.equal(f.alerts.get(102).active, retryable);
-    assert.equal((await readdir(dir)).includes(pair_id + ".alerts"), !retryable);
-    f.tv.changeAuditAlerts = send;
+    assert.equal(f.alerts.get(102).active, false);
+    assert.ok((await readdir(dir)).includes(pair_id + ".alerts"));
     const resumed = await createAuditPair(f.tv, dir, create, now);
-    assert.equal(resumed.status, retryable ? "registered" : "held");
-    assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", retryable ? "create_alert" : "stop_alerts"]);
+    assert.equal(resumed.reason, "creation_uncertain_do_not_resend");
+    assert.equal(resumed.next_action, "cancel_creation");
+    assert.equal(sends, 1);
+    assert.deepEqual(f.changes.map(([action]) => action), ["create_alert", "stop_alerts"]);
   }
 });
 
@@ -497,6 +549,59 @@ test("a missing claim or a mismatched claim or receipt hash prevents stopping th
   }
 });
 
+test("missing or legacy creation plans require manual review without stop or resend", async t => {
+  for (const missing of [true, false]) {
+    const f = await issuedPairWithoutRegistration(t);
+    const path = join(f.dir, pair_id + ".create");
+    if (missing) await unlink(path);
+    else {
+      const {hash} = JSON.parse(await readFile(path, "utf8"));
+      await writeFile(path, JSON.stringify({hash}));
+    }
+    for (const result of [await createAuditPair(f.tv, f.dir, create, Date.parse(base)),
+      await manageAuditPair(f.tv, f.dir, cancelCreation)]) {
+      assert.equal(result.reason, "creation_ownership_unconfirmed");
+      assert.equal(result.next_action, "manual_review");
+    }
+    assert.deepEqual(f.changes, []);
+    assert.ok(!(await readdir(f.dir)).includes(pair_id + ".cancelled"));
+  }
+});
+
+test("read failures are retryable separately from identity mismatches, including after stop", async t => {
+  for (const stage of ["identity", "readback"]) {
+    const f = await issuedPairWithoutRegistration(t);
+    const read = f.tv.getAuditAlerts;
+    f.tv.getAuditAlerts = async (ids, eligible) => {
+      if (ids.includes(102) && (stage === "identity" ? eligible : !eligible)) throw Error("temporarily unavailable");
+      return read(ids, eligible);
+    };
+    const result = await manageAuditPair(f.tv, f.dir, cancelCreation);
+    assert.equal(result.status, "held");
+    assert.equal(result.reason, stage === "identity" ? "partial_creation_read_failed" : "partial_stop_unconfirmed");
+    assert.deepEqual(result.read_failed_ids, stage === "identity" ? [102] : [102, 103]);
+    assert.deepEqual(result.unresolved, []);
+    assert.equal(result.next_action, "cancel_creation");
+    assert.equal(f.alerts.get(102).active, stage === "identity");
+    assert.equal(f.alerts.get(103).active, false);
+    f.tv.getAuditAlerts = read;
+    assert.equal((await manageAuditPair(f.tv, f.dir, cancelCreation)).status, "creation_cancelled");
+    assert.deepEqual(f.changes.flatMap(([,payload]) => payload.alert_ids).sort(), [102,103]);
+  }
+});
+
+test("a newly returned ID already registered to another pair is protected before the next create", async t => {
+  const f = fixture(), dir = await directory(t);
+  await manageAuditPair(f.tv, dir, {...register, pair_id:otherPairId});
+  let sends = 0;
+  f.tv.changeAuditAlerts = async () => { sends++; return 101; };
+  const result = await createAuditPair(f.tv, dir, create, Date.parse(base));
+  assert.equal(result.reason, "alert_already_registered");
+  assert.equal(result.next_action, "cancel_creation");
+  assert.deepEqual((await manageAuditPair(f.tv, dir, cancelCreation)).protected_ids, [101]);
+  assert.equal(sends, 1);
+});
+
 test("cancel checks each issued ID independently and protects either registered sibling", async t => {
   for (const protectedId of [102, 103]) {
     const f = await issuedPairWithoutRegistration(t);
@@ -510,7 +615,7 @@ test("cancel checks each issued ID independently and protects either registered 
     assert.deepEqual(preview.protected_ids, [protectedId]);
     assert.deepEqual(f.changes, []);
     const result = await manageAuditPair(f.tv, f.dir, cancelCreation);
-    assert.equal(result.status, "held");
+    assert.equal(result.status, "creation_cancelled");
     assert.deepEqual(result.protected_ids, [protectedId]);
     assert.deepEqual(f.changes, [["stop_alerts", {alert_ids:[remaining]}]]);
     assert.ok(f.alerts.get(protectedId).active);
@@ -584,7 +689,7 @@ test("restore from a pinned intent with the template removed; registered pair st
 });
 
 test("each incorrect creation readback holds registration",async t=>{
-  for(const [field,value] of Object.entries({name:"different",message:"different",condition:{},expires:base,externalOff:false,timeframe:"1D",symbol:"OTHER",active:false})){
+  for(const [field,value] of Object.entries({id:99,name:"different",message:"different",condition:{},expires:base,externalOff:false,timeframe:"1D",symbol:"OTHER",active:false})){
     const f=fixture(),dir=await directory(t),read=f.tv.getAuditAlerts;
     f.tv.getAuditAlerts=async(ids,...rest)=>(await read(ids,...rest)).map(a=>a.id===102?{...a,[field]:value}:a);
     assert.equal((await createAuditPair(f.tv,dir,create,Date.parse(base))).reason,"created_alert_readback_mismatch",field);

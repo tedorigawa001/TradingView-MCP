@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AlertChangeNotSentError, AlertCreateRejectedError, type AuditAlert, type AuditStudy, type TradingView } from "./tradingview.js";
+import { AlertChangeNotSentError, type AuditAlert, type AuditStudy, type TradingView } from "./tradingview.js";
 import { canonicalDefinitionHash as digest } from "./canonicalDefinition.js";
 import { lstat, mkdir, readdir, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -451,6 +451,10 @@ export async function manageAuditPair(tv: AuditApi, dir: string, input: z.infer<
   return { status: "closed", reason, ids: owned.map(o => o.id) };
 }
 
+function ownershipUnconfirmed() {
+  return { ...held("creation_ownership_unconfirmed"), next_action: "manual_review" };
+}
+
 export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<typeof createPairSchema>, now = Date.now()) {
   const pairId = await storedPairId(dir, args.pair_id);
   const expires = new Date(Math.floor(Date.parse(args.expires) / 1000) * 1000).toISOString();
@@ -458,7 +462,8 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
   const existing = await loadRecord(dir, pairId + ".json");
   const intentName = pairId + ".create";
   const intent = await loadRecord(dir, intentName);
-  if (intent?.plan && (intent.plan.account !== digest(account) || intent.plan.template.id !== args.template_alert_id ||
+  if (!existing && intent && !id.safeParse(intent.plan?.template?.id).success) return ownershipUnconfirmed();
+  if (intent?.plan && (intent.plan.account !== digest(account) || intent.plan.template?.id !== args.template_alert_id ||
       intent.plan.pairId !== pairId || intent.plan.expires !== expires || digest(intent.plan) !== intent.hash)) return held("pair_id_already_bound");
   if (existing) {
     if (!intent || receipt.parse(existing).account !== digest(account)) return held("pair_id_already_bound");
@@ -475,7 +480,8 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
     const claim = await loadRecord(dir, claimName);
     const issued = await loadRecord(dir, issuedName);
     if (claim || issued) {
-      if (!intent || !claim || !issued || claim.hash !== intent.hash || issued.hash !== intent.hash ||
+      if (!intent?.plan) return ownershipUnconfirmed();
+      if (!claim || !issued || claim.hash !== intent.hash || issued.hash !== intent.hash ||
           !id.safeParse(issued.id).success) {
         return { ...held("creation_uncertain_do_not_resend"), unresolved: [name], next_action: "cancel_creation" };
       }
@@ -502,6 +508,8 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
     const {name, mode, claimName, issuedName} = request;
     const condition = { ...template.condition, strategy_mode: mode };
     const message = mode === "strategy" ? fillTemplate : "";
+    const context = `pair=${pairId} mode=${mode}` +
+      (created.length ? `; previous alert ID ${created[0].id} active before this request` : "");
     let issued = request.issued;
     if (!issued) {
       if ((await tv.listAlerts()).some(a => a.name === name)) return held("alert_name_collision");
@@ -514,14 +522,15 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
         }, account);
         issued = { id: id.parse(alertId), hash: planHash };
       } catch (error) {
-        if (error instanceof AlertChangeNotSentError || error instanceof AlertCreateRejectedError) {
+        if (error instanceof AlertChangeNotSentError) {
           try {
             await unlink(join(dir, claimName));
             await syncDirectoryEntry(dir);
           } catch (releaseError) {
-            throw new Error(`${error}; claim release failed: ${releaseError}`, { cause: error });
+            throw new Error(`${context}: ${error}; claim release failed: ${releaseError}. Do not resend. Review with cancel_creation.`, { cause: error });
           }
-          throw error;
+          throw new AlertChangeNotSentError(
+            `${context}: ${error.message}. Restore the original session to retry the same plan or use cancel_creation.`, { cause: error });
         }
         let detail: string;
         try {
@@ -530,17 +539,18 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
         } catch (recoveryError) {
           detail = "failed: " + String(recoveryError);
         }
-        throw new Error(`${error}; partial creation recovery: ${detail}; use cancel_creation`, { cause: error });
+        throw new Error(`${context}: ${error}; partial creation recovery: ${detail}; do not resend, use cancel_creation`, { cause: error });
       }
       try {
         await saveOnce(dir, issuedName, issued);
       } catch (error) {
-        throw new Error(`Could not confirm storage of ${mode} alert ID ${issued.id}: ${error}. Check TradingView before cancel_creation; do not resend.`, { cause: error });
+        throw new Error(`${context}: Could not confirm storage of ${mode} alert ID ${issued.id}: ${error}. Check TradingView before cancel_creation; do not resend.`, { cause: error });
       }
+      // This ID was unknown during the preflight check of saved receipts.
+      if (occupied.has(issued.id)) return { ...held("alert_already_registered"), next_action: "cancel_creation" };
     }
-    if (occupied.has(issued.id)) return held("alert_already_registered");
     const [a] = await tv.getAuditAlerts([id.parse(issued.id)]);
-    if (!a || a.name !== name || !a.active || !a.externalOff || a.symbol !== template.symbol || a.timeframe !== template.timeframe ||
+    if (!a || a.id !== issued.id || a.name !== name || !a.active || !a.externalOff || a.symbol !== template.symbol || a.timeframe !== template.timeframe ||
       a.message !== message || digest(a.condition) !== digest(condition) || digest(a.sourceSymbol) !== digest(template.sourceSymbol) ||
       Date.parse(a.expires) !== Date.parse(expires)) return held("created_alert_readback_mismatch");
     created.push(a);
@@ -551,9 +561,9 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
 async function stopIssuedAlerts(tv: AuditApi, dir: string, pairId: string, account: number, confirm: boolean, recovery: "explicit" | "uncertain" = "explicit") {
   const intent = await loadRecord(dir, pairId + ".create");
   if (!intent?.plan || intent.plan.account !== digest(account) || intent.plan.pairId !== pairId ||
-    digest(intent.plan) !== intent.hash) return held("creation_ownership_unconfirmed");
+    !id.safeParse(intent.plan.template?.id).success || digest(intent.plan) !== intent.hash) return ownershipUnconfirmed();
   const occupied = await registeredAlertIds(dir, pairId, intent.plan.account);
-  const ids: number[] = [], unresolved: string[] = [], protectedIds: number[] = [];
+  const ids: number[] = [], unresolved: string[] = [], protectedIds: number[] = [], readFailed: number[] = [];
   for (const mode of ["strategy", "alerts"]) {
     const claim = await loadRecord(dir, pairId + "." + mode);
     const issued = await loadRecord(dir, pairId + "." + mode + ".issued");
@@ -567,24 +577,40 @@ async function stopIssuedAlerts(tv: AuditApi, dir: string, pairId: string, accou
       protectedIds.push(issued.id);
       continue;
     }
-    const [a] = await tv.getAuditAlerts([issued.id], true).catch(() => []);
+    let a: AuditAlert | undefined;
+    try {
+      [a] = await tv.getAuditAlerts([issued.id], true);
+    } catch {
+      readFailed.push(issued.id);
+      continue;
+    }
     if (!a || a.id !== issued.id || a.id === intent.plan.template.id || a.name !== name || a.mode !== mode) {
       unresolved.push(name);
       continue;
     }
     if (a.active) ids.push(a.id);
   }
-  const details = { ids, unresolved, protected_ids: protectedIds };
-  if (confirm) {
-    if (recovery === "explicit" && !await loadRecord(dir, pairId + ".cancelled")) await saveOnce(dir, pairId + ".cancelled", { hash: intent.hash });
-    if (ids.length) {
-      await tv.changeAuditAlerts("stop_alerts", { alert_ids: ids }, account);
-      const rows = await tv.getAuditAlerts(ids);
-      if (rows.length !== ids.length || ids.some(id => !rows.some(a => a.id === id && !a.active))) {
-        return { ...held("partial_stop_unconfirmed"), ...details };
-      }
+  const details = { ids, unresolved, protected_ids: protectedIds, read_failed_ids: readFailed };
+  if (!confirm) return { status: "cancel_preview", ...details };
+  if (recovery === "explicit" && !await loadRecord(dir, pairId + ".cancelled")) {
+    await saveOnce(dir, pairId + ".cancelled", { hash: intent.hash });
+  }
+  if (ids.length) {
+    await tv.changeAuditAlerts("stop_alerts", { alert_ids: ids }, account);
+    const rows = await tv.getAuditAlerts(ids).catch(() => {
+      readFailed.push(...ids);
+      return [];
+    });
+    if (rows.length !== ids.length || ids.some(id => !rows.some(a => a.id === id && a.active === false))) {
+      return { ...held("partial_stop_unconfirmed"), ...details, next_action: "cancel_creation" };
     }
   }
-  if (confirm && (unresolved.length || protectedIds.length)) return { ...held("partial_creation_needs_review"), ...details };
-  return { status: confirm ? "creation_cancelled" : "cancel_preview", ...details };
+  const verified = { ...details, stopped_ids: ids };
+  if (readFailed.length) return { ...held("partial_creation_read_failed"), ...verified, next_action: "cancel_creation" };
+  if (unresolved.length) {
+    return { ...held("partial_creation_needs_review"), ...verified,
+      next_action: recovery === "explicit" ? "manual_review" : "cancel_creation" };
+  }
+  // Protected IDs belong to a different registered pair and require no further action here.
+  return { status: "creation_cancelled", ...verified };
 }

@@ -7373,6 +7373,7 @@ test("strategy alert audit tools expose actionable schemas, compare pinned snaps
   try {
     const {tools} = await client.listTools();
     const manage = tools.find(x=>x.name==="manage_strategy_alert_pair");
+    assert.equal(tools.find(x=>x.name==="create_strategy_alert_pair").annotations.destructiveHint,true);
     assert.equal(manage.annotations.destructiveHint,true);
     assert.ok(manage.inputSchema.properties.action);
     assert.ok(manage.inputSchema.properties.fill);
