@@ -367,6 +367,34 @@ test("pre-send failures and delayed issued-ID readback resume without stops or d
   }
 });
 
+test("delayed readback of an issued ID advises the same plan and never resends that request", async t => {
+  for (const [id, mode] of [[102, "strategy"], [103, "alerts"]]) {
+    const f = fixture(), dir = await directory(t), now = Date.parse(base);
+    const read = f.tv.getAuditAlerts;
+    f.tv.getAuditAlerts = async (ids, ...args) => ids[0] === id ? [] : read(ids, ...args);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await createAuditPair(f.tv, dir, create, now);
+      assert.equal(result.status, "held");
+      assert.equal(result.reason, "created_alert_readback_pending");
+      assert.equal(result.next_action, "retry_same_plan");
+      assert.equal(result.pair_id, pair_id);
+      assert.equal(result.mode, mode);
+      assert.equal(result.alert_id, id);
+      if (id === 103) {
+        assert.equal(result.previous_alert_id, 102);
+        assert.equal(result.previous_active_at_readback, true);
+      }
+      assert.equal(f.changes.length, id === 102 ? 1 : 2);
+      assert.ok(f.alerts.get(id).active);
+      assert.ok(!(await readdir(dir)).includes(pair_id + ".cancelled"));
+    }
+    f.tv.getAuditAlerts = read;
+    assert.equal((await createAuditPair(f.tv, dir, create, now)).status, "registered");
+    assert.deepEqual(f.changes.map(([action, payload]) => [action, payload.conditions[0].strategy_mode]),
+      [["create_alert", "strategy"], ["create_alert", "alerts"]]);
+  }
+});
+
 test("second request reports the first active ID and next action on holds and exceptions", async t => {
   for (const fault of ["list", "collision", "read", "mismatch"]) {
     const f=fixture(), dir=await directory(t), list=f.tv.listAlerts, read=f.tv.getAuditAlerts;

@@ -33,7 +33,7 @@ async function readAlertEvents(alertId: number, cursor: AlertEventCursor | null,
       body: JSON.stringify({ payload: { alert_ids: [alertId], ...params } }),
     });
     if (!response.ok) throw new Error("alert history HTTP " + response.status);
-    const data = await response.json();
+    const data = await response.json().catch(() => null);
     if (data?.s !== "ok" || !Array.isArray(data.r)) throw new Error("alert history response unavailable");
     return data.r as Record<string, unknown>[];
   }

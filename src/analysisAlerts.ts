@@ -511,10 +511,9 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
     const message = mode === "strategy" ? fillTemplate : "";
     const context = `pair=${pairId} mode=${mode}` +
       (created.length ? `; previous alert ID ${created[0].id} active before this request` : "");
-    const incomplete = (reason: string) => ({
-      ...held(reason), pair_id: pairId, mode,
+    const incomplete = (reason: string, next_action: "cancel_creation" | "retry_same_plan" = "cancel_creation") => ({
+      ...held(reason), pair_id: pairId, mode, next_action,
       ...(created.length ? { previous_alert_id: created[0].id, previous_active_at_readback: true } : {}),
-      next_action: "cancel_creation",
     });
     const reportFailure = (error: unknown): never => {
       throw new Error(`${context}: ${error}. Check the recorded IDs and use cancel_creation if abandoning the plan.`, { cause: error });
@@ -569,8 +568,14 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
       // This ID was unknown during the preflight check of saved receipts.
       if (occupied.has(issued.id)) return incomplete("alert_already_registered");
     }
-    const [a] = await tv.getAuditAlerts([id.parse(issued.id)]).catch(reportFailure);
-    if (!a || a.id !== issued.id || a.name !== name || !a.active || !a.externalOff || a.symbol !== template.symbol || a.timeframe !== template.timeframe ||
+    const rows = await tv.getAuditAlerts([id.parse(issued.id)]).catch(reportFailure);
+    // An empty successful read cannot establish a mismatch. The saved receipt
+    // lets a retry read this ID again without sending its create request.
+    if (rows.length === 0) {
+      return { ...incomplete("created_alert_readback_pending", "retry_same_plan"), alert_id: issued.id };
+    }
+    const [a] = rows;
+    if (rows.length !== 1 || !a || a.id !== issued.id || a.name !== name || !a.active || !a.externalOff || a.symbol !== template.symbol || a.timeframe !== template.timeframe ||
       a.message !== message || digest(a.condition) !== digest(condition) || digest(a.sourceSymbol) !== digest(template.sourceSymbol) ||
       Date.parse(a.expires) !== Date.parse(expires)) return incomplete("created_alert_readback_mismatch");
     created.push(a);

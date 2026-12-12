@@ -24,6 +24,7 @@ function fixture(rows, options = {}) {
         assert.equal(init.credentials, "include");
         assert.deepEqual(payload.alert_ids, [alertId]);
         requests.push({ route, ...payload });
+        if (requests.length === options.invalidAt) return new Response("PRIVATE HISTORY FRAGMENT");
         let r;
         if (route === "/get_alerts") {
           r = [{ alert_id: alertId, active: true, create_time: t, last_error: null,
@@ -115,4 +116,17 @@ test("out-of-order time and incorrect metadata ID cannot advance a cursor; long 
   const r=await fixture([fire(1,"x".repeat(4095)+"😀")]).read();
   assert.equal(r.events[0].message_truncated,true);
   assert.equal(r.events[0].message,"x".repeat(4095));
+});
+
+test("invalid history JSON on any page or metadata read never discloses body fragments", async () => {
+  // Initial metadata, first page, empty continuation, final metadata.
+  for (const invalidAt of [1, 2, 3, 4]) {
+    const f = fixture([fire(42, "already fetched")], {invalidAt});
+    await assert.rejects(f.read(), error => {
+      assert.equal(error.message, "alert history response unavailable");
+      assert.doesNotMatch(String(error.stack), /PRIVATE|already fetched/);
+      return true;
+    });
+    assert.equal(f.requests.length, invalidAt);
+  }
 });
