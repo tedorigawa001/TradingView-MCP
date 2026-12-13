@@ -286,7 +286,11 @@ test("create preview, deadline limits, template availability and name collisions
   assert.equal((await createAuditPair(f.tv,dir,create,now)).reason,"active_strategy_template_required");
   f.alerts.get(100).active=true;
   f.alerts.get(99).name="MCP audit "+pair_id+" strategy";
-  assert.equal((await createAuditPair(f.tv,dir,create,now)).reason,"alert_name_collision");
+  const collision = await createAuditPair(f.tv,dir,create,now);
+  assert.equal(collision.reason,"alert_name_collision");
+  assert.equal(collision.mode,"strategy");
+  assert.equal(collision.next_action,"manual_review");
+  assert.equal(collision.previous_alert_id,undefined);
   assert.deepEqual(f.changes,[]);
 });
 
@@ -940,10 +944,169 @@ test("adapter classifies invalid IDs and Pine bindings as manual review before a
   }
 });
 
+test("manual registration filters ineligible alerts without creating a receipt", async t => {
+  const {TradingView} = await import("../../build/tradingview.js");
+  const {runInNewContext} = await import("node:vm");
+  for (const change of [{condition:{type:"price"}}, {name:null}, {expiration:null}]) {
+    const f = fixture(), dir = await directory(t);
+    const rows = [rawAuditRow(), {...rawAuditRow(), alert_id:101, ...change}];
+    const adapter = new TradingView({evaluate: expr => runInNewContext(expr, {
+      AbortSignal, fetch: async () => new Response(JSON.stringify({s:"ok", r:rows}))
+    })});
+    f.tv.getAuditAlerts = adapter.getAuditAlerts.bind(adapter);
+    assert.deepEqual(await manageAuditPair(f.tv, dir, register),
+      {status:"held", reason:"eligible_pair_unavailable"});
+    assert.deepEqual(await readdir(dir), []);
+    assert.deepEqual(f.changes, []);
+  }
+});
+
+test("HTTP and API readback errors allow the same plan without resending acknowledged creates", async t => {
+  const {TradingView} = await import("../../build/tradingview.js");
+  const {runInNewContext} = await import("node:vm");
+  for (const id of [102, 103]) {
+    for (const status of [503, 200]) {
+      const f = fixture(), dir = await directory(t), read = f.tv.getAuditAlerts;
+      const adapter = new TradingView({evaluate: expr => runInNewContext(expr, {
+        AbortSignal, fetch: async () => new Response('{"s":"error","err":"PRIVATE RESPONSE"}', {status})
+      })});
+      f.tv.getAuditAlerts = async (ids, eligible) => ids[0] === id
+        ? adapter.getAuditAlerts(ids, eligible) : read(ids, eligible);
+      await assert.rejects(createAuditPair(f.tv, dir, create, Date.parse(base)), error => {
+        assert.ok(error.message.includes(pair_id));
+        assert.ok(error.message.includes("alert_id=" + id));
+        assert.ok(error.message.includes("mode=" + (id === 102 ? "strategy" : "alerts")));
+        assert.match(error.message, status === 503 ? /alert metadata HTTP 503/ : /alert metadata unavailable/);
+        assert.match(error.message, /Retry the same plan/);
+        assert.doesNotMatch(error.message, /PRIVATE/);
+        return true;
+      });
+      assert.deepEqual(f.changes.map(c => c[0]), Array(id === 102 ? 1 : 2).fill("create_alert"));
+      assert.equal((await readdir(dir)).includes(pair_id+".json"), false);
+      f.tv.getAuditAlerts = read;
+      assert.equal((await createAuditPair(f.tv, dir, create, Date.parse(base))).status, "registered");
+      assert.deepEqual(f.changes.map(c => c[1].conditions[0].strategy_mode), ["strategy","alerts"]);
+    }
+  }
+});
+
+test("issued ID readback rejects extra rows even when the first row matches", async t => {
+  const f = fixture(), dir = await directory(t), read = f.tv.getAuditAlerts;
+  f.tv.getAuditAlerts = async (ids, eligible) => {
+    const rows = await read(ids, eligible);
+    return ids.length === 1 && ids[0] === 102 ? [...rows, ...rows] : rows;
+  };
+  const result = await createAuditPair(f.tv, dir, create, Date.parse(base));
+  assert.equal(result.status, "held");
+  assert.equal(result.reason, "created_alert_readback_mismatch");
+  assert.deepEqual(f.changes.map(c => c[0]), ["create_alert"]);
+  assert.equal((await readdir(dir)).includes(pair_id+".json"), false);
+});
+
+test("issued ID readback and registration distinguish invalid rows from an unreadable response", async t => {
+  const {TradingView} = await import("../../build/tradingview.js");
+  const {runInNewContext} = await import("node:vm");
+  for (const stage of ["strategy", "alerts", "registration"]) {
+    for (const invalid of [true, false]) {
+      const f = fixture(), dir = await directory(t), read = f.tv.getAuditAlerts;
+      const adapter = new TradingView({evaluate: expr => runInNewContext(expr, {
+        AbortSignal, fetch: async () => new Response(invalid
+          ? JSON.stringify({s:"ok", r:[{alert_id:999}]}) : "PRIVATE RESPONSE")
+      })});
+      const ids = stage === "registration" ? [102,103] : [stage === "strategy" ? 102 : 103];
+      f.tv.getAuditAlerts = async (requested, eligible) =>
+        requested.length === ids.length && requested[0] === ids[0]
+          ? adapter.getAuditAlerts(requested, eligible) : read(requested, eligible);
+      const result = await createAuditPair(f.tv, dir, create, Date.parse(base));
+      assert.equal(result.status, "held");
+      assert.equal(result.pair_id, pair_id);
+      assert.equal(result.next_action, invalid ? "manual_review" : "retry_same_plan");
+      assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+      if (invalid) assert.deepEqual(result.identity_errors, [{ids, reason:"unexpected alert identity"}]);
+      else assert.deepEqual(result.read_failed_ids, ids);
+      if (stage === "registration") {
+        assert.equal(result.phase, stage);
+        assert.deepEqual([result.order_id, result.calls_id], ids);
+        assert.equal(result.both_active_at_readback, true);
+      } else {
+        assert.equal(result.mode, stage);
+        assert.equal(result.alert_id, ids[0]);
+        if (stage === "alerts") assert.equal(result.previous_alert_id, 102);
+      }
+      assert.equal((await readdir(dir)).includes(pair_id+".json"), false);
+      assert.deepEqual(f.changes.map(c=>c[0]), Array(stage==="strategy"?1:2).fill("create_alert"));
+      if (!invalid) {
+        f.tv.getAuditAlerts = read;
+        assert.equal((await createAuditPair(f.tv, dir, create, Date.parse(base))).status, "registered");
+        assert.deepEqual(f.changes.map(c=>c[0]), ["create_alert","create_alert"]);
+      }
+    }
+  }
+});
+
+test("registration never treats malformed issued metadata as a delayed row", async t => {
+  const {TradingView} = await import("../../build/tradingview.js");
+  const {runInNewContext} = await import("node:vm");
+  const row = {...rawAuditRow(), alert_id: 102, name: null};
+  for (const [body, reason] of [
+    [null, "invalid alert metadata response"],
+    [{s:"ok", r:{0:row, length:1}}, "invalid alert metadata response"],
+    [{s:"ok", r:[row]}, "alert metadata incomplete"],
+  ]) {
+    const f = fixture(), dir = await directory(t), read = f.tv.getAuditAlerts;
+    const adapter = new TradingView({evaluate: expr => runInNewContext(expr, {
+      AbortSignal, fetch: async () => new Response(JSON.stringify(body))
+    })});
+    f.tv.getAuditAlerts = async (ids, eligible) =>
+      ids.length === 2 ? adapter.getAuditAlerts(ids, eligible) : read(ids, eligible);
+    const result = await createAuditPair(f.tv, dir, create, Date.parse(base));
+    assert.equal(result.phase, "registration");
+    assert.equal(result.reason, "invalid_alert_metadata");
+    assert.equal(result.next_action, "manual_review");
+    assert.deepEqual(result.identity_errors, [{ids:[102,103], reason}]);
+    assert.equal((await readdir(dir)).includes(pair_id+".json"), false);
+  }
+});
+
+test("final registration holds and exceptions identify both verified alerts without changing them", async t => {
+  for (const fault of ["empty", "account", "error"]) {
+    const f = fixture(), dir = await directory(t), read = f.tv.getAuditAlerts;
+    f.tv.getAuditAlerts = async (ids, eligible) => {
+      if (ids.length === 2) {
+        if (fault === "empty") return [];
+        if (fault === "error") throw Error("registration interrupted");
+        f.tv.getAuditAccount = async () => 701;
+      }
+      return read(ids, eligible);
+    };
+    const result = createAuditPair(f.tv, dir, create, Date.parse(base));
+    if (fault === "error") {
+      await assert.rejects(result, error => {
+        assert.ok(error.message.includes(pair_id));
+        assert.match(error.message,/registration.*102.*103.*active.*registration interrupted.*manual_review/);
+        assert.equal(error.cause.message,"registration interrupted");
+        return true;
+      });
+    } else {
+      const held = await result;
+      assert.equal(held.status, "held");
+      assert.equal(held.reason, fault === "empty" ? "eligible_pair_unavailable" : "alert_account_changed");
+      assert.equal(held.next_action, fault === "empty" ? "retry_same_plan" : "manual_review");
+      assert.equal(held.phase, "registration");
+      assert.equal(held.pair_id, pair_id);
+      assert.deepEqual([held.order_id,held.calls_id], [102,103]);
+      assert.equal(held.both_active_at_readback, true);
+    }
+    assert.deepEqual(f.changes.map(c=>c[0]), ["create_alert","create_alert"]);
+    assert.equal((await readdir(dir)).includes(pair_id+".json"), false);
+  }
+});
+
 test("adapter metadata transport failures keep the affected ID retryable", async t=>{
   const {TradingView}=await import("../../build/tradingview.js");
   const {runInNewContext}=await import("node:vm");
   for (const response of [
+    ()=>new Response("PRIVATE RESPONSE"),
     ()=>new Response("PRIVATE RESPONSE",{status:503}),
     ()=>({ok:true, json:async()=>{throw new TypeError("stream interrupted");}})
   ]) {

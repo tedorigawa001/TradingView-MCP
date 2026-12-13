@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AlertChangeNotSentError, InvalidAuditAlertError, type AuditAlert, type AuditStudy, type TradingView } from "./tradingview.js";
+import { AlertChangeNotSentError, AuditAlertReadUnavailableError, InvalidAuditAlertError, type AuditAlert, type AuditStudy, type TradingView } from "./tradingview.js";
 import { TradingViewNotAvailableError } from "./cdp.js";
 import { canonicalDefinitionHash as digest } from "./canonicalDefinition.js";
 import { lstat, mkdir, readdir, rename, unlink } from "node:fs/promises";
@@ -371,7 +371,9 @@ export async function manageAuditPair(tv: AuditApi, dir: string, input: z.infer<
       const issuedCalls = await loadRecord(dir, args.pair_id + ".alerts.issued");
       if ((intent.plan && (intent.plan.account !== digest(account) || digest(intent.plan) !== intent.hash)) || issuedOrder?.hash !== intent.hash || issuedCalls?.hash !== intent.hash || issuedOrder?.id !== args.order_id || issuedCalls?.id !== args.calls_id) return held("issued_pair_ids_unconfirmed");
     }
-    const rows = await tv.getAuditAlerts([args.order_id, args.calls_id], true);
+    // A saved creation plan pins strategy IDs. Never filter a malformed
+    // issued row into what would look like a temporarily missing ID.
+    const rows = await tv.getAuditAlerts([args.order_id, args.calls_id], !intent);
     if (rows.length !== 2) return held("eligible_pair_unavailable");
     const record = verifyPair(rows.find(x => x.id === args.order_id), rows.find(x => x.id === args.calls_id), account);
     if (stored && digest(stored) !== digest(record)) return held("pair_id_already_bound");
@@ -456,6 +458,16 @@ function ownershipUnconfirmed() {
   return { ...held("creation_ownership_unconfirmed"), next_action: "manual_review" };
 }
 
+function creationReadFailure(error: unknown, ids: number[]) {
+  if (error instanceof InvalidAuditAlertError) {
+    return { ...held("invalid_alert_metadata"), next_action: "manual_review",
+      identity_errors: [{ ids, reason: error.message }] };
+  }
+  if (error instanceof AuditAlertReadUnavailableError) {
+    return { ...held("alert_metadata_unavailable"), next_action: "retry_same_plan", read_failed_ids: ids };
+  }
+}
+
 export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<typeof createPairSchema>, now = Date.now()) {
   const pairId = await storedPairId(dir, args.pair_id);
   const expires = new Date(Math.floor(Date.parse(args.expires) / 1000) * 1000).toISOString();
@@ -511,17 +523,19 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
     const message = mode === "strategy" ? fillTemplate : "";
     const context = `pair=${pairId} mode=${mode}` +
       (created.length ? `; previous alert ID ${created[0].id} active before this request` : "");
-    const incomplete = (reason: string, next_action: "cancel_creation" | "retry_same_plan" = "cancel_creation") => ({
-      ...held(reason), pair_id: pairId, mode, next_action,
+    const progress = {
+      pair_id: pairId, mode,
       ...(created.length ? { previous_alert_id: created[0].id, previous_active_at_readback: true } : {}),
-    });
+    };
+    const incomplete = (reason: string, next_action: "cancel_creation" | "retry_same_plan" | "manual_review" = "cancel_creation") =>
+      ({ ...held(reason), ...progress, next_action });
     const reportFailure = (error: unknown): never => {
       throw new Error(`${context}: ${error}. Check the recorded IDs and use cancel_creation if abandoning the plan.`, { cause: error });
     };
     let issued = request.issued;
     if (!issued) {
       const alerts = await tv.listAlerts().catch(reportFailure);
-      if (alerts.some(a => a.name === name)) return incomplete("alert_name_collision");
+      if (alerts.some(a => a.name === name)) return incomplete("alert_name_collision", created.length ? "cancel_creation" : "manual_review");
       await saveOnce(dir, claimName, { hash: planHash }).catch(reportFailure);
       try {
         const alertId = await tv.changeAuditAlerts("create_alert", {
@@ -568,7 +582,15 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
       // This ID was unknown during the preflight check of saved receipts.
       if (occupied.has(issued.id)) return incomplete("alert_already_registered");
     }
-    const rows = await tv.getAuditAlerts([id.parse(issued.id)]).catch(reportFailure);
+    const alert_id = id.parse(issued.id);
+    let rows: AuditAlert[];
+    try {
+      rows = await tv.getAuditAlerts([alert_id]);
+    } catch (error) {
+      const failure = creationReadFailure(error, [alert_id]);
+      if (failure) return { ...progress, ...failure, alert_id };
+      throw new Error(`${context} alert_id=${alert_id}: ${error}. Retry the same plan to recheck this ID or use cancel_creation if abandoning it.`, { cause: error });
+    }
     // An empty successful read cannot establish a mismatch. The saved receipt
     // lets a retry read this ID again without sending its create request.
     if (rows.length === 0) {
@@ -580,7 +602,18 @@ export async function createAuditPair(tv: AuditApi, dir: string, args: z.infer<t
       Date.parse(a.expires) !== Date.parse(expires)) return incomplete("created_alert_readback_mismatch");
     created.push(a);
   }
-  return manageAuditPair(tv, dir, { action: "register", pair_id: pairId, order_id: created[0].id, calls_id: created[1].id, confirm: true }, now);
+  const ids = { pair_id: pairId, order_id: created[0].id, calls_id: created[1].id };
+  const registration = { ...ids, phase: "registration", both_active_at_readback: true };
+  try {
+    const result = await manageAuditPair(tv, dir, { action: "register", ...ids, confirm: true }, now);
+    if (result.status !== "held" || !("reason" in result)) return result;
+    return { ...result, ...registration,
+      next_action: result.reason === "eligible_pair_unavailable" ? "retry_same_plan" : "manual_review" };
+  } catch (error) {
+    const failure = creationReadFailure(error, [ids.order_id, ids.calls_id]);
+    if (failure) return { ...registration, ...failure };
+    throw new Error(`pair=${pairId} phase=registration order_id=${ids.order_id} calls_id=${ids.calls_id} both active at last individual readback: ${error}. Perform manual_review of the registration and both IDs before further action.`, { cause: error });
+  }
 }
 
 async function stopIssuedAlerts(tv: AuditApi, dir: string, pairId: string, account: number, confirm: boolean, recovery: "explicit" | "uncertain" = "explicit") {

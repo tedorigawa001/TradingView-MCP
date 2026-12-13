@@ -880,6 +880,39 @@ test("createPriceAlert posts a bounded non-webhook alert and verifies readback",
   assert.ok(!expr.includes("delete_alerts"));
 });
 
+test("analysis alert creation and readback, Pine and watchlist JSON errors hide response fragments", async t => {
+  for (const [stage, reason] of [
+    ["create", /alert creation API returned an invalid response/],
+    ["readback", /alert readback API returned an invalid response/],
+    ["readback non-array", /alert readback API returned an invalid response/],
+    ["pine", /unexpected pine-facade response shape/],
+    ["watchlist", /unexpected watchlist response shape/],
+  ]) await t.test(stage, async () => {
+    let requests = 0;
+    const tv = new TradingView({ evaluate: expr => vm.runInNewContext(expr, {
+      URL, user: { username: "test" }, BUILD_TIME: "test",
+      fetch: async () => {
+        requests++;
+        if (stage.startsWith("readback") && requests === 1) return new Response('{"s":"ok","id":9}');
+        if (stage === "readback non-array") return new Response('{"s":"ok","r":{"length":0}}');
+        return new Response("PRIVATE RESPONSE");
+      },
+    }) });
+    const request = stage === "pine" ? tv.listPineScripts() : stage === "watchlist" ? tv.getWatchlists() :
+      tv.createPriceAlert({
+        symbol: "OANDA:USDJPY", resolution: "240", operator: "cross_up", level: 162.3,
+        expiration: "2099-01-01T00:00:00.000Z", name: "BUSHIDO-MCP:0123456789abcdef:confirmation",
+        message: "test", mobilePush: false, popup: false, playSound: false,
+      });
+    await assert.rejects(request, error => {
+      assert.doesNotMatch(error.message, /PRIVATE/);
+      assert.match(error.message, reason);
+      return true;
+    });
+    assert.equal(requests, stage.startsWith("readback") ? 2 : 1);
+  });
+});
+
 test("createPriceAlert validates ownership and values before touching the page", () => {
   const cdp = fakeCdp();
   const tv = new TradingView(cdp);

@@ -5,6 +5,7 @@ import { SMA_TEN_STUDY_ID, type MovingAverageSnapshot } from "./movingAverageCon
 
 export class AlertChangeNotSentError extends Error {}
 export class InvalidAuditAlertError extends Error {}
+export class AuditAlertReadUnavailableError extends Error {}
 
 export interface AlertEventCursor {
   alert_id: number;
@@ -2307,8 +2308,9 @@ export class TradingView {
   async getAuditAlerts(ids: number[], eligibleOnly = false): Promise<AuditAlert[]> {
     // CDP serializes thrown page errors to text. Return validation failures as
     // data so an invalid row cannot be mistaken for a transport interruption.
-    const result = await this.cdp.evaluate<AuditAlert[] | { invalid: string }>(`(async()=>{const ids=${JSON.stringify(ids)};
+    const result = await this.cdp.evaluate<AuditAlert[] | { invalid: string } | { unavailable: true }>(`(async()=>{const ids=${JSON.stringify(ids)};
       const rows=await (${readAuditAlertRows.toString()})(ids);
+      if(rows===undefined) return {unavailable:true};
       if(!rows) return {invalid:"invalid alert metadata response"};
       try {
         if(rows.some(r=>!r || !ids.includes(Number(r.alert_id))) || new Set(rows.map(r=>Number(r.alert_id))).size!==rows.length)
@@ -2320,7 +2322,10 @@ export class TradingView {
         return {invalid:known.includes(error?.message) ? error.message : "invalid alert metadata"};
       }
     })()`);
-    if (!Array.isArray(result)) throw new InvalidAuditAlertError(result?.invalid ?? "invalid alert metadata");
+    if (!Array.isArray(result)) {
+      if (result && "unavailable" in result) throw new AuditAlertReadUnavailableError("alert metadata unavailable");
+      throw new InvalidAuditAlertError(result?.invalid ?? "invalid alert metadata");
+    }
     return result;
   }
 
@@ -2480,7 +2485,7 @@ export class TradingView {
           body: JSON.stringify({ payload }),
         });
         if (!response.ok) throw new Error("alert creation API returned HTTP " + response.status);
-        const created = await response.json();
+        const created = await response.json().catch(() => null);
         if (!created || typeof created !== "object" || !("id" in created) || !("s" in created)) {
           throw new Error("alert creation API returned an invalid response");
         }
@@ -2502,8 +2507,9 @@ export class TradingView {
             credentials: "include",
           });
           if (!listResponse.ok) throw new Error("alert readback API returned HTTP " + listResponse.status);
-          const listed = await listResponse.json();
-          const match = (Array.isArray(listed.r) ? listed.r : []).find((alert) => {
+          const listed = await listResponse.json().catch(() => null);
+          if (!Array.isArray(listed?.r)) throw new Error("alert readback API returned an invalid response");
+          const match = listed.r.find((alert) => {
             const c = alert && typeof alert.condition === "object" ? alert.condition : null;
             const value = Array.isArray(c && c.series)
               ? c.series.find((series) => series && series.type === "value")
@@ -2584,7 +2590,7 @@ export class TradingView {
         if (!res.ok) {
           throw new Error("pine-facade API returned HTTP " + res.status + " — is the app logged in?");
         }
-        const list = await res.json();
+        const list = await res.json().catch(() => null);
         if (!Array.isArray(list)) throw new Error("unexpected pine-facade response shape");
         // Same gate as getPineSource: anything the source tool would refuse
         // must not be listed in the first place.
@@ -4474,7 +4480,7 @@ export class TradingView {
         if (!res.ok) {
           throw new Error("watchlist API returned HTTP " + res.status + " — is the app logged in?");
         }
-        const lists = await res.json();
+        const lists = await res.json().catch(() => null);
         if (!Array.isArray(lists)) throw new Error("unexpected watchlist response shape");
         return lists.map((l) => {
           const sections = [{ name: null, symbols: [] }];
@@ -4842,11 +4848,10 @@ async function readAuditAlertRows(ids: number[]) {
     signal: AbortSignal.timeout(8000), body: JSON.stringify({ payload: { alert_ids: ids } }),
   });
   if (!res.ok) throw new Error("alert metadata HTTP " + res.status);
-  const json = await res.json().catch((error: unknown) => {
-    // A parse error may contain body fragments. An interrupted body read is retryable.
-    if ((error as Error)?.name === "SyntaxError") return null;
-    throw new Error("alert metadata transfer failed");
-  });
+  // No JSON value can be undefined. A failed read supplies no evidence
+  // about identity, whereas parsed but malformed metadata needs review.
+  let json;
+  try { json = await res.json(); } catch { return undefined; }
   if (!json || typeof json.s !== "string" || (json.s === "ok" && !Array.isArray(json.r))) return null;
   if (json.s !== "ok") throw new Error("alert metadata unavailable");
   return json.r as Record<string, any>[];
