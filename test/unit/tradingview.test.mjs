@@ -883,14 +883,16 @@ test("createPriceAlert posts a bounded non-webhook alert and verifies readback",
 test("analysis alert creation and readback, Pine and watchlist JSON errors hide response fragments", async t => {
   for (const [stage, reason] of [
     ["create", /alert creation API returned an invalid response/],
-    ["readback", /alert readback API returned an invalid response/],
-    ["readback non-array", /alert readback API returned an invalid response/],
+    ["readback", /readback verification timed out; the last readback response was invalid/],
+    ["readback non-array", /readback verification timed out; the last readback response was invalid/],
     ["pine", /unexpected pine-facade response shape/],
     ["watchlist", /unexpected watchlist response shape/],
   ]) await t.test(stage, async () => {
-    let requests = 0;
+    let requests = 0, clock = 0;
+    class FakeDate extends Date { static now() { return clock; } }
     const tv = new TradingView({ evaluate: expr => vm.runInNewContext(expr, {
       URL, user: { username: "test" }, BUILD_TIME: "test",
+      Date: FakeDate, setTimeout: (fn, ms) => { clock += ms; fn(); },
       fetch: async () => {
         requests++;
         if (stage.startsWith("readback") && requests === 1) return new Response('{"s":"ok","id":9}');
@@ -909,7 +911,42 @@ test("analysis alert creation and readback, Pine and watchlist JSON errors hide 
       assert.match(error.message, reason);
       return true;
     });
-    assert.equal(requests, stage.startsWith("readback") ? 2 : 1);
+    // After a successful create, readback polls every 250 ms for 5 s.
+    assert.equal(requests, stage.startsWith("readback") ? 21 : 1);
+  });
+});
+
+test("createPriceAlert keeps polling after a transient readback response and verifies the alert", async t => {
+  const row = {
+    alert_id: 10, name: "BUSHIDO-MCP:0123456789abcdef:confirmation", active: true,
+    symbol: "OANDA:USDJPY", resolution: "240", expiration: "2099-01-01T00:00:00.000Z",
+    condition: { type: "cross_up", series: [{ type: "barset" }, { type: "value", value: 162.3 }] },
+  };
+  for (const [stage, transient] of [
+    ["api error", '{"s":"error","errmsg":"PRIVATE RESPONSE"}'],
+    ["non-JSON", "PRIVATE RESPONSE"],
+    ["non-array", '{"s":"ok","r":{"length":0}}'],
+  ]) await t.test(stage, async () => {
+    let requests = 0, clock = 0;
+    class FakeDate extends Date { static now() { return clock; } }
+    const tv = new TradingView({ evaluate: expr => vm.runInNewContext(expr, {
+      URL, user: { username: "test" }, BUILD_TIME: "test",
+      Date: FakeDate, setTimeout: (fn, ms) => { clock += ms; fn(); },
+      fetch: async url => {
+        requests++;
+        if (String(url).includes("/create_alert")) return new Response('{"s":"ok","id":9}');
+        return new Response(requests === 2 ? transient : JSON.stringify({ s: "ok", r: [row] }));
+      },
+    }) });
+    const result = await tv.createPriceAlert({
+      symbol: "OANDA:USDJPY", resolution: "240", operator: "cross_up", level: 162.3,
+      expiration: "2099-01-01T00:00:00.000Z", name: "BUSHIDO-MCP:0123456789abcdef:confirmation",
+      message: "test", mobilePush: false, popup: false, playSound: false,
+    });
+    assert.equal(result.verified, true);
+    assert.equal(result.alertId, 10);
+    assert.equal(requests, 3);
+    assert.equal(clock, 250);
   });
 });
 

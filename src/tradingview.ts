@@ -2502,14 +2502,18 @@ export class TradingView {
           return value;
         };
         const deadline = Date.now() + 5000;
+        let lastInvalid = false;
         do {
           const listResponse = await fetch("https://pricealerts.tradingview.com/list_alerts", {
             credentials: "include",
           });
           if (!listResponse.ok) throw new Error("alert readback API returned HTTP " + listResponse.status);
+          // The create request already succeeded, so an unreadable or non-ok
+          // list is no evidence that the alert is missing. Poll again and
+          // never surface the body, which may describe unrelated alerts.
           const listed = await listResponse.json().catch(() => null);
-          if (!Array.isArray(listed?.r)) throw new Error("alert readback API returned an invalid response");
-          const match = listed.r.find((alert) => {
+          lastInvalid = !Array.isArray(listed?.r);
+          const match = (lastInvalid ? [] : listed.r).find((alert) => {
             const c = alert && typeof alert.condition === "object" ? alert.condition : null;
             const value = Array.isArray(c && c.series)
               ? c.series.find((series) => series && series.type === "value")
@@ -2537,7 +2541,8 @@ export class TradingView {
           }
           await new Promise((resolve) => setTimeout(resolve, 250));
         } while (Date.now() < deadline);
-        throw new Error("alert creation succeeded but readback verification timed out");
+        throw new Error("alert creation succeeded but readback verification timed out" +
+          (lastInvalid ? "; the last readback response was invalid" : ""));
       })()
     `);
   }

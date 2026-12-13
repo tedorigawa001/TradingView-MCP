@@ -315,7 +315,7 @@ The analysis journal is local-only and defaults to `~/.tradingview-mcp/analysis-
 - Requests use a fixed HTTPS origin and validate symbol, resolution, operator, positive level, future expiry, owner name, and bounded message before POST and readback.
 - Only mobile push and popup are enabled by default; email, SMS, and webhook remain disabled. No order or broker API is used.
 - Current close geometry can suppress or reject alerts but never proves pre-creation touches.
-- Creation stops after the first unverified error and re-lists all targets. Timeout does not trigger automatic deletion or immediate retry. Journal failure never rolls back valid TradingView alerts.
+- After a successful create, an unreadable or non-ok readback list is polled again until the five-second deadline, and its body is never returned. Creation stops after the first unverified error and re-lists all targets. Timeout does not trigger automatic deletion or immediate retry. Journal failure never rolls back valid TradingView alerts.
 
 ## Addendum: Backlog #27 (2026-07-20)
 
