@@ -5,7 +5,7 @@ import { createInflateRaw, crc32 } from 'node:zlib';
 import path from 'node:path';
 
 export const MiB = 1048576;
-export const RELEASE_VERSION = '0.1.53';
+export const RELEASE_VERSION = '0.1.54';
 // The fixed distribution allowlist of the current candidate; older ones stay as history.
 export const DISTRIBUTION_MANIFEST = 'packaging/npm-js-' + RELEASE_VERSION + '.json';
 export const PATH_HASH = 'd237c93eed55a98bcf5f353fdcd6975d9361774ff140a63f02e3eb4ba5fe91b7';

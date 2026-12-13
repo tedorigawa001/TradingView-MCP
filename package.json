@@ -1,6 +1,6 @@
 {
   "name": "bushido-tradingview-mcp",
-  "version": "0.1.53",
+  "version": "0.1.54",
   "description": "MCP server that lets AI analyze the TradingView desktop app via Chrome DevTools Protocol",
   "keywords": [
     "mcp",

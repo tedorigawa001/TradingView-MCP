@@ -1,4 +1,40 @@
-# 0.1.53 distribution candidate
+# 0.1.54 distribution candidate
+
+Since 0.1.53 no source file was added or removed. `src/analysisAlerts.ts`,
+`src/server.ts` and `src/tradingview.ts` changed: strategy alert history,
+fill reconciliation and verified pair creation, recovery and cleanup, and
+response-body protection for alert, Pine and watchlist reads. The 236 paths
+in `npm-js-0.1.54.json` match 0.1.53 exactly. Their SHA-256 is
+`d237c93eed55a98bcf5f353fdcd6975d9361774ff140a63f02e3eb4ba5fe91b7`.
+The excluded and required shared modules, the verifier counts and all
+dependency versions are unchanged.
+
+## Preparation and separate approval B
+
+The 0.1.54 preparation uses the same limits as 0.1.53. The new campaign
+in `scripts/package-approval.mjs` has a 64 MiB ceiling.
+
+```
+0 prior + 524,288 preparation + 51,380,224 B maximum + 2,097,152 release stages
++ 6,291,456 fixed margin + 6,815,744 unallocated = 67,108,864 bytes
+```
+
+* Preparation `package-2026-12-13-reverify-0.1.54-prep01` reserves 512 KiB
+  including the future approval B slot. Check its local `status.json` and
+  `readback.json` for the outcome. This document is a frozen input.
+* Execution B `package-2026-12-13-reverify-0.1.54` requires a separate receipt
+  bound to the campaign, preparation status and input manifest. Its 49 MiB
+  maximum covers the isolated build, pack and extracted-package checks.
+* Release stages have a separate 2 MiB allowance. Neither margin is available
+  for automatic use. Deletion does not refund charges. Keep the existing STOP
+  and the protected 765 bytes intact.
+
+The prior preparation status, B result, publication readback and publication
+status are verified by SHA-256 and checked as a chain. The prior campaign
+carries no reservation into 0.1.54. Preparation does not authorize execution B,
+tagging, pushing, npm authentication or publication.
+
+# 0.1.53 distribution candidate (history)
 
 Since 0.1.52 nine source files were added, and all nine ship because
 `src/server.ts` imports them: `src/forwardTestLedger.ts`,
@@ -15,30 +51,23 @@ versions changed. The verifier counts move with the paths:
 * TypeScript sources and emitted files: 233 to 242.
 * Regular package files: 230 to 239, of which 236 are JS.
 
-## Preparation and separate approval B
+### Outcome
 
-The 0.1.53 preparation uses the same limits as 0.1.52. The new campaign
-in `scripts/package-approval.mjs` has a 64 MiB ceiling.
-
-```
-0 prior + 524,288 preparation + 51,380,224 B maximum + 2,097,152 release stages
-+ 6,291,456 fixed margin + 6,815,744 unallocated = 67,108,864 bytes
-```
-
-* Preparation `package-2026-12-11-reverify-0.1.53-prep01` reserves 512 KiB
-  including the future approval B slot. Check its local `status.json` and
-  `readback.json` for the outcome. This document is a frozen input.
-* Execution B `package-2026-12-11-reverify-0.1.53` requires a separate receipt
-  bound to the campaign, preparation status and input manifest. Its 49 MiB
-  maximum covers the isolated build, pack and extracted-package checks.
-* Release stages have a separate 2 MiB allowance. Neither margin is available
-  for automatic use. Deletion does not refund charges. Keep the existing STOP
-  and the protected 765 bytes intact.
-
-The prior preparation status, B result, publication readback and publication
-status are verified by SHA-256 and checked as a chain. The prior campaign
-carries no reservation into 0.1.53. Preparation does not authorize execution B,
-tagging, pushing, npm authentication or publication.
+* Preparation `package-2026-12-11-reverify-0.1.53-prep01` passed 57 tests
+  and six syntax checks with unchanged inputs. With approval B
+  (`7a3cd252...`), B passed and produced `verified-0.1.53.tgz` (922,013
+  bytes, 239 regular files, 236 JS). SHA-256 was
+  `28c15afde8234c8b0349feadfb31c07798b611c9d44d7e2336c2c50f6b65a39c`.
+  The cumulative charge through B was 21,451,766 bytes.
+* CI passed on the candidate `5bcf179` (run 48766137495). Tag `v0.1.53`
+  points to that commit.
+* login01 stopped before sign-in with `login_poll_limit` and sent no PUT.
+  The release02 runner then signed in as login02, and pub02 sent its second
+  PUT after a web one-time password. The registry accepted it with HTTP 202.
+  Its readback still saw the pre-publication state, so pub02 recorded
+  `accepted_readback_unconfirmed`. The anonymous verify01 run then confirmed
+  the version, tag, tarball and install metadata with four GETs and zero
+  PUTs. The cumulative release-stage reservation was 552,960 bytes.
 
 # 0.1.52 distribution candidate (history)
 
