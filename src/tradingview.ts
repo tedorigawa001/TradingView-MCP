@@ -2581,6 +2581,144 @@ export class TradingView {
   }
 
   /**
+   * Ids and names of every shape on one chart, including shapes that indicators draw.
+   *
+   * This is deliberately the only input to ownership checks: ids observed here after a write are
+   * the ones recorded, because the id `createMultipointShape` returns can be reassigned.
+   */
+  listChartShapes(chartIndex?: number): Promise<Array<{ id: string; name: string }>> {
+    assertChartIndex(chartIndex);
+    const target = chartIndex === undefined ? "api.activeChart()" : `api.chart(${chartIndex})`;
+    return this.cdp.evaluate(`
+      (() => {
+        const api = window.TradingViewApi;
+        if (!api) throw new Error("TradingViewApi not found on page");
+        const chart = ${target};
+        return chart.getAllShapes().map((shape) => ({ id: shape.id, name: shape.name }));
+      })()
+    `);
+  }
+
+  /**
+   * Create line shapes and report the ids that actually appeared, computed by diffing the chart
+   * before and after inside the same page evaluation. An unknown override is retried without
+   * overrides rather than silently skipping the shape.
+   */
+  createChartShapes(
+    specs: Array<{
+      shape: string;
+      points: Array<{ time?: number; price?: number }>;
+      text?: string;
+      overrides?: Record<string, unknown>;
+    }>,
+    chartIndex?: number,
+  ): Promise<{
+    requested: number;
+    expected: number;
+    before_count: number;
+    after_count: number;
+    added: Array<{ id: string; name: string }>;
+    overrides_dropped: number;
+    errors: string[];
+  }> {
+    assertChartIndex(chartIndex);
+    if (!Array.isArray(specs) || specs.length === 0) throw new Error("createChartShapes needs at least one shape");
+    if (specs.length > 20) throw new Error("createChartShapes accepts at most 20 shapes per call");
+    const target = chartIndex === undefined ? "api.activeChart()" : `api.chart(${chartIndex})`;
+    // Shape creation lands on the chart model's next tick, so the diff must wait for the model
+    // to settle; reading getAllShapes() in the same tick reports zero additions and made a
+    // successful write look like a failed partial write.
+    return this.cdp.evaluate(`
+      (async () => {
+        const api = window.TradingViewApi;
+        if (!api) throw new Error("TradingViewApi not found on page");
+        const chart = ${target};
+        const specs = ${JSON.stringify(specs)};
+        const before = new Set(chart.getAllShapes().map((shape) => shape.id));
+        const errors = [];
+        let overridesDropped = 0;
+        for (const spec of specs) {
+          const options = { shape: spec.shape, text: spec.text };
+          try {
+            chart.createMultipointShape(spec.points, spec.overrides ? { ...options, overrides: spec.overrides } : options);
+          } catch (error) {
+            if (!spec.overrides) {
+              errors.push(String((error && error.message) || error));
+              continue;
+            }
+            overridesDropped++;
+            try {
+              chart.createMultipointShape(spec.points, options);
+            } catch (retryError) {
+              errors.push(String((retryError && retryError.message) || retryError));
+            }
+          }
+        }
+        const expected = specs.length - errors.length;
+        const deadline = Date.now() + 4000;
+        let after = chart.getAllShapes();
+        let added = after.filter((shape) => !before.has(shape.id));
+        while (added.length < expected && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          after = chart.getAllShapes();
+          added = after.filter((shape) => !before.has(shape.id));
+        }
+        return {
+          requested: specs.length,
+          expected,
+          before_count: before.size,
+          after_count: after.length,
+          added: added.map((shape) => ({ id: shape.id, name: shape.name })),
+          overrides_dropped: overridesDropped,
+          errors,
+        };
+      })()
+    `);
+  }
+
+  /** Remove only the given ids and verify by re-reading the chart; ids that never existed are reported, not invented. */
+  removeChartShapes(
+    ids: string[],
+    chartIndex?: number,
+  ): Promise<{ requested: number; removed: string[]; missing: string[]; failed: Array<{ id: string; error: string }> }> {
+    assertChartIndex(chartIndex);
+    if (!Array.isArray(ids) || ids.length === 0) throw new Error("removeChartShapes needs at least one id");
+    const target = chartIndex === undefined ? "api.activeChart()" : `api.chart(${chartIndex})`;
+    return this.cdp.evaluate(`
+      (async () => {
+        const api = window.TradingViewApi;
+        if (!api) throw new Error("TradingViewApi not found on page");
+        const chart = ${target};
+        const ids = ${JSON.stringify(ids)};
+        const present = new Set(chart.getAllShapes().map((shape) => shape.id));
+        const missing = ids.filter((id) => !present.has(id));
+        const failed = [];
+        for (const id of ids) {
+          if (!present.has(id)) continue;
+          try {
+            chart.removeEntity(id);
+          } catch (error) {
+            failed.push({ id, error: String((error && error.message) || error) });
+          }
+        }
+        const toRemove = ids.filter((id) => present.has(id));
+        const deadline = Date.now() + 4000;
+        let after = new Set(chart.getAllShapes().map((shape) => shape.id));
+        while (toRemove.some((id) => after.has(id)) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          after = new Set(chart.getAllShapes().map((shape) => shape.id));
+        }
+        return {
+          requested: ids.length,
+          removed: ids.filter((id) => present.has(id) && !after.has(id)),
+          missing,
+          failed,
+        };
+      })()
+    `);
+  }
+
+  /**
    * The user's own saved Pine scripts (indicators/strategies), via the same
    * pine-facade REST API the built-in Pine Editor uses, with the app's
    * session. Each script is cross-referenced against the charts so the AI can
@@ -4600,7 +4738,17 @@ export class TradingView {
             }
             return readNative(series, source);
           };
-          const baseline = native()?.generation;
+          // The pane can be mid-reload (a resolution switch or a redraw): the bar store is briefly
+          // detached from the series. Wait for it instead of declaring the chart unreadable.
+          let baseline = null;
+          // Only a data-verified switch waits: display-only switches must never pause for data.
+          if (strict) {
+            for (const readyBy = performance.now() + 4000; baseline === null && performance.now() < readyBy;) {
+              const snapshot = native();
+              baseline = snapshot === null ? null : snapshot.generation;
+              if (baseline === null) await wait(150);
+            }
+          }
           if (strict && !baseline) throw new Error("native series generation or bar store is unavailable");
           const subscriptions = [];
           const owner = {};

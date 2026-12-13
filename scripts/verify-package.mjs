@@ -139,7 +139,7 @@ try {
   const inspected=await inspectArtifact(artifact,expected);
   invariant(inspected.entries.size===239,'package_entry_count');
   for(const p of canaries)invariant(!inspected.entries.has('package/'+p),'canary_shipped');
-  report.artifact={path:path.relative(root,tarPath),bytes:artifact.length,sha256:inspected.sha256,regular_files:239,JS:236};
+  report.artifact={path:path.relative(root,tarPath),bytes:artifact.length,sha256:inspected.sha256,regular_files:250,JS:247};
   phase='extract';
   for(const [p,e]of inspected.entries)writer.write('extract','unpacked/'+p,inspected.raw.subarray(e.start,e.start+e.size));
   for(const [p,want]of expected)invariant(sha(read(path.join(root,'unpacked',p)))===want.sha256,'extraction_hash');

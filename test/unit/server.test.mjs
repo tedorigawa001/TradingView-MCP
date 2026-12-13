@@ -1315,6 +1315,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "check_research_series_history",
       "check_research_trials",
       "classify_cross_asset_shocks",
+      "clear_chart_annotations",
       "compare_forecast_losses",
       "compare_indicator_observations",
       "compare_research_evidence",
@@ -1338,6 +1339,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "declare_forward_period",
       "diagnose_replay_strategy_bar",
       "diagnose_strategy_trade_overlap",
+      "draw_trade_plan_on_chart",
       "ensure_analysis_overlay",
       "estimate_carry_panel_effective_sample",
       "evaluate_analysis_overlay_outcome",
@@ -1352,6 +1354,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "get_analysis_overlay_template",
       "get_analysis_performance",
       "get_carry_core_primary_readiness",
+      "get_chart_annotations",
       "get_chart_context",
       "get_chart_screenshot",
       "get_closed_chart_snapshot",
@@ -1372,6 +1375,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "get_indicator_values",
       "get_key_levels",
       "get_market_snapshot",
+      "get_market_structure",
       "get_measurement_hypothesis",
       "get_moving_average_context",
       "get_mtf_overview",
@@ -1394,6 +1398,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "get_strategy_settings_snapshot",
       "get_strategy_trade_ledger",
       "get_trade_decision_context",
+      "get_trade_plan",
       "get_volume_profile_context",
       "get_volume_profile_context_template",
       "get_watchlist",
@@ -1833,7 +1838,7 @@ async function nativeMcpFixture(t, hooks = {}) {
 test("105-3 MCP exposes nine gated tools, strict no-import inputs and accurate side-effect hints", async (t) => {
   const client = await connectedClient(makeDeps()); t.after(() => client.close());
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 164);
+  assert.equal(tools.length, 169);
   for (const name of ["prepare_native_bar_recording", "get_native_bar_recording_status", "get_native_bar_history",
     "get_native_bar_history_as_of", "prepare_native_bar_history_prune", "prepare_native_bar_clock_recovery"]) {
     assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);

@@ -74,6 +74,9 @@ import { NativeBarHistory } from "./nativeBarHistory.js";
 import { captureNativeBarEvidence } from "./nativeBarCapture.js";
 import { nativeBarTargetsSchema, nativeBarId, nativeBarHash, nativeBarTimestamp, NATIVE_BAR_SYMBOLS } from "./nativeBarEvidence.js";
 import { buildOhlcvKeyLevels } from "./ohlcvKeyLevels.js";
+import { buildChartStructure, buildTradePlanForChart, withChartOnAnalysisTimeframe } from "./marketStructure/service.js";
+import { applyPlanAnnotations, clearPlanAnnotations, readPlanAnnotations } from "./chartAnnotationService.js";
+import { resolveAnnotationLayers } from "./chartAnnotations.js";
 import { buildMovingAverageContext } from "./movingAverageContext.js";
 import { buildExecutionSnapshot } from "./executionSnapshot.js";
 import { checkReplayAdoptionCandidate } from "./replayAdoptionCandidate.js";
@@ -249,6 +252,9 @@ export interface ServerDeps {
     | "getKeyLevels"
     | "setSymbol"
     | "setResolution"
+    | "listChartShapes"
+    | "createChartShapes"
+    | "removeChartShapes"
   > & Partial<Pick<TradingView, "getNativeBarSeriesContext" | "captureBacktestSandbox">>;
   nativeBarHistory?: NativeBarHistory;
   scanner: Pick<Scanner, "getQuotes" | "scanMarket" | "getMtfOverview">;
@@ -11604,6 +11610,292 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           });
           return jsonResult({ ...result.current, changed: result.changed, bars: result.bars,
             dataReady: result.dataReady, transaction: result });
+        } catch (err) {
+          return errorResult(err);
+        }
+      }),
+  );
+
+  const tradePlanAccountSchema = {
+    account_equity: z.number().positive().optional()
+      .describe("Account equity in account_currency. Without it the plan is returned unsized."),
+    account_currency: z.string().regex(/^[A-Z]{3}$/).optional()
+      .describe("Account currency for sizing. Default: USD"),
+    quantity_step: z.number().positive().optional()
+      .describe("Broker quantity step (e.g. 1000 units). Default: 1"),
+    minimum_quantity: z.number().positive().optional()
+      .describe("Broker minimum quantity. Default: 1"),
+    quote_currency: z.string().regex(/^[A-Z]{3}$/).nullable().optional()
+      .describe("Instrument quote currency, if known. Sizing is refused when it cannot be converted to account_currency."),
+  };
+
+  server.registerTool(
+    "get_market_structure",
+    {
+      description:
+        "Read confirmed market structure from closed native OHLCV: alternating swing highs/lows " +
+        "labelled HH/HL/LH/LL, horizontal support/resistance levels with touch and rejection counts, " +
+        "BOS/CHoCH events and the nearest unbroken swing in each direction. A pivot is reported only " +
+        "once the bar after its right flank exists, so nothing here looks ahead. Read-only. " +
+        "Analysis only — not a signal and not an order.",
+      inputSchema: {
+        symbol: SYMBOL_SCHEMA,
+        timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
+          .describe("Analysis timeframe, e.g. 15, 60, 240, 1D. Default: 15"),
+        chart_index: z.number().int().nonnegative().optional()
+          .describe("Chart index from get_chart_context. Default: active chart"),
+        count: z.number().int().min(30).max(1000).optional()
+          .describe("Closed bars to analyse. Default: 300"),
+        confirm: z.boolean().optional()
+          .describe("Required when the requested timeframe is not already displayed: it permits a temporary resolution switch that is restored before returning. Default: false"),
+      },
+    },
+    async ({ symbol, timeframe, chart_index, count, confirm }) =>
+      chartOperations.run(async () => {
+        try {
+          return jsonResult(await buildChartStructure(tv, { symbol, timeframe, chartIndex: chart_index, count, confirm }));
+        } catch (err) {
+          return errorResult(err);
+        }
+      }),
+  );
+
+  server.registerTool(
+    "get_trade_plan",
+    {
+      description:
+        "Derive an entry, stop and targets from confirmed structure on the requested timeframe, " +
+        "filtered by 1h/4h structural bias, and refuse with a stated reason when the setup is not " +
+        "there (no directional structure, stop inside one ATR, first target below the reward/risk " +
+        "floor after spread, counter-bias, invalidated structure). Every price carries its basis. " +
+        "Returns both a market-on-confirmation and a limit-at-retest entry when either applies. " +
+        "Analysis only: no order is placed, nothing is automated.",
+      inputSchema: {
+        symbol: SYMBOL_SCHEMA,
+        timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
+          .describe("Analysis timeframe. Default: 15"),
+        higher_timeframes: z.array(z.string().regex(/^[A-Za-z0-9]{1,8}$/)).min(0).max(3).optional()
+          .describe("Bias timeframes. Default: [\"60\", \"240\"]. Pass [] to skip the bias filter"),
+        chart_index: z.number().int().nonnegative().optional(),
+        count: z.number().int().min(30).max(1000).optional()
+          .describe("Closed bars to analyse. Default: 300"),
+        risk_percent: z.number().positive().max(10).optional()
+          .describe("Risk per trade as a percentage of equity, used only for sizing. Default: 0.5"),
+        min_reward_risk: z.number().min(0).max(20).optional()
+          .describe("Reject the plan when cost-adjusted tp1 is below this R multiple. Default: 1"),
+        allow_counter_bias: z.boolean().optional()
+          .describe("Plan against a contrary 1h/4h bias instead of refusing. Default: false"),
+        max_quote_age_ms: z.number().int().positive().optional()
+          .describe("Age after which the quote is flagged stale. Default: 60000"),
+        ...tradePlanAccountSchema,
+        confirm: z.boolean().optional()
+          .describe("Required when a requested timeframe is not displayed: permits a temporary, verified resolution switch. Default: false"),
+      },
+    },
+    async (args) =>
+      chartOperations.run(async () => {
+        try {
+          const account = args.account_equity === undefined
+            ? undefined
+            : {
+                equity: args.account_equity,
+                currency: args.account_currency ?? "USD",
+                quantity_step: args.quantity_step ?? 1,
+                minimum_quantity: args.minimum_quantity ?? 1,
+                quote_currency: args.quote_currency ?? null,
+              };
+          return jsonResult(await buildTradePlanForChart(tv, {
+            symbol: args.symbol,
+            timeframe: args.timeframe,
+            higherTimeframes: args.higher_timeframes,
+            chartIndex: args.chart_index,
+            count: args.count,
+            riskPercent: args.risk_percent,
+            minRewardRisk: args.min_reward_risk,
+            allowCounterBias: args.allow_counter_bias,
+            maxQuoteAgeMs: args.max_quote_age_ms,
+            account,
+            confirm: args.confirm,
+          }));
+        } catch (err) {
+          return errorResult(err);
+        }
+      }),
+  );
+
+  server.registerTool(
+    "draw_trade_plan_on_chart",
+    {
+      description:
+        "Draw the plan and/or the structure it came from on the chart, then verify the drawing " +
+        "appeared: plan entry/stop/target lines, swing labels (HH/HL/LH/LL), scored support and " +
+        "resistance zones, BOS/CHoCH markers and trendlines through the last two confirmed swings. " +
+        "Layers are opt-in via layers (default: plan only; structure or all for everything). " +
+        "Re-drawing the same plan replaces only the overlay this tool created; the user's own drawings " +
+        "are never touched. Without confirm=true it only reports what it would draw and remove. A " +
+        "refusal draws no plan layer but still draws any requested structure layer. The overlay is " +
+        "sized to the chart's own drawing budget (default 27 shapes including the user's), keeping the " +
+        "plan first and dropping the least important layers; capacity in the result says what fitted.",
+      inputSchema: {
+        symbol: SYMBOL_SCHEMA,
+        timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
+          .describe("Analysis timeframe. Default: 15"),
+        higher_timeframes: z.array(z.string().regex(/^[A-Za-z0-9]{1,8}$/)).min(0).max(3).optional(),
+        chart_index: z.number().int().nonnegative().optional(),
+        count: z.number().int().min(30).max(1000).optional(),
+        risk_percent: z.number().positive().max(10).optional(),
+        min_reward_risk: z.number().min(0).max(20).optional(),
+        allow_counter_bias: z.boolean().optional(),
+        layers: z.array(z.enum(["plan", "swings", "levels", "breaks", "trendlines", "structure", "all"])).min(1).max(7).optional()
+          .describe("What to draw. Default: plan only. structure = swings+levels+breaks+trendlines, all = everything"),
+        max_swings: z.number().int().min(1).max(24).optional()
+          .describe("Swing labels to draw, most recent first. Default: 12"),
+        max_levels: z.number().int().min(1).max(8).optional()
+          .describe("Scored support/resistance zones to draw, strongest first. Default: 4"),
+        max_breaks: z.number().int().min(1).max(8).optional()
+          .describe("Most recent BOS/CHoCH markers to draw. Default: 4"),
+        max_chart_shapes: z.number().int().min(3).max(500).optional()
+          .describe("Total drawings the chart accepts, including the user's own. Default: 27 (TV_MAX_CHART_SHAPES)"),
+        ...tradePlanAccountSchema,
+        confirm: z.boolean().optional()
+          .describe("Must be true when the drawing would change, and when a temporary timeframe switch is needed. Default: false"),
+      },
+    },
+    async (args) =>
+      chartOperations.run(async () => {
+        try {
+          const account = args.account_equity === undefined
+            ? undefined
+            : {
+                equity: args.account_equity,
+                currency: args.account_currency ?? "USD",
+                quantity_step: args.quantity_step ?? 1,
+                minimum_quantity: args.minimum_quantity ?? 1,
+                quote_currency: args.quote_currency ?? null,
+              };
+          const result = await buildTradePlanForChart(tv, {
+            symbol: args.symbol,
+            timeframe: args.timeframe,
+            higherTimeframes: args.higher_timeframes,
+            chartIndex: args.chart_index,
+            count: args.count,
+            riskPercent: args.risk_percent,
+            minRewardRisk: args.min_reward_risk,
+            allowCounterBias: args.allow_counter_bias,
+            account,
+            confirm: args.confirm,
+          });
+          if (result.status === "confirmation_required" || result.plan === null) return jsonResult(result);
+          const plan = result.plan;
+          const lastBarAt = plan.snapshot.last_bar_at;
+          const anchor = lastBarAt === null ? null : Math.floor(Date.parse(lastBarAt) / 1000);
+          const runDraw = () => applyPlanAnnotations(tv, {
+            plan,
+            symbol: result.symbol,
+            timeframe: result.timeframe,
+            chartIndex: result.chart_index,
+            anchorTime: Number.isFinite(anchor) ? anchor : null,
+            analysis: result.structure_analysis,
+            layers: resolveAnnotationLayers(args.layers),
+            maxSwings: args.max_swings,
+            maxLevels: args.max_levels,
+            maxBreaks: args.max_breaks,
+            maxChartShapes: args.max_chart_shapes,
+            confirm: args.confirm === true,
+          });
+          // Confirmed writes happen with the chart on the analysis timeframe: shape times outside
+          // the loaded bars are silently dropped, which would strand swing labels and trendlines.
+          const drawing = args.confirm === true
+            ? (await withChartOnAnalysisTimeframe(tv, {
+                symbol: result.symbol,
+                timeframe: result.timeframe,
+                chartIndex: result.chart_index,
+                confirm: true,
+              }, runDraw)).value
+            : await runDraw();
+          return jsonResult({
+            plan,
+            drawing,
+            structure: result.structure_analysis === null ? null : {
+              state: result.structure_analysis.swings.state,
+              atr: result.structure_analysis.atr,
+              swings: result.structure_analysis.swings.swings.length,
+              levels: result.structure_analysis.levels.levels.length,
+              breaks: result.structure_analysis.breaks.events.length,
+              signature: result.structure_analysis.signature,
+            },
+            chart_restored: result.chart_restored,
+          });
+        } catch (err) {
+          return errorResult(err);
+        }
+      }),
+  );
+
+  server.registerTool(
+    "get_chart_annotations",
+    {
+      description:
+        "Report which analysis drawing this server owns on one chart, how much of it is still " +
+        "present, and how many other shapes (the user's own lines, indicator drawings) exist or have " +
+        "been recorded for other charts. Read-only.",
+      inputSchema: {
+        symbol: SYMBOL_SCHEMA.optional()
+          .describe("Symbol the drawing was made for. Default: the chart's current symbol"),
+        timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
+          .describe("Analysis timeframe the drawing was made for. Default: 15, the same analysis timeframe the drawing tools use"),
+        chart_index: z.number().int().nonnegative().optional(),
+      },
+    },
+    async ({ symbol, timeframe, chart_index }) =>
+      chartOperations.run(async () => {
+        try {
+          const context = await tv.getChartContext();
+          const index = chart_index ?? context.activeChartIndex;
+          if (index === null) throw new Error("no active chart; provide chart_index explicitly");
+          const chart = context.charts.find((item) => item.index === index);
+          if (chart === undefined) throw new Error(`chart index ${index} is not in the layout`);
+          return jsonResult(await readPlanAnnotations(tv, {
+            symbol: symbol ?? chart.symbol,
+            timeframe: timeframe ?? "15",
+            chartIndex: index,
+          }));
+        } catch (err) {
+          return errorResult(err);
+        }
+      }),
+  );
+
+  server.registerTool(
+    "clear_chart_annotations",
+    {
+      description:
+        "Remove the analysis drawing this server created on one chart. Only shape ids recorded in " +
+        "its own registry are removed, so the user's drawings and indicator output stay untouched. " +
+        "Without confirm=true it reports how many shapes it would remove.",
+      inputSchema: {
+        symbol: SYMBOL_SCHEMA.optional()
+          .describe("Symbol the drawing was made for. Default: the chart's current symbol"),
+        timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
+          .describe("Analysis timeframe the drawing was made for. Default: 15, the same analysis timeframe the drawing tools use"),
+        chart_index: z.number().int().nonnegative().optional(),
+        confirm: z.boolean().optional().describe("Must be true to remove anything. Default: false"),
+      },
+    },
+    async ({ symbol, timeframe, chart_index, confirm }) =>
+      chartOperations.run(async () => {
+        try {
+          const context = await tv.getChartContext();
+          const index = chart_index ?? context.activeChartIndex;
+          if (index === null) throw new Error("no active chart; provide chart_index explicitly");
+          const chart = context.charts.find((item) => item.index === index);
+          if (chart === undefined) throw new Error(`chart index ${index} is not in the layout`);
+          return jsonResult(await clearPlanAnnotations(tv, {
+            symbol: symbol ?? chart.symbol,
+            timeframe: timeframe ?? "15",
+            chartIndex: index,
+            confirm: confirm === true,
+          }));
         } catch (err) {
           return errorResult(err);
         }

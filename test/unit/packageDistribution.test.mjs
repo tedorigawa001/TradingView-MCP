@@ -216,18 +216,26 @@ test('actual finalization and writer use Windows paths for success, identity dri
   }
 });
 
-test('the fixed 236 paths of the published 0.1.53 allowlist carry over unchanged',()=>{
+test('published paths stay fixed while development adds the chart and market structure modules',()=>{
   const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.54.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
     lock=JSON.parse(readFileSync(new URL('../../package-lock.json',import.meta.url))),
     previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.53.json',import.meta.url)));
-  assert.equal(validateManifest(m,p,lock).length,236);
+  const developmentPaths=[
+    'build/chartAnnotationRegistry.js','build/chartAnnotationService.js','build/chartAnnotations.js',
+    'build/marketStructure/breaks.js','build/marketStructure/index.js','build/marketStructure/indicators.js',
+    'build/marketStructure/levels.js','build/marketStructure/pivots.js','build/marketStructure/plan.js',
+    'build/marketStructure/service.js','build/marketStructure/swings.js'
+  ];
+  const releasePackage={...p,files:m.files};
+  assert.equal(validateManifest(m,releasePackage,lock).length,236);
   assert.deepEqual([m.files,m.pathCount,m.pathsSha256,m.excluded,m.requiredShared],
     [previous.files,previous.pathCount,previous.pathsSha256,previous.excluded,previous.requiredShared]);
-  // Only the two version fields differ, so the published 0.1.53 allowlist fails on its version.
+  // Only the two version fields differ between the published 0.1.53 and 0.1.54 allowlists.
   assert.deepEqual({...m,targetVersion:'0.1.53',verificationVersion:'0.1.53'},previous);
-  assert.throws(()=>validateManifest(previous,p,lock),/version_change/);
+  assert.throws(()=>validateManifest(previous,releasePackage,lock),/version_change/);
+  assert.deepEqual(p.files,[...m.files,...developmentPaths].sort());
   for(const mutation of ['swap','missing','version','bin']){
-    const a=structuredClone(m),b=structuredClone(p);
+    const a=structuredClone(m),b=structuredClone(releasePackage);
     if(mutation==='swap')a.files[0]='build/not-approved.js';
     if(mutation==='missing')b.files=b.files.slice(1);
     if(mutation==='version')b.version='0.1.53';
