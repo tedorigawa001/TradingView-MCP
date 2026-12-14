@@ -166,6 +166,26 @@ These five tools exist to answer one question — what is the entry, the stop an
 
 A plan binds to a 15m analysis (configurable) filtered by 1h/4h structure, and returns `status:"no_plan"` with a reason instead of an invented entry when there is no directional structure, the stop would sit inside one ATR, the first target is below the reward/risk floor after spread, or the idea is against the higher-timeframe bias. Read-only structure/plan tools use `confirm:true` for a temporary resolution switch. The drawing tool separates this permission into `confirm_chart_switch:true`; its `confirm:true` only authorizes the drawing, allowing a preview after the temporary switch is approved.
 
+The thresholds behind a plan are defaults that `rules` can override per call on `get_trade_plan` and `draw_trade_plan_on_chart`. A rule that is left out keeps its default. An unknown name or a value outside its range is refused before the chart is read. Every plan and every refusal lists the values it used in `plan.rules.applied` and the changed names in `plan.rules.overridden`, and changed rules are part of `plan_id`. The level score and the confidence score keep their fixed weights. Rules fitted to past bars make a plan look better than it is, so compare plans only under the same rules.
+
+| Rule | Default | Range | Meaning |
+|---|---|---|---|
+| `range_break_inherit_bars` | 10 | 0 to 200 | In a range, take the direction from a break that is at most this many bars old. |
+| `opposing_break_block_bars` | 3 | 0 to 50 | Refuse the plan when a break against its direction is at most this many bars old. |
+| `fresh_break_bars` | 60 | 1 to 500 | A break in the plan's direction at most this many bars old counts as fresh in the confidence score. |
+| `stop_buffer_atr` | 0.25 | 0 to 5 | Distance of the stop beyond the invalidating swing, in ATR. The spread stays the floor. |
+| `min_stop_atr` | 1 | 0 to 10 | Refuse the plan when the stop is closer to the entry than this many ATR. |
+| `min_stop_spreads` | 3 | 0 to 50 | Refuse the plan when the stop is closer to the entry than this many spreads. |
+| `max_stop_atr` | 6 | 0.1 to 50 | Warn when the stop is wider than this many ATR. |
+| `chase_atr` | 1.5 | 0 to 20 | Flag a market entry as chasing when price is more than this many ATR beyond the break level. |
+| `target_min_distance_atr` | 0.25 | 0 to 10 | A level qualifies as a target only when it is more than this many ATR beyond the entry. |
+| `target_min_level_score` | 25 | 0 to 100 | Lowest level score that qualifies as a target. |
+| `target_min_separation_atr` | 0.2 | 0 to 10 | Smallest distance between the two targets, in ATR. |
+| `fallback_target_r` | 2 | 0.1 to 20 | R multiple of the first target when no level qualifies. |
+| `entry_slippage_spreads` | 0.25 | 0 to 5 | Assumed slippage of a market entry, in spreads. |
+| `stop_slippage_spreads` | 0.5 | 0 to 5 | Assumed slippage at the stop, in spreads. |
+| `target_slippage_spreads` | 0.25 | 0 to 5 | Assumed slippage at a target, in spreads. |
+
 `get_chart_annotations` and `clear_chart_annotations` key the overlay on the analysis timeframe (default `15`, the same default the drawing tools use) and fall back to the most recently updated drawing for the same chart and symbol, reporting `matched_by` as `exact`, `chart_symbol` or `none` — so an overlay drawn from a 15m analysis is still found and clearable while the chart shows 1m.
 
 Drawing ownership is a registry under `~/.tradingview-mcp/chart-annotations.json` (override with `TRADINGVIEW_MCP_CHART_ANNOTATIONS_PATH`), not text markers: cleanup intersects recorded ids with what the chart actually holds. After drawing, a new id is recorded only when its type, text, and points match a requested annotation, so unrelated user drawings and indicator output are not recorded or deleted. Redrawing the same plan is a no-op; a new plan replaces only the previous overlay.

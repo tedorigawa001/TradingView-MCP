@@ -12721,3 +12721,76 @@ test('backtest_risk_forecast: the description says what the tool does and does n
     assert.ok(description.includes(phrase), phrase);
   }
 });
+
+test("get_trade_plan and draw_trade_plan_on_chart take the same bounded rules and report them in the plan", async (t) => {
+  const waypoints = [100, 110, 104, 118, 108, 126, 112, 132];
+  const closes = [];
+  for (let segment = 0; segment < waypoints.length - 1; segment++) {
+    for (let step = 0; step < 4; step++) closes.push(waypoints[segment] + (waypoints[segment + 1] - waypoints[segment]) * (step / 4));
+  }
+  closes.push(waypoints.at(-1));
+  const bars = closes.map((close, index) => {
+    const time = 1_700_000_000 + index * 900;
+    return { time, timeIso: new Date(time * 1000).toISOString(), open: close, high: close + 0.05, low: close - 0.05, close, volume: null };
+  });
+  // The drawing preview reads the annotation registry; keep that read inside a temporary directory.
+  const directory = await mkdtemp(join(tmpdir(), "tv-plan-rules-"));
+  const previousPath = process.env.TRADINGVIEW_MCP_CHART_ANNOTATIONS_PATH;
+  process.env.TRADINGVIEW_MCP_CHART_ANNOTATIONS_PATH = join(directory, "registry.json");
+  t.after(async () => {
+    if (previousPath === undefined) delete process.env.TRADINGVIEW_MCP_CHART_ANNOTATIONS_PATH;
+    else process.env.TRADINGVIEW_MCP_CHART_ANNOTATIONS_PATH = previousPath;
+    await rm(directory, { recursive: true, force: true });
+  });
+  let reads = 0;
+  const client = await connectedClient(makeDeps({ tv: {
+    getChartContext: async () => ({ layoutName: "FX", activeChartIndex: 0, chartsCount: 1,
+      charts: [{ index: 0, symbol: "OANDA:EURUSD", resolution: "15", studies: [] }] }),
+    getReplayStatus: async () => ({ available: true, started: false, toolbarVisible: false }),
+    getOhlcv: async () => { reads += 1; return { symbol: "OANDA:EURUSD", resolution: "15", count: bars.length, bars }; },
+    getExecutionQuotes: async () => [],
+    listChartShapes: async () => [],
+  } }));
+  t.after(() => client.close());
+
+  const tools = (await client.listTools()).tools;
+  const planRules = tools.find((tool) => tool.name === "get_trade_plan").inputSchema.properties.rules;
+  const drawRules = tools.find((tool) => tool.name === "draw_trade_plan_on_chart").inputSchema.properties.rules;
+  assert.deepEqual(drawRules, planRules);
+  assert.equal(planRules.type, "object");
+  assert.equal(planRules.additionalProperties, false);
+  assert.deepEqual(Object.keys(planRules.properties), [
+    "range_break_inherit_bars", "opposing_break_block_bars", "fresh_break_bars", "stop_buffer_atr", "min_stop_atr",
+    "min_stop_spreads", "max_stop_atr", "chase_atr", "target_min_distance_atr", "target_min_level_score",
+    "target_min_separation_atr", "fallback_target_r", "entry_slippage_spreads", "stop_slippage_spreads",
+    "target_slippage_spreads",
+  ]);
+  const bounds = (name) => [planRules.properties[name].type, planRules.properties[name].minimum, planRules.properties[name].maximum];
+  assert.deepEqual(bounds("stop_buffer_atr"), ["number", 0, 5]);
+  assert.deepEqual(bounds("fresh_break_bars"), ["integer", 1, 500]);
+  assert.deepEqual(bounds("target_min_level_score"), ["number", 0, 100]);
+  assert.match(planRules.properties.target_min_level_score.description, /^Lowest level score that qualifies as a target\. Default: 25$/);
+  assert.equal((planRules.required ?? []).length, 0);
+
+  const base = { symbol: "OANDA:EURUSD", timeframe: "15", higher_timeframes: [] };
+  const planned = await client.callTool({ name: "get_trade_plan", arguments: { ...base, rules: { min_stop_atr: 2, stop_buffer_atr: 0.5 } } });
+  assert.notEqual(planned.isError, true, planned.content[0].text);
+  const plan = JSON.parse(planned.content[0].text).plan;
+  assert.deepEqual(plan.rules.overridden, ["min_stop_atr", "stop_buffer_atr"]);
+  assert.deepEqual([plan.rules.applied.min_stop_atr, plan.rules.applied.stop_buffer_atr, plan.rules.applied.chase_atr], [2, 0.5, 1.5]);
+
+  const drawn = await client.callTool({ name: "draw_trade_plan_on_chart", arguments: { ...base, rules: { chase_atr: 3 } } });
+  assert.notEqual(drawn.isError, true, drawn.content[0].text);
+  const drawing = JSON.parse(drawn.content[0].text);
+  assert.deepEqual(drawing.plan.rules.overridden, ["chase_atr"]);
+  assert.equal(drawing.drawing.preview, true);
+
+  const before = reads;
+  for (const name of ["get_trade_plan", "draw_trade_plan_on_chart"]) {
+    for (const rules of [{ stop_bufer_atr: 0.5 }, { stop_buffer_atr: 5.1 }, { fresh_break_bars: 2.5 }, { min_stop_atr: "2" }]) {
+      const refused = await client.callTool({ name, arguments: { ...base, rules } });
+      assert.equal(refused.isError, true, `${name} ${JSON.stringify(rules)}`);
+    }
+  }
+  assert.equal(reads, before, "a refused rule never reaches the chart");
+});

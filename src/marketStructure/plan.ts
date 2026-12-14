@@ -42,7 +42,8 @@ export type TradePlanInput = {
   };
   riskPercent?: number;
   minRewardRisk?: number;
-  maxStopAtr?: number;
+  /** Overrides of the plan thresholds; a rule that is left out keeps its default. */
+  rules?: Partial<TradePlanRules> | null;
   allowCounterBias?: boolean;
   maxQuoteAgeMs?: number;
   roundTripFeePrice?: number;
@@ -81,6 +82,8 @@ export type TradePlanResult = {
   reason_detail: string | null;
   direction: PlanDirection | null;
   data_use: { mode: "analysis_assist_only"; order_execution: "not_supported"; automated_trading_decision: "not_permitted" };
+  /** Every threshold this plan was built with, and the names of those that differ from the default. */
+  rules: { applied: TradePlanRules; overridden: string[] };
   snapshot: {
     symbol: string;
     timeframe: string;
@@ -142,8 +145,99 @@ export type TradePlanResult = {
 
 const DEFAULT_RISK_PERCENT = 0.5;
 const DEFAULT_MIN_RR = 1;
-const DEFAULT_MAX_STOP_ATR = 6;
-const FRESH_BREAK_BARS = 60;
+
+/** The thresholds a plan is built with. Each can be overridden per call through `rules`. */
+export type TradePlanRules = {
+  range_break_inherit_bars: number;
+  opposing_break_block_bars: number;
+  fresh_break_bars: number;
+  stop_buffer_atr: number;
+  min_stop_atr: number;
+  min_stop_spreads: number;
+  max_stop_atr: number;
+  chase_atr: number;
+  target_min_distance_atr: number;
+  target_min_level_score: number;
+  target_min_separation_atr: number;
+  fallback_target_r: number;
+  entry_slippage_spreads: number;
+  stop_slippage_spreads: number;
+  target_slippage_spreads: number;
+};
+
+export type TradePlanRuleSpec = { default: number; min: number; max: number; integer: boolean; description: string };
+
+/** Default, allowed range and meaning of every rule. The MCP input schema is generated from this. */
+export const TRADE_PLAN_RULE_SPECS: Readonly<Record<keyof TradePlanRules, TradePlanRuleSpec>> = Object.freeze({
+  range_break_inherit_bars: { default: 10, min: 0, max: 200, integer: true,
+    description: "In a range, take the direction from a break that is at most this many bars old." },
+  opposing_break_block_bars: { default: 3, min: 0, max: 50, integer: true,
+    description: "Refuse the plan when a break against its direction is at most this many bars old." },
+  fresh_break_bars: { default: 60, min: 1, max: 500, integer: true,
+    description: "A break in the plan's direction at most this many bars old counts as fresh in the confidence score." },
+  stop_buffer_atr: { default: 0.25, min: 0, max: 5, integer: false,
+    description: "Distance of the stop beyond the invalidating swing, in ATR. The spread stays the floor." },
+  min_stop_atr: { default: 1, min: 0, max: 10, integer: false,
+    description: "Refuse the plan when the stop is closer to the entry than this many ATR." },
+  min_stop_spreads: { default: 3, min: 0, max: 50, integer: false,
+    description: "Refuse the plan when the stop is closer to the entry than this many spreads." },
+  max_stop_atr: { default: 6, min: 0.1, max: 50, integer: false,
+    description: "Warn when the stop is wider than this many ATR." },
+  chase_atr: { default: 1.5, min: 0, max: 20, integer: false,
+    description: "Flag a market entry as chasing when price is more than this many ATR beyond the break level." },
+  target_min_distance_atr: { default: 0.25, min: 0, max: 10, integer: false,
+    description: "A level qualifies as a target only when it is more than this many ATR beyond the entry." },
+  target_min_level_score: { default: 25, min: 0, max: 100, integer: false,
+    description: "Lowest level score that qualifies as a target." },
+  target_min_separation_atr: { default: 0.2, min: 0, max: 10, integer: false,
+    description: "Smallest distance between the two targets, in ATR." },
+  fallback_target_r: { default: 2, min: 0.1, max: 20, integer: false,
+    description: "R multiple of the first target when no level qualifies." },
+  entry_slippage_spreads: { default: 0.25, min: 0, max: 5, integer: false,
+    description: "Assumed slippage of a market entry, in spreads." },
+  stop_slippage_spreads: { default: 0.5, min: 0, max: 5, integer: false,
+    description: "Assumed slippage at the stop, in spreads." },
+  target_slippage_spreads: { default: 0.25, min: 0, max: 5, integer: false,
+    description: "Assumed slippage at a target, in spreads." },
+});
+
+export const TRADE_PLAN_RULE_NAMES = Object.freeze(Object.keys(TRADE_PLAN_RULE_SPECS) as Array<keyof TradePlanRules>);
+
+export const DEFAULT_TRADE_PLAN_RULES: Readonly<TradePlanRules> = Object.freeze(
+  Object.fromEntries(TRADE_PLAN_RULE_NAMES.map((name) => [name, TRADE_PLAN_RULE_SPECS[name].default])) as TradePlanRules,
+);
+
+/**
+ * Merge rule overrides over the defaults. An unknown name or a value outside its range is an
+ * error, never a silent fallback: a plan must not look as if it used a rule it ignored.
+ * `overridden` lists the names whose applied value differs from the default, sorted.
+ */
+export function resolveTradePlanRules(overrides?: unknown): { applied: TradePlanRules; overridden: string[] } {
+  const applied: TradePlanRules = { ...DEFAULT_TRADE_PLAN_RULES };
+  const overridden: string[] = [];
+  if (overrides === undefined || overrides === null) return { applied, overridden };
+  if (typeof overrides !== "object" || Array.isArray(overrides)) {
+    throw new Error("rules must be an object of rule names and numbers");
+  }
+  for (const [name, value] of Object.entries(overrides)) {
+    if (!Object.prototype.hasOwnProperty.call(TRADE_PLAN_RULE_SPECS, name)) {
+      throw new Error(`unknown trade plan rule: ${name}`);
+    }
+    if (value === undefined) continue;
+    const key = name as keyof TradePlanRules;
+    const spec = TRADE_PLAN_RULE_SPECS[key];
+    if (
+      typeof value !== "number" || !Number.isFinite(value) || value < spec.min || value > spec.max ||
+      (spec.integer && !Number.isInteger(value))
+    ) {
+      throw new Error(`rule ${name} must be ${spec.integer ? "an integer" : "a number"} in [${spec.min}, ${spec.max}]`);
+    }
+    applied[key] = value;
+    if (value !== spec.default) overridden.push(name);
+  }
+  overridden.sort();
+  return { applied, overridden };
+}
 
 function planHash(parts: unknown): string {
   return createHash("sha1").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
@@ -171,10 +265,11 @@ function biasOf(higher: HigherTimeframeState[]) {
 }
 
 /** Nearest level strictly beyond `entry` in the trade direction, filtered to those worth drawing. */
-function targetCandidates(levels: KeyLevel[], entry: number, direction: PlanDirection, atr: number) {
+function targetCandidates(levels: KeyLevel[], entry: number, direction: PlanDirection, atr: number, rules: TradePlanRules) {
+  const distance = atr * rules.target_min_distance_atr;
   return levels
-    .filter((level) => (direction === "long" ? level.price > entry + atr * 0.25 : level.price < entry - atr * 0.25))
-    .filter((level) => level.score >= 25)
+    .filter((level) => (direction === "long" ? level.price > entry + distance : level.price < entry - distance))
+    .filter((level) => level.score >= rules.target_min_level_score)
     .sort((left, right) =>
       direction === "long" ? left.price - right.price : right.price - left.price,
     );
@@ -222,7 +317,11 @@ function confidenceOf(input: {
 export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   const riskPercent = input.riskPercent ?? DEFAULT_RISK_PERCENT;
   const minRr = input.minRewardRisk ?? DEFAULT_MIN_RR;
-  const maxStopAtr = input.maxStopAtr ?? DEFAULT_MAX_STOP_ATR;
+  const { applied: rules, overridden } = resolveTradePlanRules(input.rules);
+  // Only the overridden rules enter the plan id, so default plans keep their ids when a rule is added.
+  const ruleIdentity = overridden.length === 0
+    ? {}
+    : { rules: Object.fromEntries(overridden.map((name) => [name, rules[name as keyof TradePlanRules]])) };
   const roundTripFee = input.roundTripFeePrice ?? 0;
   if (!Number.isFinite(riskPercent) || riskPercent <= 0 || riskPercent > 10) {
     throw new Error("risk_percent must be in (0, 10]");
@@ -259,6 +358,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       order_execution: "not_supported" as const,
       automated_trading_decision: "not_permitted" as const,
     },
+    rules: { applied: rules, overridden },
     snapshot: {
       symbol: input.symbol,
       timeframe: input.timeframe,
@@ -305,7 +405,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
 
   const noPlan = (reason: string, detail: string | null, direction: PlanDirection | null = null): TradePlanResult => ({
     ...base,
-    plan_id: planHash({ symbol: input.symbol, timeframe: input.timeframe, last: lastBar.time, reason, direction }),
+    plan_id: planHash({ symbol: input.symbol, timeframe: input.timeframe, last: lastBar.time, reason, direction, ...ruleIdentity }),
     status: "no_plan",
     reason,
     reason_detail: detail,
@@ -347,10 +447,10 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   if (analysis.swings.state === "range") {
     const fresh = analysis.breaks.latest;
     const freshBars = fresh === null ? null : bars.length - 1 - fresh.bar_index;
-    if (fresh === null || freshBars === null || freshBars > 10) {
+    if (fresh === null || freshBars === null || freshBars > rules.range_break_inherit_bars) {
       return noPlan(
         "no_directional_structure",
-        `${analysis.swings.state_basis}; no break inside the last 10 bars to inherit direction from`,
+        `${analysis.swings.state_basis}; no break inside the last ${rules.range_break_inherit_bars} bars to inherit direction from`,
       );
     }
   }
@@ -364,7 +464,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   else direction = latest!.direction === "bullish" ? "long" : "short";
 
   const oppositeFresh =
-    latest !== null && barsSinceBreak !== null && barsSinceBreak <= 3 &&
+    latest !== null && barsSinceBreak !== null && barsSinceBreak <= rules.opposing_break_block_bars &&
     (direction === "long" ? latest.direction === "bearish" : latest.direction === "bullish");
   if (oppositeFresh) {
     return noPlan(
@@ -386,7 +486,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
 
   const sameDirectionBreak =
     latest !== null && (latest.direction === "bullish" ? "long" : "short") === direction ? latest : null;
-  const freshBreak = sameDirectionBreak !== null && barsSinceBreak !== null && barsSinceBreak <= FRESH_BREAK_BARS;
+  const freshBreak = sameDirectionBreak !== null && barsSinceBreak !== null && barsSinceBreak <= rules.fresh_break_bars;
   const breakLevel = sameDirectionBreak?.level ?? (direction === "long" ? base.structure.pending.above : base.structure.pending.below);
   if (breakLevel === null || breakLevel === undefined) {
     return noPlan(
@@ -408,13 +508,14 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
     );
   }
 
-  const buffer = Math.max(atr * 0.25, spread ?? 0);
+  const buffer = Math.max(atr * rules.stop_buffer_atr, spread ?? 0);
   const stopPrice = direction === "long" ? stopSwing.price - buffer : stopSwing.price + buffer;
 
   // Entry: market only once the break is fact; otherwise a limit at the level that would confirm it.
   const brokeAlready = direction === "long" ? lastClose > breakLevel : lastClose < breakLevel;
+  const chaseDistance = atr * rules.chase_atr;
   const chase =
-    direction === "long" ? lastClose > breakLevel + atr * 1.5 : lastClose < breakLevel - atr * 1.5;
+    direction === "long" ? lastClose > breakLevel + chaseDistance : lastClose < breakLevel - chaseDistance;
 
   const entryOf = (style: "market" | "limit", price: number, basis: string, trigger: string | null): PlanEntry | null => {
     const riskDistance = direction === "long" ? price - stopPrice : stopPrice - price;
@@ -461,24 +562,25 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   }
   const riskDistance = primary.risk_distance;
   const riskAtr = riskDistance / atr;
-  if (riskDistance < Math.max(atr, (spread ?? 0) * 3)) {
+  if (riskDistance < Math.max(atr * rules.min_stop_atr, (spread ?? 0) * rules.min_stop_spreads)) {
     return noPlan(
       "stop_inside_noise",
-      `stop distance ${riskDistance.toFixed(5)} is below one ATR (${atr.toFixed(5)}) or three spreads`,
+      `stop distance ${riskDistance.toFixed(5)} is below ${rules.min_stop_atr} ATR ` +
+        `(${(atr * rules.min_stop_atr).toFixed(5)}) or ${rules.min_stop_spreads} spreads`,
       direction,
     );
   }
-  if (riskAtr > maxStopAtr) {
+  if (riskAtr > rules.max_stop_atr) {
     warnings.push(`stop_wide:${riskAtr.toFixed(1)}_atr`);
   }
   if (chase) warnings.push("market_entry_chasing_extension");
 
-  const candidates = targetCandidates(analysis.levels.levels, primary.price, direction, atr);
+  const candidates = targetCandidates(analysis.levels.levels, primary.price, direction, atr, rules);
   const picked: KeyLevel[] = [];
   for (const candidate of candidates) {
     if (picked.length >= 2) break;
     const previous = picked.at(-1);
-    if (previous !== undefined && Math.abs(candidate.price - previous.price) < atr * 0.2) continue;
+    if (previous !== undefined && Math.abs(candidate.price - previous.price) < atr * rules.target_min_separation_atr) continue;
     picked.push(candidate);
   }
 
@@ -494,7 +596,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
     return { price, basis: `${fallbackR}R measured-move fallback: no qualifying structural level`, level: null };
   };
 
-  const tp1 = targetPrice(picked[0] ?? null, 2);
+  const tp1 = targetPrice(picked[0] ?? null, rules.fallback_target_r);
   const tp2 = picked[1] !== undefined
     ? targetPrice(picked[1], 3)
     : {
@@ -524,9 +626,9 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
           target_price: target.price,
           bid: quote.bid,
           ask: quote.ask,
-          entry_slippage_price: primary.style === "market" ? quote.spread_price * 0.25 : 0,
-          stop_slippage_price: quote.spread_price * 0.5,
-          target_slippage_price: quote.spread_price * 0.25,
+          entry_slippage_price: primary.style === "market" ? quote.spread_price * rules.entry_slippage_spreads : 0,
+          stop_slippage_price: quote.spread_price * rules.stop_slippage_spreads,
+          target_slippage_price: quote.spread_price * rules.target_slippage_spreads,
           round_trip_fee_price: roundTripFee,
         });
         costAdjusted = Number(modelled.net.reward_to_risk.toFixed(3));
@@ -645,6 +747,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       entries: [marketEntry?.price ?? null, limitEntry?.price ?? null, conditionalEntry?.price ?? null],
       stop: stopPrice,
       targets: targets.map((target) => target.price),
+      ...ruleIdentity,
     }),
     status: brokeAlready ? "plan" : "conditional",
     reason: null,
@@ -668,7 +771,8 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       spread_price: spread,
       assumptions: [
         "Targets are priced at the level itself, not at the first touch of a zone.",
-        "Cost-adjusted R uses the supplied bid/ask with entry slippage 0.25 spread (market entries only), stop 0.5 spread, target 0.25 spread.",
+        `Cost-adjusted R uses the supplied bid/ask with entry slippage ${rules.entry_slippage_spreads} spread ` +
+          `(market entries only), stop ${rules.stop_slippage_spreads} spread, target ${rules.target_slippage_spreads} spread.`,
         "Breakeven win rate is cost-adjusted tp1 R only; it ignores tp2 and partial-fill behaviour.",
       ],
     },

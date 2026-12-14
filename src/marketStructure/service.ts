@@ -4,8 +4,8 @@ import { assertChartState, symbolSatisfies, withTemporaryChartState } from "../c
 import { CLOSED_MTF_TIMEFRAMES, selectClosedNativeBars } from "../closedMtfSummary.js";
 import { getInstrumentMetadata } from "../instrumentMetadata.js";
 import { analyzeMarketStructure } from "./index.js";
-import { buildTradePlan } from "./plan.js";
-import type { HigherTimeframeState, PlanQuote, TradePlanResult } from "./plan.js";
+import { buildTradePlan, resolveTradePlanRules } from "./plan.js";
+import type { HigherTimeframeState, PlanQuote, TradePlanResult, TradePlanRules } from "./plan.js";
 
 /** Only the chart operations the plan needs; a narrower surface is easier to fake in tests. */
 type PlanChartApi = Pick<
@@ -23,6 +23,8 @@ export type TradePlanServiceOptions = {
   minRewardRisk?: number;
   allowCounterBias?: boolean;
   maxQuoteAgeMs?: number;
+  /** Overrides of the plan thresholds; see TRADE_PLAN_RULE_SPECS. */
+  rules?: Partial<TradePlanRules> | null;
   account?: {
     equity: number;
     currency: string;
@@ -296,6 +298,8 @@ export async function buildTradePlanForChart(
   if (!Number.isInteger(count) || count < 30 || count > 1000) {
     throw new Error("trade plan bar count must be an integer between 30 and 1000");
   }
+  // Reject a bad rule before the chart is read or switched.
+  resolveTradePlanRules(options.rules);
 
   await assertNoReplay(tv);
   const { chartIndex, original, layout } = await preflight(tv, options.symbol, options.chartIndex);
@@ -383,6 +387,7 @@ export async function buildTradePlanForChart(
     minRewardRisk: options.minRewardRisk,
     allowCounterBias: options.allowCounterBias,
     maxQuoteAgeMs: options.maxQuoteAgeMs,
+    rules: options.rules,
     account: options.account,
   });
 

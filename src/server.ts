@@ -75,6 +75,8 @@ import { captureNativeBarEvidence } from "./nativeBarCapture.js";
 import { nativeBarTargetsSchema, nativeBarId, nativeBarHash, nativeBarTimestamp, NATIVE_BAR_SYMBOLS } from "./nativeBarEvidence.js";
 import { buildOhlcvKeyLevels } from "./ohlcvKeyLevels.js";
 import { buildChartStructure, buildTradePlanForChart, withChartOnAnalysisTimeframe } from "./marketStructure/service.js";
+import { TRADE_PLAN_RULE_SPECS } from "./marketStructure/plan.js";
+import type { TradePlanRules } from "./marketStructure/plan.js";
 import { applyPlanAnnotations, clearPlanAnnotations, readPlanAnnotations } from "./chartAnnotationService.js";
 import { resolveAnnotationLayers } from "./chartAnnotations.js";
 import { buildMovingAverageContext } from "./movingAverageContext.js";
@@ -11616,6 +11618,21 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       }),
   );
 
+  // One optional, bounded number per rule, generated from the rule table so the two cannot drift.
+  const tradePlanRulesSchema = z.object(
+    Object.fromEntries(
+      Object.entries(TRADE_PLAN_RULE_SPECS).map(([name, spec]) => [
+        name,
+        (spec.integer ? z.number().int() : z.number()).min(spec.min).max(spec.max).optional()
+          .describe(`${spec.description} Default: ${spec.default}`),
+      ]),
+    ),
+  ).strict().optional()
+    .describe(
+      "Overrides of the thresholds the plan is built with. A rule that is left out keeps its default. " +
+      "The result lists every applied value in plan.rules.applied and the changed names in plan.rules.overridden.",
+    );
+
   const tradePlanAccountSchema = {
     account_equity: z.number().positive().optional()
       .describe("Account equity in account_currency. Without it the plan is returned unsized."),
@@ -11688,6 +11705,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           .describe("Plan against a contrary 1h/4h bias instead of refusing. Default: false"),
         max_quote_age_ms: z.number().int().positive().optional()
           .describe("Age after which the quote is flagged stale. Default: 60000"),
+        rules: tradePlanRulesSchema,
         ...tradePlanAccountSchema,
         confirm: z.boolean().optional()
           .describe("Required when a requested timeframe is not displayed: permits a temporary, verified resolution switch. Default: false"),
@@ -11715,6 +11733,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
             minRewardRisk: args.min_reward_risk,
             allowCounterBias: args.allow_counter_bias,
             maxQuoteAgeMs: args.max_quote_age_ms,
+            rules: args.rules as Partial<TradePlanRules> | undefined,
             account,
             confirm: args.confirm,
           }));
@@ -11762,6 +11781,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           .describe("Optional total drawing limit, including the user's own. If omitted, no chart-wide cap is applied."),
         confirm_chart_switch: z.boolean().optional()
           .describe("Must be true to permit a temporary timeframe switch. Does not authorize drawing. Default: false"),
+        rules: tradePlanRulesSchema,
         ...tradePlanAccountSchema,
         confirm: z.boolean().optional()
           .describe("Must be true to create or replace drawings. Without it, the tool only previews. Default: false"),
@@ -11788,6 +11808,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
             riskPercent: args.risk_percent,
             minRewardRisk: args.min_reward_risk,
             allowCounterBias: args.allow_counter_bias,
+            rules: args.rules as Partial<TradePlanRules> | undefined,
             account,
             confirm: args.confirm_chart_switch,
           });
