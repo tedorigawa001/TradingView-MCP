@@ -11756,7 +11756,10 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "are never touched. Without confirm=true it only reports what it would draw and remove. " +
         "confirm_chart_switch separately permits a temporary timeframe switch; it does not authorize " +
         "drawing, so previews remain useful without drawing permission. " +
-        "A refusal draws no plan layer but still draws any requested structure layer. The overlay is " +
+        "A refusal draws no plan layer but still draws any requested structure layer. Structure shapes " +
+        "name bars: each is placed on its bar, with the chart's own time conversion on daily and weekly " +
+        "charts, and created[].bar_anchor says whether the chart confirmed that bar. A shape on another " +
+        "bar fails the drawing and is removed. The overlay is " +
         "capped only when max_chart_shapes or TV_MAX_CHART_SHAPES is configured, keeping the plan first " +
         "and dropping the least important layers; capacity in the result says what fitted.",
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },

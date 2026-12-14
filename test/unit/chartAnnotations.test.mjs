@@ -189,21 +189,180 @@ test("trendlines join the last two confirmed swings on each side", () => {
   }
 });
 
-test("on a daily or weekly timeframe only the plan is drawn, and every skipped layer says why", () => {
-  for (const timeframe of ["1D", "1W"]) {
+test("the structure layers are built on every timeframe, and only their shapes name bars", () => {
+  const intraday = buildPlanAnnotations(plan(), STRUCTURE_OPTIONS);
+  const keys = intraday.specs.map((spec) => spec.key);
+  assert.deepEqual(keys.map((key) => key.slice(0, key.indexOf(":"))), [
+    "plan", "plan", "plan", "plan", "swing", "swing", "swing", "swing", "level", "break", "trendline", "trendline",
+  ]);
+  for (const timeframe of ["1", "15", "240", "1D", "1W"]) {
     const annotations = buildPlanAnnotations(plan(), { ...STRUCTURE_OPTIONS, timeframe });
-    assert.deepEqual(annotations.specs.map((spec) => spec.key), ["plan:entry", "plan:stop", "plan:tp1", "plan:tp2"]);
-    assert.deepEqual(annotations.skipped, ["swings", "levels", "breaks", "trendlines"]
-      .map((layer) => `bar_time_anchor_unverified_on_${timeframe}:${layer}`));
+    assert.deepEqual(annotations.specs.map((spec) => spec.key), keys, timeframe);
+    assert.deepEqual(annotations.skipped, [], timeframe);
+    assert.equal(annotations.signature, intraday.signature, timeframe);
+    for (const spec of annotations.specs) {
+      // A plan line is horizontal and has no bar; every structure shape must sit on its bars.
+      assert.equal(spec.bar_anchored, spec.key.startsWith("plan:") ? undefined : true, `${timeframe} ${spec.key}`);
+      assert.equal(Object.hasOwn(spec, "bar_anchored"), !spec.key.startsWith("plan:"), `${timeframe} ${spec.key}`);
+    }
   }
   const onlyLevels = buildPlanAnnotations(plan(), { ...STRUCTURE_OPTIONS, timeframe: "1W", layers: ["levels"] });
-  assert.deepEqual([onlyLevels.specs.length, onlyLevels.skipped], [0, ["bar_time_anchor_unverified_on_1W:levels"]]);
-  for (const timeframe of ["1", "15", "240"]) {
-    const annotations = buildPlanAnnotations(plan(), { ...STRUCTURE_OPTIONS, timeframe });
-    assert.ok(annotations.specs.some((spec) => spec.key.startsWith("swing:")), timeframe);
-    assert.ok(annotations.specs.some((spec) => spec.key.startsWith("trendline:")), timeframe);
-    assert.equal(annotations.skipped.some((item) => item.startsWith("bar_time_anchor_unverified")), false);
+  assert.deepEqual([onlyLevels.specs.map((spec) => spec.key), onlyLevels.skipped], [["level:level:1"], []]);
+  const withoutAnalysis = buildPlanAnnotations(plan(), { ...OPTIONS, timeframe: "1D", layers: ["swings", "trendlines"] });
+  assert.deepEqual([withoutAnalysis.specs.length, withoutAnalysis.skipped],
+    [0, ["structure_unavailable_for_layer:swings", "structure_unavailable_for_layer:trendlines"]]);
+});
+
+// A chart whose answer about each bar-anchored request is chosen by the test: "verified",
+// "mismatch", "unverified", "silent" (no bar_anchor at all), "no_position" (no spec_index) or
+// "verified_no_position" (says verified but not for which request).
+function anchorChart(anchorFor) {
+  const live = new Set(["user-1"]);
+  const batches = [];
+  let counter = 0;
+  return {
+    live,
+    batches,
+    async listChartShapes() {
+      return [...live].map((id) => ({ id, name: "shape" }));
+    },
+    async createChartShapes(specs) {
+      const offset = batches.reduce((total, batch) => total + batch.length, 0);
+      batches.push(specs);
+      const added = specs.map((spec, specIndex) => {
+        const id = "s" + (++counter);
+        live.add(id);
+        const answer = spec.bar_anchored === true ? anchorFor(offset + specIndex, spec) : "silent";
+        const positioned = answer !== "no_position" && answer !== "verified_no_position";
+        return {
+          id,
+          name: spec.shape,
+          ...(positioned ? { spec_index: specIndex } : {}),
+          ...(answer === "silent" || answer === "no_position" ? {} : { bar_anchor: positioned ? answer : "verified" }),
+        };
+      });
+      return { requested: specs.length, expected: specs.length, before_count: 0, after_count: live.size, added, unmatched_new: 0, overrides_dropped: 0, errors: [] };
+    },
+    async removeChartShapes(ids) {
+      const removed = [];
+      for (const id of ids) if (live.delete(id)) removed.push(id);
+      return { requested: ids.length, removed, missing: [], failed: [] };
+    },
+  };
+}
+
+async function drawStructure(tv, overrides = {}) {
+  const directory = await mkdtemp(join(tmpdir(), "tv-annotations-anchor-"));
+  const registryPath = join(directory, "registry.json");
+  try {
+    let result = null;
+    let error = null;
+    try {
+      result = await applyPlanAnnotations(tv, {
+        plan: plan(), symbol: "OANDA:EURUSD", timeframe: "1W", chartIndex: 0, anchorTime: OPTIONS.anchorTime,
+        analysis: STRUCTURE_OPTIONS.analysis, layers: ["all"], confirm: true, registryPath, ...overrides,
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    return { result, error, registry: await readChartAnnotationRegistry(registryPath) };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
   }
+}
+
+test("a weekly or daily drawing asks the chart to place each structure shape on its bar and records the answer", async () => {
+  for (const timeframe of ["1W", "1D"]) {
+    const tv = anchorChart(() => "verified");
+    const { result, error, registry } = await drawStructure(tv, { timeframe });
+    assert.equal(error, null);
+    assert.equal(result.action, "create");
+    assert.deepEqual(tv.batches.length, 1);
+    assert.deepEqual(tv.batches[0].map((spec) => spec.bar_anchored), [
+      undefined, undefined, undefined, undefined, true, true, true, true, true, true, true, true,
+    ]);
+    assert.deepEqual(tv.batches[0].slice(0, 4).map((spec) => Object.hasOwn(spec, "bar_anchored")), [false, false, false, false]);
+    assert.deepEqual(result.created.map((shape) => shape.bar_anchor), [
+      undefined, undefined, undefined, undefined,
+      "verified", "verified", "verified", "verified", "verified", "verified", "verified", "verified",
+    ]);
+    assert.deepEqual(result.created.slice(0, 4).map((shape) => Object.keys(shape)), Array(4).fill(["id", "name"]));
+    assert.equal(registry.entries[0].shape_ids.length, 12);
+    assert.equal(registry.entries[0].timeframe, timeframe);
+  }
+});
+
+test("a structure shape on another bar fails the drawing on every timeframe and is removed", async () => {
+  for (const timeframe of ["1W", "1D", "15"]) {
+    // Request 6 is the third swing label and request 11 the trendline through the highs.
+    const tv = anchorChart((position) => (position === 6 || position === 10 ? "mismatch" : "verified"));
+    const { result, error, registry } = await drawStructure(tv, { timeframe });
+    assert.equal(result, null);
+    assert.equal(error.message,
+      "2 shape(s) landed on another bar than the one requested (swing:swing:3, trendline:highs); the partial write was removed");
+    assert.deepEqual([...tv.live], ["user-1"], timeframe);
+    assert.deepEqual(registry.entries, [], timeframe);
+  }
+});
+
+test("a bar the chart did not confirm fails a weekly or daily drawing and is tolerated intraday", async () => {
+  for (const answer of ["unverified", "silent", "no_position", "verified_no_position"]) {
+    for (const timeframe of ["1W", "1D"]) {
+      const tv = anchorChart((position) => (position === 8 ? answer : "verified"));
+      const { result, error, registry } = await drawStructure(tv, { timeframe });
+      assert.equal(result, null, `${answer} ${timeframe}`);
+      // A shape without a position cannot be tied to a request, so it is named by its id.
+      const named = answer.endsWith("no_position") ? "s9" : "level:level:1";
+      assert.equal(error.message,
+        `the chart did not confirm the bar of 1 shape(s) on ${timeframe} (${named}); ` +
+        "draw with layers [\"plan\"] to leave the bar-anchored layers out; the partial write was removed");
+      assert.deepEqual([...tv.live], ["user-1"]);
+      assert.deepEqual(registry.entries, []);
+    }
+    const tv = anchorChart((position) => (position === 8 ? answer : "verified"));
+    const { result, error, registry } = await drawStructure(tv, { timeframe: "15" });
+    assert.equal(error, null, answer);
+    assert.equal(result.created[8].bar_anchor, "unverified", answer);
+    assert.equal(result.created.filter((shape) => shape.bar_anchor === "verified").length, 7, answer);
+    assert.equal(registry.entries[0].shape_ids.length, 12);
+  }
+});
+
+test("a plan-only drawing names no bar and carries no bar answer", async () => {
+  const tv = anchorChart(() => "verified");
+  const { result, error } = await drawStructure(tv, { layers: ["plan"], analysis: null });
+  assert.equal(error, null);
+  assert.deepEqual(result.created.map((shape) => Object.keys(shape)), Array(4).fill(["id", "name"]));
+});
+
+test("a misplaced shape in a later batch removes the earlier batches too", async () => {
+  const tv = anchorChart((position) => (position === 25 ? "mismatch" : "verified"));
+  const { result, error, registry } = await drawStructure(tv, {
+    timeframe: "1D", analysis: crowdedAnalysis(), maxSwings: 24, maxLevels: 8, maxBreaks: 8,
+  });
+  assert.equal(result, null);
+  assert.deepEqual(tv.batches.map((batch) => batch.length), [20, 20]);
+  // Request 26 is the sixth of the second batch: the 22nd swing label.
+  assert.equal(error.message,
+    "1 shape(s) landed on another bar than the one requested (swing:swing:21); the partial write was removed");
+  assert.deepEqual([...tv.live], ["user-1"]);
+  assert.deepEqual(registry.entries, []);
+});
+
+test("a shape of unknown ownership is reported before a misplaced one, and stays on the chart", async () => {
+  const tv = anchorChart((position) => (position === 5 ? "mismatch" : "verified"));
+  const create = tv.createChartShapes.bind(tv);
+  tv.createChartShapes = async (specs) => {
+    const answer = await create(specs);
+    answer.added.pop();
+    return { ...answer, unmatched_new: 1 };
+  };
+  const { result, error } = await drawStructure(tv);
+  assert.equal(result, null);
+  assert.equal(error.message,
+    "1 new shape(s) on the chart have no verified request id and content match; " +
+    "they are not recorded and stay on the chart; the shapes that were verified were removed");
+  assert.deepEqual([...tv.live], ["user-1", "s12"]);
 });
 
 test("a structure layer without an analysis is skipped with a reason, not faked", () => {

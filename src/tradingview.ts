@@ -2636,6 +2636,12 @@ export class TradingView {
    * are left unowned. Retry an unsupported override without overrides.
    * A point's time is not compared: the chart keeps it in its own form (the trading day at 00:00
    * UTC on daily and weekly charts) and can move it to another bar.
+   *
+   * A spec with `bar_anchored` names bars by their open time. Each point is placed on the loaded
+   * bar at or before its time. On a daily, weekly or monthly chart the bar's time is first turned
+   * into the chart's own form with the chart's conversion, which must lead back to the same bar.
+   * After the write the shape's bar index is read back and reported as `bar_anchor`. A request
+   * that cannot be placed stops the call before anything is drawn.
    */
   createChartShapes(
     specs: Array<{
@@ -2643,6 +2649,7 @@ export class TradingView {
       points: Array<{ time?: number; price?: number }>;
       text?: string;
       overrides?: Record<string, unknown>;
+      bar_anchored?: boolean;
     }>,
     chartIndex?: number,
   ): Promise<{
@@ -2650,7 +2657,12 @@ export class TradingView {
     expected: number;
     before_count: number;
     after_count: number;
-    added: Array<{ id: string; name: string; spec_index: number }>;
+    added: Array<{
+      id: string;
+      name: string;
+      spec_index: number;
+      bar_anchor?: "verified" | "mismatch" | "unverified";
+    }>;
     unmatched_new: number;
     overrides_dropped: number;
     errors: string[];
@@ -2672,11 +2684,92 @@ export class TradingView {
         const errors = [];
         let overridesDropped = 0;
         const issued = new Map();
+        // Bar-anchored requests: the points as the chart wants them, and the bar index of each.
+        const placed = new Map();
+        if (specs.some((spec) => spec.bar_anchored === true)) {
+          const resolution = String(chart.resolution());
+          const calendarBars = /^\\d*[DWM]$/.test(resolution);
+          const items = chart.chartModel().mainSeries().bars()._items || [];
+          const stamp = (time) => Number.isFinite(time) ? new Date(time * 1000).toISOString() : String(time);
+          const barAtOrBefore = (time) => {
+            let low = 0;
+            let high = items.length - 1;
+            let found = null;
+            while (low <= high) {
+              const middle = (low + high) >> 1;
+              if (items[middle].value[0] <= time) {
+                found = items[middle];
+                low = middle + 1;
+              } else {
+                high = middle - 1;
+              }
+            }
+            return found;
+          };
+          const chartTime = (barTime) => {
+            if (!calendarBars) return barTime;
+            if (typeof chart._convertTimeToPublic !== "function" || typeof chart._convertTimeFromPublic !== "function") {
+              throw new Error("this TradingView build has no bar time conversion for a " + resolution + " chart");
+            }
+            const converted = chart._convertTimeToPublic(barTime);
+            if (!Number.isFinite(converted) || chart._convertTimeFromPublic(converted) !== barTime) {
+              throw new Error("the chart's time conversion does not lead back to the bar at " + stamp(barTime));
+            }
+            return converted;
+          };
+          const failures = new Map();
+          for (const [specIndex, spec] of specs.entries()) {
+            if (spec.bar_anchored !== true) continue;
+            try {
+              const points = [];
+              const indexes = [];
+              for (const point of spec.points) {
+                const bar = barAtOrBefore(point.time);
+                if (!bar) throw new Error("no loaded bar at or before " + stamp(point.time));
+                points.push({ ...point, time: chartTime(bar.value[0]) });
+                indexes.push(bar.index);
+              }
+              placed.set(specIndex, { points, indexes });
+            } catch (error) {
+              const message = String((error && error.message) || error);
+              failures.set(message, [...(failures.get(message) || []), specIndex + 1]);
+            }
+          }
+          if (failures.size > 0) {
+            // Nothing is drawn: a bar-anchored request without its bar would be a wrong drawing.
+            for (const [message, requests] of failures) errors.push(message + " (request " + requests.join(", ") + ")");
+            return {
+              requested: specs.length,
+              expected: 0,
+              before_count: before.size,
+              after_count: before.size,
+              added: [],
+              unmatched_new: 0,
+              overrides_dropped: 0,
+              errors,
+            };
+          }
+        }
+        const barAnchor = (id, specIndex) => {
+          const indexes = placed.get(specIndex).indexes;
+          const details = typeof chart.getShapeById === "function" ? chart.getShapeById(id) : null;
+          let raw = null;
+          try {
+            raw = details && typeof details.getRawPoints === "function" ? details.getRawPoints() : null;
+          } catch (error) {
+            raw = null;
+          }
+          if (!Array.isArray(raw) || raw.length !== indexes.length ||
+              !indexes.every((index) => Number.isInteger(index)) ||
+              !raw.every((point) => point && Number.isInteger(point.index))) return "unverified";
+          return raw.every((point, position) => point.index === indexes[position]) ? "verified" : "mismatch";
+        };
         for (const [specIndex, spec] of specs.entries()) {
           let id;
           const options = { shape: spec.shape, text: spec.text };
+          const points = placed.has(specIndex) ? placed.get(specIndex).points : spec.points;
           try {
-            id = await chart.createMultipointShape(spec.points, spec.overrides ? { ...options, overrides: spec.overrides } : options);
+            id = await chart.createMultipointShape(points, spec.overrides ? { ...options, overrides: spec.overrides } : options);
           } catch (error) {
             if (!spec.overrides) {
               errors.push(String((error && error.message) || error));
@@ -2684,7 +2777,7 @@ export class TradingView {
             }
             overridesDropped++;
             try {
-              id = await chart.createMultipointShape(spec.points, options);
+              id = await chart.createMultipointShape(points, options);
             } catch (retryError) {
               errors.push(String((retryError && retryError.message) || retryError));
             }
@@ -2738,7 +2831,8 @@ export class TradingView {
           expected,
           before_count: before.size,
           after_count: after.length,
-          added: outcome.matched,
+          added: outcome.matched.map((shape) =>
+            placed.has(shape.spec_index) ? { ...shape, bar_anchor: barAnchor(shape.id, shape.spec_index) } : shape),
           unmatched_new: outcome.unmatched,
           overrides_dropped: overridesDropped,
           errors,

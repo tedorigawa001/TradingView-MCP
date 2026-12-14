@@ -56,7 +56,8 @@ export type ApplyAnnotationsResult = {
   preview: boolean;
   would_remove: number;
   removed: string[];
-  created: Array<{ id: string; name: string }>;
+  /** `bar_anchor` is set on a shape that names bars: whether the chart confirmed those bars. */
+  created: Array<{ id: string; name: string; bar_anchor?: "verified" | "unverified" }>;
   dropped_from_registry: string[];
   layers: AnnotationLayer[];
   specs: Array<{ key: string; price: number; shape: string; text: string }>;
@@ -228,8 +229,12 @@ export async function applyPlanAnnotations(
     points: spec.points,
     text: spec.text,
     overrides: spec.overrides,
+    ...(spec.bar_anchored === true ? { bar_anchored: true } : {}),
   }));
-  const created: Array<{ id: string; name: string }> = [];
+  // On a daily or weekly chart an unconverted bar time lands one bar early, so a bar the chart
+  // did not confirm is a failed write there. Intraday times are passed as they are.
+  const calendarBars = !/^\d+$/.test(options.timeframe);
+  const created: Array<{ id: string; name: string; bar_anchor?: "verified" | "unverified" }> = [];
   const missingFor: string[] = [];
   let rollbackNote = "the partial write was removed";
   const rollback = async (error: unknown): Promise<never> => {
@@ -254,8 +259,25 @@ export async function applyPlanAnnotations(
     for (let index = 0; index < requested.length; index += 20) {
       const batch = requested.slice(index, index + 20);
       const result = await tv.createChartShapes(batch, options.chartIndex);
-      created.push(...result.added.map((shape) => ({ id: shape.id, name: shape.name })));
-      if (result.errors.length > 0 || result.added.length !== batch.length) {
+      const specsInBatch = annotations.specs.slice(index, index + batch.length);
+      const anchoredInBatch = specsInBatch.some((spec) => spec.bar_anchored === true);
+      const misplaced: string[] = [];
+      const unconfirmed: string[] = [];
+      for (const shape of result.added) {
+        const spec = Number.isInteger(shape.spec_index) ? specsInBatch[shape.spec_index] : undefined;
+        // A shape that does not say which request it answers cannot have its bar checked.
+        const anchored = spec === undefined ? anchoredInBatch : spec.bar_anchored === true;
+        if (!anchored) {
+          created.push({ id: shape.id, name: shape.name });
+          continue;
+        }
+        const verified = spec !== undefined && shape.bar_anchor === "verified";
+        created.push({ id: shape.id, name: shape.name, bar_anchor: verified ? "verified" : "unverified" });
+        if (spec !== undefined && shape.bar_anchor === "mismatch") misplaced.push(spec.key);
+        else if (!verified) unconfirmed.push(spec?.key ?? shape.id);
+      }
+      const short = result.errors.length > 0 || result.added.length !== batch.length;
+      if (short) {
         if (result.errors.length > 0) {
           throw new Error(
             `chart accepted ${result.added.length} of ${batch.length} shapes in one batch: ${result.errors.join("; ")}`,
@@ -272,6 +294,19 @@ export async function applyPlanAnnotations(
               `they are not recorded and stay on the chart`,
           );
         }
+      }
+      if (misplaced.length > 0) {
+        throw new Error(
+          `${misplaced.length} shape(s) landed on another bar than the one requested (${misplaced.join(", ")})`,
+        );
+      }
+      if (calendarBars && unconfirmed.length > 0) {
+        throw new Error(
+          `the chart did not confirm the bar of ${unconfirmed.length} shape(s) on ${options.timeframe} ` +
+            `(${unconfirmed.join(", ")}); draw with layers ["plan"] to leave the bar-anchored layers out`,
+        );
+      }
+      if (short) {
         // No error and no shape: the chart hit its own object limit. Keep what landed, report the rest.
         capacity.reached = true;
         const batchSpecs = annotations.specs.slice(index, index + batch.length);

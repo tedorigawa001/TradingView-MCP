@@ -3188,7 +3188,7 @@ function chartShape(id, name, points, text) {
 function inPageShapeCdp(chart) {
   let now = 0;
   const calls = [];
-  class TestDate {
+  class TestDate extends Date {
     static now() { return now; }
   }
   return {
@@ -3333,6 +3333,239 @@ test("createChartShapes matches a shape whose time the chart moved, and checks t
     .createChartShapes([spec]);
   assert.deepEqual(JSON.parse(JSON.stringify(both.added)), [{ id: "same-time", name: "horizontal_line", spec_index: 0 }]);
   assert.equal(both.unmatched_new, 1);
+});
+
+// A chart that keeps a drawing's time the way TradingView does. Weekly bars open on Sunday at
+// 22:00 UTC and the drawing API names each bar by its trading day at 00:00 UTC, two hours later.
+// A time is placed on the last bar whose own form of the time is not after it.
+const WEEK = 604_800;
+const FIRST_WEEKLY_OPEN = 1_794_175_200; // 2026-11-08T22:00:00Z
+function barChart(options = {}) {
+  const resolution = options.resolution ?? "1W";
+  const step = options.step ?? WEEK;
+  const shift = options.shift ?? 7_200;
+  const calendar = /^\d*[DWM]$/.test(resolution);
+  const items = Array.from({ length: 6 }, (_, position) => ({
+    ...(options.withoutBarIndex ? {} : { index: 294 + position }),
+    value: [FIRST_WEEKLY_OPEN + position * step, 1, 2, 0.5, 1.5],
+  }));
+  const own = (barTime) => (calendar ? barTime + shift : barTime);
+  const live = new Map();
+  const sent = [];
+  const conversions = [];
+  let next = 0;
+  let lastBarTime = null;
+  const chart = {
+    items,
+    live,
+    sent,
+    conversions,
+    resolution: () => resolution,
+    chartModel: () => ({ mainSeries: () => ({ bars: () => ({ _items: items }) }) }),
+    getAllShapes() {
+      return [...live.values()].map(({ id, name }) => ({ id, name }));
+    },
+    getShapeById(id) { return live.get(id); },
+    createMultipointShape(points, shapeOptions) {
+      sent.push(points.map((point) => point.time));
+      if (options.rejectOverrides && shapeOptions.overrides) throw new Error("unsupported override");
+      next += 1;
+      const id = "shape-" + next;
+      const shape = chartShape(id, shapeOptions.shape, points, shapeOptions.text);
+      const indexes = points.map((point) => {
+        const bars = items.filter((item) => own(item.value[0]) <= point.time);
+        return (bars.at(-1)?.index ?? 0) + (options.indexOffset ?? 0);
+      });
+      if (options.rawPoints !== "absent") {
+        shape.getRawPoints = () => {
+          if (options.rawPoints === "throws") throw new Error("not ready");
+          if (options.rawPoints === "reversed") return [...indexes].reverse().map((index) => ({ index, price: 1 }));
+          if (options.rawPoints === "short") return indexes.slice(1).map((index) => ({ index, price: 1 }));
+          if (options.rawPoints === "no_index") return indexes.map(() => ({ price: 1 }));
+          return indexes.map((index, position) => ({ index, price: points[position].price }));
+        };
+      }
+      live.set(id, shape);
+      return id;
+    },
+  };
+  if (options.conversion !== "absent") {
+    chart._convertTimeToPublic = (time) => {
+      conversions.push(time);
+      lastBarTime = time;
+      return options.conversion === "not_a_number" ? Number.NaN : time + shift;
+    };
+    if (options.conversion !== "forward_only") chart._convertTimeFromPublic = (time) => {
+      // "not_a_number" claims to lead back to the bar although it never produced a time.
+      if (options.conversion === "not_a_number") return lastBarTime;
+      return options.conversion === "no_round_trip" ? time - shift - 60 : time - shift;
+    };
+  }
+  return chart;
+}
+const plainResult = (value) => JSON.parse(JSON.stringify(value));
+
+test("createChartShapes sends a bar-anchored point in the chart's own time and reads its bar back", async () => {
+  const chart = barChart();
+  const target = chart.items[2];
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
+    { shape: "horizontal_line", points: [{ time: target.value[0], price: 1.2 }], text: "STOP 1.20" },
+    { shape: "text", points: [{ time: target.value[0], price: 1.3 }], text: "HH 1.30", bar_anchored: true },
+    {
+      shape: "trend_line",
+      points: [{ time: chart.items[0].value[0], price: 1.1 }, { time: chart.items[4].value[0], price: 1.4 }],
+      text: "HIGH TREND",
+      bar_anchored: true,
+    },
+  ]);
+
+  // The plain request keeps its time; the anchored ones go out as the trading day.
+  assert.deepEqual(plainResult(chart.sent), [
+    [target.value[0]],
+    [target.value[0] + 7_200],
+    [chart.items[0].value[0] + 7_200, chart.items[4].value[0] + 7_200],
+  ]);
+  assert.deepEqual(plainResult(result.added), [
+    { id: "shape-1", name: "horizontal_line", spec_index: 0 },
+    { id: "shape-2", name: "text", spec_index: 1, bar_anchor: "verified" },
+    { id: "shape-3", name: "trend_line", spec_index: 2, bar_anchor: "verified" },
+  ]);
+  assert.deepEqual(plainResult(result.errors), []);
+  // The unconverted time is the live finding: it sits one bar early.
+  assert.equal(chart.live.get("shape-1").getRawPoints()[0].index, target.index - 1);
+  assert.equal(chart.live.get("shape-2").getRawPoints()[0].index, target.index);
+});
+
+test("createChartShapes keeps the chart's own time when it retries without rejected overrides", async () => {
+  const chart = barChart({ rejectOverrides: true });
+  const target = chart.items[3];
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
+    { shape: "text", points: [{ time: target.value[0], price: 1.3 }], text: "HH 1.30", overrides: { bold: true }, bar_anchored: true },
+  ]);
+  assert.deepEqual(plainResult(chart.sent), [[target.value[0] + 7_200], [target.value[0] + 7_200]]);
+  assert.equal(result.overrides_dropped, 1);
+  assert.deepEqual(plainResult(result.added), [{ id: "shape-1", name: "text", spec_index: 0, bar_anchor: "verified" }]);
+});
+
+test("createChartShapes reports a shape that the chart put on another bar", async () => {
+  const spec = (chart) => ({
+    shape: "trend_line",
+    points: [{ time: chart.items[1].value[0], price: 1.1 }, { time: chart.items[3].value[0], price: 1.4 }],
+    text: "LOW TREND",
+    bar_anchored: true,
+  });
+  for (const [options, expected] of [
+    [{ indexOffset: -1 }, "mismatch"],
+    [{ indexOffset: 1 }, "mismatch"],
+    [{ rawPoints: "reversed" }, "mismatch"],
+    [{ rawPoints: "short" }, "unverified"],
+    [{ rawPoints: "no_index" }, "unverified"],
+    [{ rawPoints: "absent" }, "unverified"],
+    [{ rawPoints: "throws" }, "unverified"],
+    [{ withoutBarIndex: true }, "unverified"],
+    [{}, "verified"],
+  ]) {
+    const chart = barChart(options);
+    const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([spec(chart)]);
+    assert.deepEqual(plainResult(result.added),
+      [{ id: "shape-1", name: "trend_line", spec_index: 0, bar_anchor: expected }], JSON.stringify(options));
+    assert.equal(result.unmatched_new, 0);
+  }
+});
+
+test("createChartShapes draws nothing when a bar-anchored request cannot be placed", async () => {
+  const requests = (chart, time) => [
+    { shape: "horizontal_line", points: [{ time: chart.items[5].value[0], price: 1.2 }], text: "ENTRY 1.20" },
+    { shape: "text", points: [{ time, price: 1.3 }], text: "HH 1.30", bar_anchored: true },
+    { shape: "text", points: [{ time, price: 1.1 }], text: "LL 1.10", bar_anchored: true },
+  ];
+  for (const [options, time, message] of [
+    [{ conversion: "absent" }, null, "this TradingView build has no bar time conversion for a 1W chart (request 2, 3)"],
+    [{ conversion: "forward_only" }, null, "this TradingView build has no bar time conversion for a 1W chart (request 2, 3)"],
+    [{ conversion: "no_round_trip" }, null,
+      "the chart's time conversion does not lead back to the bar at 2026-11-22T22:00:00.000Z (request 2, 3)"],
+    [{ conversion: "not_a_number" }, null,
+      "the chart's time conversion does not lead back to the bar at 2026-11-22T22:00:00.000Z (request 2, 3)"],
+    [{}, FIRST_WEEKLY_OPEN - 1, "no loaded bar at or before 2026-11-08T21:59:59.000Z (request 2, 3)"],
+    [{ resolution: "60", step: 3_600 }, FIRST_WEEKLY_OPEN - 1, "no loaded bar at or before 2026-11-08T21:59:59.000Z (request 2, 3)"],
+    [{}, Number.NaN, "no loaded bar at or before null (request 2, 3)"],
+  ]) {
+    const chart = barChart(options);
+    const result = await new TradingView(inPageShapeCdp(chart))
+      .createChartShapes(requests(chart, time === null ? chart.items[2].value[0] : time));
+    assert.deepEqual(plainResult(result.errors), [message]);
+    assert.deepEqual([plainResult(result.added), result.expected, result.after_count, chart.sent.length, chart.live.size],
+      [[], 0, 0, 0, 0], message);
+  }
+});
+
+test("createChartShapes names each unplaceable request once per reason", async () => {
+  const chart = barChart();
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
+    { shape: "text", points: [{ time: FIRST_WEEKLY_OPEN - 1, price: 1.3 }], text: "A", bar_anchored: true },
+    { shape: "text", points: [{ time: chart.items[2].value[0], price: 1.3 }], text: "B", bar_anchored: true },
+    { shape: "text", points: [{ time: FIRST_WEEKLY_OPEN - WEEK, price: 1.3 }], text: "C", bar_anchored: true },
+  ]);
+  assert.deepEqual(plainResult(result.errors), [
+    "no loaded bar at or before 2026-11-08T21:59:59.000Z (request 1)",
+    "no loaded bar at or before 2026-11-01T22:00:00.000Z (request 3)",
+  ]);
+  assert.equal(chart.sent.length, 0);
+});
+
+test("createChartShapes leaves an intraday bar time as it is and snaps a time between bars to the bar before", async () => {
+  // A 4-hour chart: the conversion exists on the page but must not be used for intraday bars.
+  const chart = barChart({ resolution: "240", step: 14_400 });
+  const target = chart.items[3];
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
+    { shape: "text", points: [{ time: target.value[0], price: 1.3 }], text: "HH 1.30", bar_anchored: true },
+    {
+      shape: "rectangle",
+      points: [{ time: target.value[0] - 3_600, price: 1.1 }, { time: target.value[0], price: 1.2 }],
+      text: "SUP 1.10",
+      bar_anchored: true,
+    },
+  ]);
+  assert.deepEqual(chart.conversions, []);
+  assert.deepEqual(plainResult(chart.sent), [[target.value[0]], [chart.items[2].value[0], target.value[0]]]);
+  assert.deepEqual(plainResult(result.added), [
+    { id: "shape-1", name: "text", spec_index: 0, bar_anchor: "verified" },
+    { id: "shape-2", name: "rectangle", spec_index: 1, bar_anchor: "verified" },
+  ]);
+  assert.deepEqual(plainResult(chart.live.get("shape-2").getRawPoints().map((point) => point.index)), [target.index - 1, target.index]);
+});
+
+test("createChartShapes converts bar times on daily and monthly charts as on weekly ones", async () => {
+  for (const resolution of ["1D", "D", "1W", "3M"]) {
+    const chart = barChart({ resolution, step: 86_400 });
+    const target = chart.items[4];
+    const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
+      { shape: "text", points: [{ time: target.value[0], price: 1.3 }], text: "HH 1.30", bar_anchored: true },
+    ]);
+    assert.deepEqual(chart.conversions, [target.value[0]], resolution);
+    assert.deepEqual(plainResult(chart.sent), [[target.value[0] + 7_200]], resolution);
+    assert.equal(result.added[0].bar_anchor, "verified", resolution);
+  }
+});
+
+test("createChartShapes without a bar-anchored request never reads bars or the resolution", async () => {
+  const live = new Map();
+  const chart = {
+    resolution() { throw new Error("resolution must not be read"); },
+    chartModel() { throw new Error("bars must not be read"); },
+    getAllShapes() {
+      return [...live.values()].map(({ id, name }) => ({ id, name }));
+    },
+    getShapeById(id) { return live.get(id); },
+    createMultipointShape(points, options) {
+      live.set("line", chartShape("line", options.shape, points, options.text));
+      return "line";
+    },
+  };
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
+    { shape: "horizontal_line", points: [{ time: 100, price: 1.25 }], text: "ENTRY 1.25", bar_anchored: false },
+  ]);
+  assert.deepEqual(plainResult(result.added), [{ id: "line", name: "horizontal_line", spec_index: 0 }]);
 });
 
 test("removeChartShapes reports partial removal and errors without claiming remaining ids", async () => {

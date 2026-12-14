@@ -23,6 +23,12 @@ export type AnnotationSpec = {
   text: string;
   overrides: Record<string, string | number | boolean>;
   price: number;
+  /**
+   * Every point's time is the open time of a bar and the shape must sit on those bars. The chart
+   * write converts the time where the chart needs it and reads the bar back. Plan lines are
+   * horizontal and leave this unset.
+   */
+  bar_anchored?: true;
 };
 
 /** Independently selectable parts of the analysis drawing. */
@@ -219,20 +225,16 @@ export function buildPlanAnnotations(
 
   const structureLayers = ["swings", "levels", "breaks", "trendlines"] as const;
   const needsStructure = structureLayers.some((layer) => layerSet.has(layer));
-  // Structure shapes are anchored to bar times. On a daily or weekly chart the drawing API keeps
-  // a point's time as the trading day at 00:00 UTC and moves a bar-open time to the bar before
-  // it (seen live on 1W). Until that conversion is verified, these layers are intraday only.
-  const intraday = /^\d+$/.test(options.timeframe);
-  if (needsStructure && !intraday) {
-    for (const layer of structureLayers) {
-      if (layerSet.has(layer)) skipped.push(`bar_time_anchor_unverified_on_${options.timeframe}:${layer}`);
-    }
-  } else if (needsStructure && analysis === null) {
+  if (needsStructure && analysis === null) {
     for (const layer of structureLayers) {
       if (layerSet.has(layer)) skipped.push(`structure_unavailable_for_layer:${layer}`);
     }
   }
-  const structure = intraday ? analysis : null;
+  // Structure shapes name bars by their open time. On a daily or weekly chart the drawing API
+  // keeps a point's time as the trading day at 00:00 UTC, and a bar-open time lands one bar early
+  // (seen live on 1W). The chart write therefore converts each bar-anchored time with the chart's
+  // own conversion and reads the bar back, on every timeframe.
+  const structure = analysis;
 
   if (structure !== null && layerSet.has("swings")) {
     const max = clampInt(options.maxSwings, 12, 1, 24);
@@ -252,6 +254,7 @@ export function buildPlanAnnotations(
           bold: true,
         },
         price: swing.price,
+        bar_anchored: true,
       });
     }
   }
@@ -275,6 +278,7 @@ export function buildPlanAnnotations(
         text: `${level.side === "support" ? "SUP" : "RES"} ${priceText(level.price, decimals)} · ${level.strength} · ${level.touch_episodes} touches`,
         overrides: { color, backgroundColor: color, transparency: 87, fillBackground: true },
         price: level.price,
+        bar_anchored: true,
       });
     }
   }
@@ -299,6 +303,7 @@ export function buildPlanAnnotations(
           bold: true,
         },
         price: event.level,
+        bar_anchored: true,
       });
     }
   }
@@ -315,6 +320,7 @@ export function buildPlanAnnotations(
         text,
         overrides: { linecolor: color, linewidth: 1, linestyle: 2 },
         price: (swings[0]!.price + swings[1]!.price) / 2,
+        bar_anchored: true,
       });
       return true;
     };
