@@ -113,7 +113,7 @@ test('verifier identity binds runner, core, tests and allowlist before and after
     ['scripts/prepare-package-reverify.mjs',Buffer.from('prepare')],
     ['test/unit/packageDistribution.test.mjs',Buffer.from('tests')],
     ['test/unit/packageApproval.test.mjs',Buffer.from('approval-tests')],
-    ['packaging/npm-js-0.1.54.json',Buffer.from('paths')]
+    ['packaging/npm-js-0.1.55.json',Buffer.from('paths')]
   ]);
   const before=verifier.captureVerifierInputs(p=>inputs.get(p));
   assert.deepEqual(before.record.files.map(f=>f.path),[...inputs.keys()].sort());
@@ -216,40 +216,33 @@ test('actual finalization and writer use Windows paths for success, identity dri
   }
 });
 
-test('development adds only the chart annotation and market structure modules to the fixed 236 release paths',()=>{
-  const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.54.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
+test('fixed 247 paths add the eleven chart annotation and market structure modules to the published 0.1.54 paths',()=>{
+  const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.55.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
     lock=JSON.parse(readFileSync(new URL('../../package-lock.json',import.meta.url))),
-    previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.53.json',import.meta.url)));
-  // Retain the released manifest and verifier. The next release needs its own pinned manifest.
-  const added=['build/chartAnnotationRegistry.js','build/chartAnnotationService.js','build/chartAnnotations.js',
-    'build/marketStructure/breaks.js','build/marketStructure/index.js','build/marketStructure/indicators.js',
-    'build/marketStructure/levels.js','build/marketStructure/pivots.js','build/marketStructure/plan.js',
-    'build/marketStructure/service.js','build/marketStructure/swings.js'];
-  assert.deepEqual(p.files,[...m.files,...added].sort());
-  const baseline={...p,files:p.files.filter(file=>!added.includes(file))};
-  assert.equal(validateManifest(m,baseline,lock).length,236);
-  assert.throws(()=>validateManifest(m,p,lock),/package_files/);
-  assert.deepEqual([m.files,m.pathCount,m.pathsSha256,m.excluded,m.requiredShared],
-    [previous.files,previous.pathCount,previous.pathsSha256,previous.excluded,previous.requiredShared]);
-  // Only the two version fields differ, so the published 0.1.53 allowlist fails on its version.
-  assert.deepEqual({...m,targetVersion:'0.1.53',verificationVersion:'0.1.53'},previous);
-  assert.throws(()=>validateManifest(previous,baseline,lock),/version_change/);
+    previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.54.json',import.meta.url)));
+  const added=['build/chartAnnotationRegistry.js','build/chartAnnotationService.js','build/chartAnnotations.js','build/marketStructure/breaks.js','build/marketStructure/index.js','build/marketStructure/indicators.js','build/marketStructure/levels.js','build/marketStructure/pivots.js','build/marketStructure/plan.js','build/marketStructure/service.js','build/marketStructure/swings.js'];
+  assert.equal(validateManifest(m,p,lock).length,247);
+  assert.deepEqual(m.files,[...previous.files,...added].sort());
+  assert.deepEqual([m.pathCount,previous.pathCount],[247,236]);
+  assert.deepEqual([m.excluded,m.requiredShared],[previous.excluded,previous.requiredShared]);
+  // The published 0.1.54 allowlist no longer describes this package.
+  assert.throws(()=>validateManifest(previous,p,lock),/manifest_count/);
   for(const mutation of ['swap','missing','version','bin']){
-    const a=structuredClone(m),b=structuredClone(baseline);
+    const a=structuredClone(m),b=structuredClone(p);
     if(mutation==='swap')a.files[0]='build/not-approved.js';
     if(mutation==='missing')b.files=b.files.slice(1);
-    if(mutation==='version')b.version='0.1.53';
+    if(mutation==='version')b.version='0.1.54';
     if(mutation==='bin')b.bin.extra='build/not-approved.js';
     assert.throws(()=>validateManifest(a,b,lock));
   }
 });
-test('release candidate is fixed to 0.1.54 across package, lock and distribution metadata',()=>{
-  assert.equal(verifier.RELEASE_VERSION,'0.1.54');
-  assert.equal(verifier.DISTRIBUTION_MANIFEST,'packaging/npm-js-0.1.54.json');
-  const pkg={name:'candidate',version:'0.1.54'},lock={name:'candidate',version:'0.1.54',packages:{'':{name:'candidate',version:'0.1.54'}}},
-    manifest={targetVersion:'0.1.54',verificationVersion:'0.1.54'};
+test('release candidate is fixed to 0.1.55 across package, lock and distribution metadata',()=>{
+  assert.equal(verifier.RELEASE_VERSION,'0.1.55');
+  assert.equal(verifier.DISTRIBUTION_MANIFEST,'packaging/npm-js-0.1.55.json');
+  const pkg={name:'candidate',version:'0.1.55'},lock={name:'candidate',version:'0.1.55',packages:{'':{name:'candidate',version:'0.1.55'}}},
+    manifest={targetVersion:'0.1.55',verificationVersion:'0.1.55'};
   verifier.validateReleaseVersions(manifest,pkg,lock);
-  for(const version of ['0.1.53','0.1.55'])for(const field of ['package','lock','lockRoot','target','verification']){
+  for(const version of ['0.1.54','0.1.56'])for(const field of ['package','lock','lockRoot','target','verification']){
     const p=structuredClone(pkg),l=structuredClone(lock),m=structuredClone(manifest);
     if(field==='package')p.version=version;if(field==='lock')l.version=version;if(field==='lockRoot')l.packages[''].version=version;
     if(field==='target')m.targetVersion=version;if(field==='verification')m.verificationVersion=version;

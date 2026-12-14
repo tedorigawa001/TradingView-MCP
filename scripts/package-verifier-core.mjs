@@ -5,10 +5,10 @@ import { createInflateRaw, crc32 } from 'node:zlib';
 import path from 'node:path';
 
 export const MiB = 1048576;
-export const RELEASE_VERSION = '0.1.54';
+export const RELEASE_VERSION = '0.1.55';
 // The fixed distribution allowlist of the current candidate; older ones stay as history.
 export const DISTRIBUTION_MANIFEST = 'packaging/npm-js-' + RELEASE_VERSION + '.json';
-export const PATH_HASH = 'd237c93eed55a98bcf5f353fdcd6975d9361774ff140a63f02e3eb4ba5fe91b7';
+export const PATH_HASH = 'b5ccebe87dee2e56f44896f3f1fe436e47acebf67f154fcddcc3555246df151a';
 export const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 export const fail = reason => { throw new Error(reason); };
 export function invariant(ok, reason) { if (!ok) fail(reason); }
@@ -126,7 +126,7 @@ export function validateReleaseVersions(manifest,pkg,lock) {
 }
 export function validateManifest(manifest,pkg,lock) {
   const files=manifest.files;
-  invariant(Array.isArray(files)&&files.length===236&&new Set(files).size===236,'manifest_count');
+  invariant(Array.isArray(files)&&files.length===247&&new Set(files).size===247,'manifest_count');
   invariant(files.every((f,i)=>typeof f==='string'&&/^build\/[A-Za-z0-9_/.-]+\.js$/.test(f)&&!f.split('/').includes('..')&&(!i||files[i-1]<f)),'manifest_paths');
   invariant(sha(files.join('\n')+'\n')===PATH_HASH&&manifest.pathsSha256===PATH_HASH,'manifest_hash');
   invariant(JSON.stringify(pkg.files)===JSON.stringify(files),'package_files');

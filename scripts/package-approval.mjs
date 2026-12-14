@@ -4,35 +4,35 @@ import {createHash} from 'node:crypto';
 import {WriteBudget,QuotaWriter,LIMITS,VERIFIER_INPUT_PATHS,RELEASE_VERSION,DISTRIBUTION_MANIFEST,validateManifest,MiB,sha,invariant} from './package-verifier-core.mjs';
 
 const KiB=1024;
-// 0.1.54 runs in a new 64 MiB campaign, starting with preparation on 2026-12-13. Preparation and
+// 0.1.55 runs in a new 64 MiB campaign, starting with preparation on 2026-12-14. Preparation and
 // the B run keep the earlier limits; releaseStagesReserved is held for the later
 // npm login, preflight, publication and readback records and is not usable here.
-// The 0.1.53 campaign (64 MiB) reached 21,451,766 bytes through B and used
-// 552,960 of its 2 MiB release-stage share. Its records are bound below as
+// The 0.1.54 campaign (64 MiB) reached 21,805,998 bytes through B and used
+// 311,296 of its 2 MiB release-stage share. Its records are bound below as
 // hash-checked history and carry no reservation.
 export const REVERIFY_CAMPAIGN=Object.freeze({
   schema:'package-reverify-campaign-v2',
   releaseVersion:RELEASE_VERSION,
-  preparation:'package-2026-12-13-reverify-0.1.54-prep01',run:'package-2026-12-13-reverify-0.1.54',
+  preparation:'package-2026-12-14-reverify-0.1.55-prep01',run:'package-2026-12-14-reverify-0.1.55',
   priorReserved:0,prepReserved:512*KiB,runLimit:49*MiB,releaseStagesReserved:2*MiB,
   fixedMargin:6*MiB,unallocated:6815744,campaignCap:64*MiB,protected765Used:0
 });
-// The finished 0.1.53 release: a ready preparation, the passed B verification
+// The finished 0.1.54 release: a ready preparation, the passed B verification
 // that produced the artifact, and the anonymous readback (verify01)
 // that confirmed the registry serves that same artifact.
-export const PREVIOUS_RELEASE=Object.freeze({version:'0.1.53',preparation:'package-2026-12-11-reverify-0.1.53-prep01',
-  run:'package-2026-12-11-reverify-0.1.53',artifactBytes:922013,
-  artifactSha256:'28c15afde8234c8b0349feadfb31c07798b611c9d44d7e2336c2c50f6b65a39c',
-  campaignCap:64*MiB,campaignReservedAfterB:21451766,releaseStageCumulative:552960});
+export const PREVIOUS_RELEASE=Object.freeze({version:'0.1.54',preparation:'package-2026-12-13-reverify-0.1.54-prep01',
+  run:'package-2026-12-13-reverify-0.1.54',artifactBytes:940928,
+  artifactSha256:'2a41536e1eabeb12b63f3fae8190c696b06098096bd7521f95dbd9da5ba275da',
+  campaignCap:64*MiB,campaignReservedAfterB:21805998,releaseStageCumulative:311296});
 export const PRIOR_RECORDS=Object.freeze([
-  Object.freeze({path:'package-2026-12-11-reverify-0.1.53-prep01/status.json',
-    sha256:'9dcfa3459840829b589da35892c46295bf7c88ae75ed092ee72928a69b18088c',reserved:0,role:'previous_release_preparation'}),
-  Object.freeze({path:'package-2026-12-11-reverify-0.1.53/report/result.json',
-    sha256:'a289014c8a8205dd899638801f4af67fd3e65eddae9b629cfa14b46a90d0a7f2',reserved:0,role:'previous_release_verification'}),
-  Object.freeze({path:'package-2026-12-11-publish-0.1.53-verify01/verification-readback.json',
-    sha256:'ab8e731d0f7e70a3c3ea5006e02e19ec739657d92f478fb9550f6413e64ce32a',reserved:0,role:'previous_release_publication_readback'}),
-  Object.freeze({path:'package-2026-12-11-publish-0.1.53-verify01/verification-status.json',
-    sha256:'e64d2743cf37b042300c5becf958e41f49aef8086309bd87ec56bad773400267',reserved:0,role:'previous_release_publication'})
+  Object.freeze({path:'package-2026-12-13-reverify-0.1.54-prep01/status.json',
+    sha256:'6c08cce381836b4cd921f8ff06a58e0c57397a2526b649aa57959c7901549a9d',reserved:0,role:'previous_release_preparation'}),
+  Object.freeze({path:'package-2026-12-13-reverify-0.1.54/report/result.json',
+    sha256:'ee96ccd0f92687a6e8f538cac31bbe2af4b775b3085b9cc28072bbb5b3e750f4',reserved:0,role:'previous_release_verification'}),
+  Object.freeze({path:'package-2026-12-13-publish-0.1.54-verify01/verification-readback.json',
+    sha256:'057ee28b15c84136cc9d2a484e119c177bb2ea9d71646393b5641842eb64c347',reserved:0,role:'previous_release_publication_readback'}),
+  Object.freeze({path:'package-2026-12-13-publish-0.1.54-verify01/verification-status.json',
+    sha256:'f25202d577bfb30d6c0f7ad0a0bbb100ab0e43a8f48332301c1edca43d1266ba',reserved:0,role:'previous_release_publication'})
 ]);
 export const PREP_LIMITS=Object.freeze({inputs:448*KiB,approval_a:8*KiB,approval_b:8*KiB,
   tests:16*KiB,readback:16*KiB,final:16*KiB});
@@ -89,7 +89,7 @@ export function captureApprovedInputs(repo){
     parseRecord(readRegular(path.join(repo,'package.json')),32*MiB),
     parseRecord(readRegular(path.join(repo,'package-lock.json')),32*MiB));
   const source=filesUnder(path.join(repo,'src')).map(p=>'src/'+p);
-  invariant(source.length===242&&source.every(p=>p.endsWith('.ts')),'source_set_changed');
+  invariant(source.length===253&&source.every(p=>p.endsWith('.ts')),'source_set_changed');
   const extras=['package.json','package-lock.json','tsconfig.json','README.md','LICENSE','packaging/PACKAGE_VERIFICATION.md',
     ...VERIFIER_INPUT_PATHS,'test/helpers/committedConnectionFixture.mjs','test/helpers/committedPagingFixture.mjs',
     'test/fixtures/committed-v3-connection-golden.json'];
