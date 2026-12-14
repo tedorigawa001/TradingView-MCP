@@ -3245,7 +3245,8 @@ test("createChartShapes waits for settled shapes and retries without rejected ov
   assert.equal(attempts, 2);
   assert.ok(reads >= 3, "the method polls until the model exposes the shape");
   assert.equal(result.overrides_dropped, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "created-1", name: "horizontal_line" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "created-1", name: "horizontal_line", spec_index: 0 }]);
+  assert.equal(result.unmatched_new, 0);
   assert.deepEqual(JSON.parse(JSON.stringify(result.errors)), []);
 });
 
@@ -3270,8 +3271,35 @@ test("createChartShapes ignores a foreign shape whose type, text, or points do n
     text: "ENTRY 1.25",
   }]);
 
-  assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "ours", name: "horizontal_line" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "ours", name: "horizontal_line", spec_index: 0 }]);
   assert.equal(result.after_count, 4);
+  assert.equal(result.unmatched_new, 3);
+});
+
+test("createChartShapes names the request each shape matched and counts a shape the chart stored differently", async () => {
+  const live = new Map();
+  let next = 0;
+  const chart = {
+    getAllShapes() {
+      return [...live.values()].map(({ id, name }) => ({ id, name }));
+    },
+    getShapeById(id) { return live.get(id); },
+    createMultipointShape(points, options) {
+      next += 1;
+      // The chart moves the first request's time to another bar and stores the second as sent.
+      const stored = next === 1 ? points.map((point) => ({ ...point, time: point.time - 60 })) : points;
+      live.set("shape-" + next, chartShape("shape-" + next, options.shape, stored, options.text));
+    },
+  };
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
+    { shape: "horizontal_line", points: [{ time: 100, price: 1.25 }], text: "ENTRY 1.25" },
+    { shape: "horizontal_line", points: [{ time: 100, price: 1.2 }], text: "STOP 1.20" },
+  ]);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "shape-2", name: "horizontal_line", spec_index: 1 }]);
+  assert.equal(result.unmatched_new, 1);
+  assert.equal(result.expected, 2);
+  assert.equal(result.after_count, 2);
 });
 
 test("removeChartShapes reports partial removal and errors without claiming remaining ids", async () => {

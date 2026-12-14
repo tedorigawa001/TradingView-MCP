@@ -194,3 +194,109 @@ test("partial chart creation is rolled back and the registry is unchanged", asyn
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+// outcomeFor(specIndex) says what the chart does with each request: "match" stores it as sent,
+// "differs" stores a shape that no longer equals the request, "refused" stores nothing.
+function matchingChart(initialIds, outcomeFor) {
+  const live = new Map(initialIds.map((id) => [id, { id, name: `shape-${id}` }]));
+  let next = 1;
+  return {
+    live,
+    async listChartShapes() {
+      return [...live.values()];
+    },
+    async createChartShapes(specs) {
+      const before = live.size;
+      const added = [];
+      let unmatched = 0;
+      specs.forEach((spec, specIndex) => {
+        const outcome = outcomeFor(specIndex);
+        if (outcome === "refused") return;
+        const id = (outcome === "match" ? "owned-" : "stray-") + next++;
+        live.set(id, { id, name: spec.shape });
+        if (outcome === "match") added.push({ id, name: spec.shape, spec_index: specIndex });
+        else unmatched += 1;
+      });
+      return {
+        requested: specs.length, expected: specs.length, before_count: before, after_count: live.size,
+        added, unmatched_new: unmatched, overrides_dropped: 0, errors: [],
+      };
+    },
+    async removeChartShapes(ids) {
+      const removed = [];
+      for (const id of ids) if (live.delete(id)) removed.push(id);
+      return { requested: ids.length, removed, missing: [], failed: [] };
+    },
+  };
+}
+
+test("a new shape that matches no request fails the write instead of being reported as a full chart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tv-annotation-service-unmatched-"));
+  const registryPath = join(directory, "registry.json");
+  // The chart stores the stop line differently from the request; the other three match.
+  const tv = matchingChart(["user-1"], (specIndex) => (specIndex === 1 ? "differs" : "match"));
+  try {
+    await assert.rejects(
+      () => applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath }),
+      (error) => {
+        assert.equal(error.message,
+          "1 new shape(s) on the chart match no requested shape in type, text and points; " +
+          "they are not recorded and stay on the chart; the shapes that were verified were removed");
+        return true;
+      },
+    );
+    assert.deepEqual([...tv.live.keys()].sort(), ["stray-2", "user-1"]);
+    const registry = await readChartAnnotationRegistry(registryPath);
+    assert.deepEqual(registry.entries, []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a full chart names the requests that did not land by their position", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tv-annotation-service-capacity-"));
+  const registryPath = join(directory, "registry.json");
+  // The chart keeps the entry and the first target and silently refuses the other two.
+  const tv = matchingChart(["user-1"], (specIndex) => (specIndex === 0 || specIndex === 2 ? "match" : "refused"));
+  try {
+    const result = await applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath });
+    assert.equal(result.action, "create");
+    assert.equal(result.capacity.reached, true);
+    assert.deepEqual(result.created, [
+      { id: "owned-1", name: "horizontal_line" },
+      { id: "owned-2", name: "horizontal_line" },
+    ]);
+    assert.deepEqual(result.skipped.filter((item) => item.startsWith("capacity_")),
+      ["capacity_reached:2_of_4", "capacity_skipped:plan:stop", "capacity_skipped:plan:tp2"]);
+    const registry = await readChartAnnotationRegistry(registryPath);
+    assert.deepEqual(registry.entries[0].shape_ids, ["owned-1", "owned-2"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a foreign shape that appears during a complete write is neither recorded nor a failure", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "tv-annotation-service-foreign-"));
+  const registryPath = join(directory, "registry.json");
+  const tv = matchingChart(["user-1"], () => "match");
+  const create = tv.createChartShapes.bind(tv);
+  tv.createChartShapes = async (specs) => {
+    const result = await create(specs);
+    tv.live.set("user-2", { id: "user-2", name: "trend_line" });
+    return { ...result, after_count: tv.live.size, unmatched_new: 1 };
+  };
+  try {
+    const result = await applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath });
+    assert.equal(result.action, "create");
+    assert.equal(result.capacity.reached, false);
+    assert.equal(result.created.length, 4);
+    const registry = await readChartAnnotationRegistry(registryPath);
+    assert.deepEqual(registry.entries[0].shape_ids, ["owned-1", "owned-2", "owned-3", "owned-4"]);
+
+    const cleared = await clearPlanAnnotations(tv, { ...options, confirm: true, registryPath });
+    assert.equal(cleared.removed.length, 4);
+    assert.deepEqual([...tv.live.keys()].sort(), ["user-1", "user-2"]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

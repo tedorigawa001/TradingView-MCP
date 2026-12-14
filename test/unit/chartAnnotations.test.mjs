@@ -661,6 +661,9 @@ test("a chart that silently refuses shapes keeps what landed instead of failing"
     assert.equal(result.created.length, 5);
     assert.ok(result.skipped.some((item) => item.startsWith("capacity_reached:5_of_")));
     assert.ok(result.skipped.some((item) => item.startsWith("capacity_skipped:swing:")));
+    assert.equal(result.capacity.requested, 40);
+    assert.equal(result.skipped.filter((item) => item.startsWith("capacity_skipped:")).length, 35,
+      "every request that did not land is named, including the batch that was never sent");
     const registry = await readChartAnnotationRegistry(registryPath);
     assert.equal(registry.entries[0].shape_ids.length, 5, "only what the chart kept is recorded");
   } finally {

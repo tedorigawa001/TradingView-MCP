@@ -11636,9 +11636,9 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "Read confirmed market structure from closed native OHLCV: alternating swing highs/lows " +
         "labelled HH/HL/LH/LL, horizontal support/resistance levels with touch and rejection counts, " +
         "BOS/CHoCH events and the nearest unbroken swing in each direction. A pivot is reported only " +
-        "once the bar after its right flank exists, so nothing here looks ahead. Read-only. " +
+        "once the bar after its right flank exists, so nothing here looks ahead. It writes nothing; " +
+        "a timeframe that is not displayed needs confirm=true for a temporary switch. " +
         "Analysis only — not a signal and not an order.",
-      annotations: { readOnlyHint: true },
       inputSchema: {
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
@@ -11671,7 +11671,6 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "floor after spread, counter-bias, invalidated structure). Every price carries its basis. " +
         "Returns both a market-on-confirmation and a limit-at-retest entry when either applies. " +
         "Analysis only: no order is placed, nothing is automated.",
-      annotations: { readOnlyHint: true },
       inputSchema: {
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()

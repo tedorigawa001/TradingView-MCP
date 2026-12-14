@@ -1473,8 +1473,9 @@ test("exposes exactly the expected tools including the indicator table study", a
     ],
   );
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
-  assert.equal(byName.get("get_market_structure").annotations.readOnlyHint, true);
-  assert.equal(byName.get("get_trade_plan").annotations.readOnlyHint, true);
+  // Both can switch the timeframe temporarily under confirm=true, so neither claims to be read-only.
+  assert.equal(byName.get("get_market_structure").annotations?.readOnlyHint, undefined);
+  assert.equal(byName.get("get_trade_plan").annotations?.readOnlyHint, undefined);
   assert.equal(byName.get("get_chart_annotations").annotations.readOnlyHint, true);
   assert.equal(byName.get("draw_trade_plan_on_chart").annotations.destructiveHint, true);
   assert.equal(byName.get("clear_chart_annotations").annotations.destructiveHint, true);

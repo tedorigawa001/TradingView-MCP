@@ -222,21 +222,40 @@ export async function applyPlanAnnotations(
   const created: Array<{ id: string; name: string }> = [];
   const errors: string[] = [];
   const missingFor: string[] = [];
+  let rollbackNote = "the partial write was removed";
   try {
     for (let index = 0; index < requested.length; index += 20) {
       const batch = requested.slice(index, index + 20);
       const result = await tv.createChartShapes(batch, options.chartIndex);
       if (result.errors.length > 0) errors.push(...result.errors);
-      created.push(...result.added);
+      created.push(...result.added.map((shape) => ({ id: shape.id, name: shape.name })));
       if (result.added.length !== batch.length) {
         if (result.errors.length > 0) {
           throw new Error(
             `chart accepted ${result.added.length} of ${batch.length} shapes in one batch: ${result.errors.join("; ")}`,
           );
         }
+        const unmatched = result.unmatched_new ?? 0;
+        if (unmatched > 0) {
+          // New shapes exist that equal no request in type, text and points. They may be this
+          // call's own shapes as the chart stored them, or the user's. Either way they are not
+          // owned, so this is a failed write and not a full chart.
+          rollbackNote = "the shapes that were verified were removed";
+          throw new Error(
+            `${unmatched} new shape(s) on the chart match no requested shape in type, text and points; ` +
+              `they are not recorded and stay on the chart`,
+          );
+        }
         // No error and no shape: the chart hit its own object limit. Keep what landed, report the rest.
         capacity.reached = true;
-        for (const spec of annotations.specs.slice(index + result.added.length)) {
+        const batchSpecs = annotations.specs.slice(index, index + batch.length);
+        const positions = result.added.map((shape) => shape.spec_index);
+        const landed = new Set(positions);
+        // Without a position per shape, fall back to assuming the chart kept the first ones.
+        const missing = positions.every((position) => Number.isInteger(position))
+          ? batchSpecs.filter((_, position) => !landed.has(position))
+          : batchSpecs.slice(result.added.length);
+        for (const spec of [...missing, ...annotations.specs.slice(index + batch.length)]) {
           missingFor.push(`capacity_skipped:${spec.key}`);
         }
         break;
@@ -248,7 +267,7 @@ export async function applyPlanAnnotations(
       await tv.removeChartShapes(created.map((shape) => shape.id), options.chartIndex).catch(() => undefined);
     }
     throw error instanceof Error
-      ? new Error(`${error.message}; the partial write was removed`)
+      ? new Error(`${error.message}; ${rollbackNote}`)
       : error;
   }
   if (errors.length > 0) base.skipped.push(...errors.map((message) => `shape_error:${message}`));

@@ -2603,6 +2603,10 @@ export class TradingView {
    * Create line shapes and report the ids that actually appeared, computed by diffing the chart
    * before and after inside the same page evaluation. An unknown override is retried without
    * overrides rather than silently skipping the shape.
+   *
+   * A new id is reported in `added` only when its type, text and points equal one request, with
+   * that request's position as `spec_index`. Every other new id is only counted in
+   * `unmatched_new`: it may be the user's drawing, or a requested shape the chart stored differently.
    */
   createChartShapes(
     specs: Array<{
@@ -2617,7 +2621,8 @@ export class TradingView {
     expected: number;
     before_count: number;
     after_count: number;
-    added: Array<{ id: string; name: string }>;
+    added: Array<{ id: string; name: string; spec_index: number }>;
+    unmatched_new: number;
     overrides_dropped: number;
     errors: string[];
   }> {
@@ -2658,7 +2663,7 @@ export class TradingView {
         const matchingShapes = (shapes) => {
           const candidates = shapes.filter((shape) => !before.has(shape.id));
           const matched = [];
-          for (const spec of specs) {
+          for (const [specIndex, spec] of specs.entries()) {
             const index = candidates.findIndex((shape) => {
               if (shape.name !== spec.shape) return false;
               const details = typeof chart.getShapeById === "function" ? chart.getShapeById(shape.id) : shape;
@@ -2677,24 +2682,28 @@ export class TradingView {
               }
               return text === spec.text;
             });
-            if (index >= 0) matched.push(candidates.splice(index, 1)[0]);
+            if (index >= 0) {
+              const shape = candidates.splice(index, 1)[0];
+              matched.push({ id: shape.id, name: shape.name, spec_index: specIndex });
+            }
           }
-          return matched;
+          return { matched, unmatched: candidates.length };
         };
         const deadline = Date.now() + 4000;
         let after = chart.getAllShapes();
-        let added = matchingShapes(after);
-        while (added.length < expected && Date.now() < deadline) {
+        let outcome = matchingShapes(after);
+        while (outcome.matched.length < expected && Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 50));
           after = chart.getAllShapes();
-          added = matchingShapes(after);
+          outcome = matchingShapes(after);
         }
         return {
           requested: specs.length,
           expected,
           before_count: before.size,
           after_count: after.length,
-          added: added.map((shape) => ({ id: shape.id, name: shape.name })),
+          added: outcome.matched,
+          unmatched_new: outcome.unmatched,
           overrides_dropped: overridesDropped,
           errors,
         };
