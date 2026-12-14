@@ -3,6 +3,7 @@ import { normalizeResolution } from "./analysisOverlay.js";
 import { assertChartState, symbolSatisfies } from "./chartTransaction.js";
 import { CLOSED_MTF_TIMEFRAMES, selectClosedNativeBars } from "./closedMtfSummary.js";
 import { assertTradingSessionBinding, classifyTradingSessionIntervals } from "./tradingSessionCalendar.js";
+import { clusterPivots, findConfirmedPivots } from "./marketStructure/pivots.js";
 
 export const OHLCV_KEY_LEVEL_RULE = Object.freeze({
   version: "ohlcv_swing_levels_v1.2", left_bars: 3, right_bars: 3,
@@ -30,30 +31,19 @@ export function extractOhlcvKeyLevels(result: OhlcvResult, symbol: string, timef
   const gapLimit = cadence.expected_interval_seconds + Math.max(cadence.tolerance_seconds, cadence.expected_interval_seconds / 2);
   const gapBefore = eligible.map((bar, index) => index > 0 && bar.time - eligible[index - 1].time > gapLimit);
   const calendar = classifyTradingSessionIntervals(options.sessionMetadata, symbol, timeframe, eligible, gapLimit);
-  const origins: Origin[] = [];
-  let excludedPivotWindows = 0, spanningPivotWindows = 0;
-  for (let i = rule.left_bars; i + rule.right_bars < closed.length; i++) {
-    const confirmationIndex = i + rule.right_bars + 1;
-    if (gapBefore.slice(i - rule.left_bars + 1, confirmationIndex + 1).some(Boolean)) {
-      spanningPivotWindows++;
-    }
-    if (calendar.unsafeBefore.slice(i - rule.left_bars + 1, confirmationIndex + 1).some(Boolean)) { excludedPivotWindows++; continue; }
-    const neighbours = closed.slice(i - rule.left_bars, i + rule.right_bars + 1).filter((_, index) => index !== rule.left_bars);
-    for (const kind of ["swing_high", "swing_low"] as const) {
-      const price = kind === "swing_high" ? closed[i].high : closed[i].low;
-      const pivot = neighbours.every((bar) => kind === "swing_high" ? price > bar.high : price < bar.low);
-      if (pivot) origins.push({ kind, price, bar_index: i, bar_open_at: closed[i].timeIso, confirmed_at: eligible[confirmationIndex].timeIso });
-    }
-  }
+  const found = findConfirmedPivots(closed, eligible, {
+    left_bars: rule.left_bars,
+    right_bars: rule.right_bars,
+    gapBefore,
+    unsafeBefore: calendar.unsafeBefore,
+  });
+  const { excludedPivotWindows, spanningPivotWindows } = found;
+  const origins: Origin[] = found.pivots.map(({ kind, price, bar_index, bar_open_at, confirmed_at }) => (
+    { kind, price, bar_index, bar_open_at, confirmed_at }
+  ));
 
   // Earliest confirmed pivot anchors a fixed price; later pivots never move it or rewrite old touches.
-  const levels: Level[] = [];
-  for (const origin of origins) {
-    const candidates = levels.filter((level) => Math.abs(origin.price - level.seed.price) <= level.seed.price * (rule.merge_tolerance_bps / 1e4));
-    candidates.sort((a, b) => Math.abs(origin.price - a.seed.price) - Math.abs(origin.price - b.seed.price) || a.seed.bar_index - b.seed.bar_index);
-    if (candidates.length > 0) candidates[0].origins.push(origin);
-    else levels.push({ seed: origin, origins: [origin] });
-  }
+  const levels: Level[] = clusterPivots(origins, rule.merge_tolerance_bps);
   const latest = closed.at(-1) ?? null;
   const rows = levels.map((level) => {
     const price = level.seed.price;

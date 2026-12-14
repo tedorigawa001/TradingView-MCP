@@ -3171,3 +3171,126 @@ test("getKeyLevels propagates real failures instead of hiding them", async () =>
   const noBars = new TradingView(fakeCdpSeq([{ ...keyLevelsOhlcv, bars: [] }]));
   await assert.rejects(() => noBars.getKeyLevels(), /no bar data loaded/);
 });
+
+function chartShape(id, name, points, text) {
+  return {
+    id,
+    name,
+    points,
+    text,
+    getPoints() { return this.points; },
+    getProperties() {
+      return { childs: () => ({ text: { state: () => this.text } }) };
+    },
+  };
+}
+
+function inPageShapeCdp(chart) {
+  let now = 0;
+  const calls = [];
+  class TestDate {
+    static now() { return now; }
+  }
+  return {
+    calls,
+    evaluate(expression) {
+      calls.push(expression);
+      return vm.runInNewContext(expression, {
+        window: { TradingViewApi: { activeChart: () => chart, chart: () => chart } },
+        Date: TestDate,
+        setTimeout(callback, delay) {
+          now += delay;
+          callback();
+          return 0;
+        },
+      });
+    },
+  };
+}
+
+test("listChartShapes evaluates and returns the chart's current ids and names", async () => {
+  const chart = { getAllShapes: () => [{ id: "shape-1", name: "horizontal_line" }] };
+  const cdp = inPageShapeCdp(chart);
+  const shapes = await new TradingView(cdp).listChartShapes();
+  assert.deepEqual(JSON.parse(JSON.stringify(shapes)), [{ id: "shape-1", name: "horizontal_line" }]);
+  assert.equal(cdp.calls.length, 1);
+});
+
+test("createChartShapes waits for settled shapes and retries without rejected overrides", async () => {
+  const live = new Map();
+  const desired = [{ time: 100, price: 1.25 }];
+  let reads = 0;
+  let pending = null;
+  let attempts = 0;
+  const chart = {
+    getAllShapes() {
+      reads += 1;
+      if (pending && reads >= 3) live.set(pending.id, pending);
+      return [...live.values()].map(({ id, name }) => ({ id, name }));
+    },
+    getShapeById(id) { return live.get(id); },
+    createMultipointShape(points, options) {
+      attempts += 1;
+      if (options.overrides) throw new Error("unsupported override");
+      pending = chartShape("created-1", options.shape, points, options.text);
+    },
+  };
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([{
+    shape: "horizontal_line",
+    points: desired,
+    text: "ENTRY 1.25",
+    overrides: { color: "#2962FF" },
+  }]);
+
+  assert.equal(attempts, 2);
+  assert.ok(reads >= 3, "the method polls until the model exposes the shape");
+  assert.equal(result.overrides_dropped, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "created-1", name: "horizontal_line" }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.errors)), []);
+});
+
+test("createChartShapes ignores a foreign shape whose type, text, or points do not match", async () => {
+  const live = new Map();
+  const intendedPoints = [{ time: 100, price: 1.25 }];
+  const chart = {
+    getAllShapes() {
+      return [...live.values()].map(({ id, name }) => ({ id, name }));
+    },
+    getShapeById(id) { return live.get(id); },
+    createMultipointShape(points, options) {
+      live.set("ours", chartShape("ours", options.shape, points, options.text));
+      live.set("foreign-type", chartShape("foreign-type", "trend_line", points, options.text));
+      live.set("foreign-text", chartShape("foreign-text", options.shape, points, "USER LINE"));
+      live.set("foreign-points", chartShape("foreign-points", options.shape, [{ time: 101, price: 1.25 }], options.text));
+    },
+  };
+  const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([{
+    shape: "horizontal_line",
+    points: intendedPoints,
+    text: "ENTRY 1.25",
+  }]);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "ours", name: "horizontal_line" }]);
+  assert.equal(result.after_count, 4);
+});
+
+test("removeChartShapes reports partial removal and errors without claiming remaining ids", async () => {
+  const live = new Map([
+    ["removed", chartShape("removed", "horizontal_line", [], "")],
+    ["stuck", chartShape("stuck", "horizontal_line", [], "")],
+  ]);
+  const chart = {
+    getAllShapes: () => [...live.values()].map(({ id, name }) => ({ id, name })),
+    removeEntity(id) {
+      if (id === "stuck") throw new Error("remove refused");
+      live.delete(id);
+    },
+  };
+  const result = await new TradingView(inPageShapeCdp(chart)).removeChartShapes(["removed", "stuck", "missing"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    requested: 3,
+    removed: ["removed"],
+    missing: ["missing"],
+    failed: [{ id: "stuck", error: "remove refused" }],
+  });
+});

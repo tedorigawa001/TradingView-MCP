@@ -148,9 +148,33 @@ With TradingView running in debug mode, ask your AI agent:
 
 The agent can combine tools such as `get_chart_context` (what is displayed), `get_chart_screenshot` (visual evidence), and `get_ohlcv` (numeric evidence).
 
-## Tools (158 Total)
+## Tools (169 Total)
 
 The AI selects the appropriate tools automatically; you do not need to memorize them.
+
+**Structure and trade plan**
+
+These five tools exist to answer one question — what is the entry, the stop and the targets, and why — from the chart you are looking at. Everything is descriptive: nothing places, modifies or automates an order.
+
+| Tool | Description |
+|---|---|
+| `get_market_structure` | Confirmed pivots, alternating swings labelled HH/HL/LH/LL, support/resistance levels with touch and rejection counts, BOS/CHoCH events, and the nearest unbroken swing in each direction |
+| `get_trade_plan` | Entry (market-on-confirmation and limit-at-retest, priced separately), stop beyond the invalidating swing, two targets at the nearest opposing levels, cost-adjusted R, breakeven win rate, optional position size — or a refusal with the reason |
+| `draw_trade_plan_on_chart` | Draws that plan and/or the structure behind it — entry/stop/target lines, HH/HL/LH/LL swing labels, scored support/resistance zones, BOS/CHoCH markers, swing trendlines — and verifies the shapes appeared; `confirm_chart_switch:true` permits timeframe switching and `confirm:true` separately permits drawing |
+| `get_chart_annotations` | Which analysis drawing this server owns on a chart, how much of it is still there, and which ids went missing |
+| `clear_chart_annotations` | Removes only the shapes it recorded itself; requires `confirm:true` |
+
+A plan binds to a 15m analysis (configurable) filtered by 1h/4h structure, and returns `status:"no_plan"` with a reason instead of an invented entry when there is no directional structure, the stop would sit inside one ATR, the first target is below the reward/risk floor after spread, or the idea is against the higher-timeframe bias. Read-only structure/plan tools use `confirm:true` for a temporary resolution switch. The drawing tool separates this permission into `confirm_chart_switch:true`; its `confirm:true` only authorizes the drawing, allowing a preview after the temporary switch is approved.
+
+`get_chart_annotations` and `clear_chart_annotations` key the overlay on the analysis timeframe (default `15`, the same default the drawing tools use) and fall back to the most recently updated drawing for the same chart and symbol, reporting `matched_by` as `exact`, `chart_symbol` or `none` — so an overlay drawn from a 15m analysis is still found and clearable while the chart shows 1m.
+
+Drawing ownership is a registry under `~/.tradingview-mcp/chart-annotations.json` (override with `TRADINGVIEW_MCP_CHART_ANNOTATIONS_PATH`), not text markers: cleanup intersects recorded ids with what the chart actually holds. After drawing, a new id is recorded only when its type, text, and points match a requested annotation, so unrelated user drawings and indicator output are not recorded or deleted. Redrawing the same plan is a no-op; a new plan replaces only the previous overlay.
+
+Drawing is opt-in per layer: `layers: ["plan"]` (default) for the trade levels, `["structure"]` for swings, levels, breaks and trendlines without the plan, `["all"]` for everything, or any subset by name. Counts per layer are capped by `max_swings`, `max_levels` and `max_breaks`.
+
+The chart itself silently refuses new drawings past its own object limit and reports no error. An overlay is capped only when `max_chart_shapes` or `TV_MAX_CHART_SHAPES` is configured; the plan is kept first, then levels, swings, breaks and trendlines last. If the configured budget is zero, an existing overlay is left intact. The `capacity` block in the result says what fitted (`available`, `requested`, `drawn`, `reached`) and every dropped or refused shape is named in `skipped`.
+
+Shape times outside the bars the chart has loaded are dropped by the chart without an error, so a confirmed write temporarily switches the chart to the analysis timeframe, draws, and restores the previous resolution (verified). Set `confirm_chart_switch:true` to permit that temporary switch; `confirm:true` separately permits creating or replacing drawings, so a preview can be generated without drawing permission.
 
 **Read charts**
 
