@@ -2,7 +2,6 @@ import type { OhlcvResult, TradingView } from "../tradingview.js";
 import { normalizeResolution } from "../analysisOverlay.js";
 import { assertChartState, symbolSatisfies, withTemporaryChartState } from "../chartTransaction.js";
 import { CLOSED_MTF_TIMEFRAMES, selectClosedNativeBars } from "../closedMtfSummary.js";
-import { getInstrumentMetadata } from "../instrumentMetadata.js";
 import { analyzeMarketStructure } from "./index.js";
 import { buildTradePlan, resolveTradePlanRules } from "./plan.js";
 import type { HigherTimeframeState, PlanQuote, TradePlanResult, TradePlanRules } from "./plan.js";
@@ -403,7 +402,6 @@ export async function buildTradePlanForChart(
 
   const quotes = await tv.getExecutionQuotes().catch(() => []);
   const quote = quoteFrom(quotes, original.symbol, chartIndex);
-  const pipSize = getInstrumentMetadata(original.symbol).pip_size;
 
   // One pass over the primary bars: the plan and the structure overlay must describe the same bars.
   // Exactly the analysis buildTradePlan would have made on its own (closed bars only, no successor
@@ -422,7 +420,6 @@ export async function buildTradePlanForChart(
     analysis: primaryAnalysis,
     higherTimeframes: bias,
     quote,
-    pipSize,
     riskPercent: options.riskPercent,
     minRewardRisk: options.minRewardRisk,
     allowCounterBias: options.allowCounterBias,

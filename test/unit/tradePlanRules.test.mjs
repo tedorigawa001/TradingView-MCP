@@ -304,16 +304,91 @@ test("fresh_break_bars changes the confidence score and the plan id, not the pri
   assert.notEqual(stale.plan_id, plain.plan_id);
 });
 
-function chartFake() {
+function chartFake(symbol = SYMBOL) {
   const calls = [];
   const tv = {
-    getChartContext: async () => { calls.push("context"); return { activeChartIndex: 0, charts: [{ index: 0, symbol: SYMBOL, resolution: "15", studies: [] }] }; },
+    getChartContext: async () => { calls.push("context"); return { activeChartIndex: 0, charts: [{ index: 0, symbol, resolution: "15", studies: [] }] }; },
     getReplayStatus: async () => { calls.push("replay"); return { available: true, started: false, toolbarVisible: false }; },
-    getOhlcv: async () => { calls.push("ohlcv"); return { symbol: SYMBOL, resolution: "15", count: BARS.length, bars: BARS }; },
+    getOhlcv: async () => { calls.push("ohlcv"); return { symbol, resolution: "15", count: BARS.length, bars: BARS }; },
     getExecutionQuotes: async () => { calls.push("quotes"); return []; },
   };
   return { tv, calls };
 }
+
+test("chart and direct GBPJPY plans use the same pip distances, JPY sizing and feed-bound settings", async () => {
+  const account = { equity: 500000, currency: "JPY", quantity_step: 1, minimum_quantity: 1 };
+  const hashes = new Set();
+  for (const feed of ["FX_IDC", "FXTF", "OANDA"]) {
+    const symbol = feed + ":GBPJPY";
+    const options = { symbol, timeframe: "15", higherTimeframes: [], count: 300, account };
+    const { plan } = await buildTradePlanForChart(chartFake(symbol).tv, options);
+    const bars = BARS.slice(0, -1);
+    const analysis = analyzeMarketStructure({ symbol, timeframe: "15", bars, eligible: BARS });
+    const direct = buildTradePlan({ ...options, bars, analysis });
+    assert.equal(plan.status, "plan");
+    assert.equal(plan.settings.pip_size, 0.01);
+    assert.equal(plan.settings.account.quote_currency, "JPY");
+    assert.ok(plan.size.quantity > 0);
+    assert.equal(plan.settings_sha256, direct.settings_sha256);
+    assert.equal(plan.stop.distance_pips, Number((plan.entries.market.risk_distance / 0.01).toFixed(1)));
+    assert.deepEqual(plan.targets, direct.targets);
+    assert.ok(plan.targets.every(t => t.distance_pips > 0));
+    assert.ok(!plan.warnings.includes("pip_size_unavailable"));
+    hashes.add(plan.settings_sha256);
+  }
+  assert.equal(hashes.size, 3);
+});
+
+test("unregistered symbols warn on plans and refusals without guessing pips or JPY sizing", async () => {
+  const symbol = "OTHER:GBPJPY";
+  const account = { equity: 500000, currency: "JPY", quantity_step: 1, minimum_quantity: 1 };
+  for (const minRewardRisk of [0, 20]) {
+    const { plan } = await buildTradePlanForChart(chartFake(symbol).tv, {
+      symbol, timeframe: "15", higherTimeframes: [], account, minRewardRisk,
+    });
+    assert.equal(plan.status, minRewardRisk === 0 ? "plan" : "no_plan");
+    assert.equal(plan.settings.pip_size, null);
+    assert.equal(plan.settings.account.quote_currency, null);
+    assert.ok(plan.warnings.includes("pip_size_unavailable"));
+    assert.ok(plan.warnings.includes("quote_currency_unavailable"));
+    assert.equal(plan.size.status, "unavailable");
+    assert.equal(plan.size.quantity, null);
+    if (plan.status === "plan") {
+      assert.equal(plan.stop.distance_pips, null);
+      assert.equal(plan.entries.market.stop_distance_pips, null);
+      assert.ok(plan.targets.every(t => t.distance_pips === null));
+    }
+  }
+  const gold = buildTradePlan(input({ symbol: "OANDA:XAUUSD", pipSize: undefined, account: { ...account, currency: "USD" } }));
+  assert.ok(gold.warnings.includes("pip_size_unavailable"));
+  assert.ok(!gold.warnings.includes("quote_currency_unavailable"));
+});
+
+test("a currency supplied by the caller cannot silently authorize unverified sizing", () => {
+  const account = { equity: 500000, currency: "USD", quote_currency: "USD", quantity_step: 1, minimum_quantity: 1 };
+  for (const [symbol, warning] of [["OTHER:GBPJPY", "quote_currency_unavailable"], ["FXTF:GBPJPY", "quote_currency_mismatch"]]) {
+    const plan = buildTradePlan(input({ symbol, pipSize: undefined, account }));
+    assert.ok(plan.warnings.includes(warning));
+    assert.equal(plan.size.status, "unavailable");
+    assert.equal(plan.size.quantity, null);
+  }
+});
+
+test("first target ATR warning uses raw price distance even with missing or rounded pips", () => {
+  for (const pipSize of [null, 0.01]) {
+    for (const difference of [-0.00001, 0, 0.00001]) {
+      const plan = buildTradePlan(input({
+        pipSize, minRewardRisk: 0,
+        analysis: analysisWith(copy => {
+          copy.levels.levels = [level("level:near", ENTRY + ATR + difference, 80)];
+        }),
+      }));
+      assert.equal(plan.status, "plan");
+      assert.equal(plan.warnings.includes("first_target_within_one_atr"), difference < 0);
+      assert.equal(plan.warnings.includes("pip_size_unavailable"), pipSize === null);
+    }
+  }
+});
 
 test("the chart service passes rules to the plan and refuses a bad rule before it touches the chart", async () => {
   const good = chartFake();

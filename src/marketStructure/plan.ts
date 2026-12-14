@@ -7,7 +7,7 @@ import type { StructureState } from "./swings.js";
 import type { KeyLevel } from "./levels.js";
 import { computeCostAdjustedRiskReward } from "../costAdjustedRiskReward.js";
 import { computePositionSize } from "../positionSize.js";
-import { getInstrumentMetadata } from "../instrumentMetadata.js";
+import { getInstrumentMetadata, type InstrumentMetadata } from "../instrumentMetadata.js";
 
 export type PlanDirection = "long" | "short";
 
@@ -78,14 +78,15 @@ export type PlanTarget = {
 };
 
 // Fingerprint the effective calculation inputs separately from the bar/quote snapshot and drawing id.
-function planSettings(input: TradePlanInput, rules: TradePlanRules) {
+function planSettings(input: TradePlanInput, rules: TradePlanRules, metadata: InstrumentMetadata) {
   const account = input.account;
+  const pipSize = input.pipSize === undefined ? metadata.pip_size : input.pipSize;
   return {
     symbol: input.symbol,
     timeframe: input.timeframe,
     count: input.count ?? input.bars.length,
     higher_timeframes: (input.higherTimeframes ?? []).map(({ timeframe, weight }) => ({ timeframe, weight })),
-    pip_size: input.pipSize ?? null,
+    pip_size: pipSize !== null && Number.isFinite(pipSize) && pipSize > 0 ? pipSize : null,
     risk_percent: input.riskPercent ?? DEFAULT_RISK_PERCENT,
     min_reward_risk: input.minRewardRisk ?? DEFAULT_MIN_RR,
     allow_counter_bias: input.allowCounterBias ?? false,
@@ -96,7 +97,7 @@ function planSettings(input: TradePlanInput, rules: TradePlanRules) {
       currency: account.currency.toUpperCase(),
       quantity_step: account.quantity_step,
       minimum_quantity: account.minimum_quantity,
-      quote_currency: (account.quote_currency ?? getInstrumentMetadata(input.symbol).quote_currency)?.toUpperCase() ?? null,
+      quote_currency: (account.quote_currency ?? metadata.quote_currency)?.toUpperCase() ?? null,
     },
     rules,
   };
@@ -350,7 +351,8 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   const ruleIdentity = overridden.length === 0
     ? {}
     : { rules: Object.fromEntries(overridden.map((name) => [name, rules[name as keyof TradePlanRules]])) };
-  const settings = planSettings(input, rules);
+  const metadata = getInstrumentMetadata(input.symbol);
+  const settings = planSettings(input, rules, metadata);
   const { risk_percent: riskPercent, min_reward_risk: minRr, round_trip_fee_price: roundTripFee } = settings;
   if (!Number.isFinite(riskPercent) || riskPercent <= 0 || riskPercent > 10) {
     throw new Error("risk_percent must be in (0, 10]");
@@ -379,6 +381,12 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   const quoteStale = quote?.age_ms == null ? null : quote.age_ms > maxQuoteAge;
   const bias = biasOf(input.higherTimeframes ?? []);
   const warnings: string[] = [];
+  if (settings.pip_size === null) warnings.push("pip_size_unavailable");
+  // Position sizing independently resolves the currency from this same registry.
+  if (settings.account) {
+    if (metadata.quote_currency === null) warnings.push("quote_currency_unavailable");
+    else if (metadata.quote_currency !== settings.account.quote_currency) warnings.push("quote_currency_mismatch");
+  }
 
   const base = {
     schema_version: "1.0" as const,
@@ -557,7 +565,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       basis,
       trigger,
       risk_distance: riskDistance,
-      stop_distance_pips: pips(riskDistance, input.pipSize),
+      stop_distance_pips: pips(riskDistance, settings.pip_size),
       chase: style === "market" ? chase : false,
     };
   };
@@ -678,7 +686,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       basis: target.basis,
       level_id: target.level?.id ?? null,
       level_score: target.level?.score ?? null,
-      distance_pips: pips(Math.abs(target.price - primary.price), input.pipSize),
+      distance_pips: pips(Math.abs(target.price - primary.price), settings.pip_size),
       r_multiple: grossR,
       cost_adjusted_r: costAdjusted,
       profitability_after_costs: profitable,
@@ -716,7 +724,8 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   if (quoteStale === true) warnings.push("quote_stale");
   if (spread !== null && spread / riskDistance > 0.15) warnings.push("spread_is_large_fraction_of_stop");
   if (atr / lastClose < 0.0005) warnings.push("low_volatility_relative_to_price");
-  if ((targets[0].distance_pips ?? Infinity) < (pips(atr, input.pipSize) ?? Infinity)) {
+  // Compare the actual prices, independently of pip metadata and display rounding.
+  if (direction === "long" ? targets[0].price < primary.price + atr : targets[0].price > primary.price - atr) {
     warnings.push("first_target_within_one_atr");
   }
   if (!brokeAlready) warnings.push("conditional_requires_break_close");
@@ -733,13 +742,8 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   };
   if (input.account) {
     try {
-      // The instrument's quote currency is known for the configured registry; falling back to it
-      // stops a USD-quoted pair from reporting that no conversion exists when the account is USD.
-      const quoteCurrency = settings.account?.quote_currency ?? null;
-      const conversion = quoteCurrency === null || quoteCurrency === undefined
-        ? null
-        : quoteCurrency.toUpperCase() === input.account.currency.toUpperCase() ? 1 : null;
-      if (conversion === null) {
+      if (metadata.quote_currency === null || settings.account?.quote_currency !== metadata.quote_currency
+        || settings.account.currency !== metadata.quote_currency) {
         size = {
           ...size,
           reason: "quote_to_account_conversion_not_available",
@@ -755,7 +759,6 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
           round_trip_cost_price_per_unit: spread ?? 0,
           quantity_step: input.account.quantity_step,
           minimum_quantity: input.account.minimum_quantity,
-          quote_to_account_rate: conversion,
         });
         size = {
           status: "computed",
@@ -800,7 +803,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       basis: `${direction === "long" ? "below" : "above"} confirmed ${direction === "long" ? "swing low" : "swing high"} ${stopSwing.price} plus ${buffer.toFixed(5)} buffer`,
       swing_id: stopSwing.id,
       atr_multiple: Number(stopAtr.toFixed(2)),
-      distance_pips: pips(riskDistance, input.pipSize),
+      distance_pips: pips(riskDistance, settings.pip_size),
     },
     targets,
     risk_reward: {

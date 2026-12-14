@@ -172,6 +172,10 @@ All five tools in this section reject unknown top-level keys before chart access
 
 Every evaluated plan, including `no_plan`, returns `plan.settings` and `plan.settings_sha256`. To reproduce the digest, apply `canonicalDefinitionHash` to the settings object (SHA-256 of compact UTF-8 JSON with recursively sorted keys, prefixed with `sha256:`). This covers the symbol, analysis timeframe, requested bar count, ordered higher timeframes and their weights, pip size, sizing and account inputs, risk and reward thresholds, bias policy, quote age limit, round-trip fee and all effective rules. Market data, chart selection, drawing options and confirmation flags are excluded. Compare the data snapshot separately. `plan_id` keeps its existing meaning.
 
+The registry assigns a pip size of 0.01 and quote currency JPY to `OANDA:GBPJPY`, `FX_IDC:GBPJPY` and `FXTF:GBPJPY`. Each feed keeps its own symbol in the settings digest. The registry leaves the tick size unset for FX_IDC and FXTF. It never infers a contract from a ticker suffix.
+
+Check `plan.warnings` even on refusals. With `pip_size_unavailable`, pip distances are null and the one-ATR target warning still uses price distances. When sizing is requested, `quote_currency_unavailable` means the registry lacks the currency and `quote_currency_mismatch` means the supplied currency conflicts with it. Both leave sizing unavailable. This tool only sizes positions when the verified quote currency matches the account currency.
+
 | Rule | Default | Range | Meaning |
 |---|---|---|---|
 | `range_break_inherit_bars` | 10 | 0 to 200 | In a range, take the direction from a break that is at most this many bars old. |
