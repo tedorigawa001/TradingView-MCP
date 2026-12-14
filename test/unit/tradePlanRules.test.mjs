@@ -119,13 +119,14 @@ test("the default rules are the values the plan used before they became configur
 });
 
 test("the README lists every rule with its default, range and meaning", () => {
-  const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+  // Split on either line ending: a Windows checkout can hold the README with CRLF.
+  const lines = readFileSync(new URL("../../README.md", import.meta.url), "utf8").split(/\r?\n/);
   for (const name of TRADE_PLAN_RULE_NAMES) {
     const spec = TRADE_PLAN_RULE_SPECS[name];
-    const row = `| \`${name}\` | ${spec.default} | ${spec.min} to ${spec.max} | ${spec.description} |\n`;
-    assert.equal(readme.split(row).length, 2, row);
+    const row = `| \`${name}\` | ${spec.default} | ${spec.min} to ${spec.max} | ${spec.description} |`;
+    assert.equal(lines.filter((line) => line === row).length, 1, row);
   }
-  assert.equal(readme.split("\n").filter((line) => /^\| `[a-z_]+` \| [\d.]+ \| [\d.]+ to [\d.]+ \| /.test(line)).length, TRADE_PLAN_RULE_NAMES.length);
+  assert.equal(lines.filter((line) => /^\| `[a-z_]+` \| [\d.]+ \| [\d.]+ to [\d.]+ \| /.test(line)).length, TRADE_PLAN_RULE_NAMES.length);
 });
 
 test("a plan reports every applied rule, and leaving rules out changes nothing", () => {
