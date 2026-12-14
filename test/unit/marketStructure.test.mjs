@@ -6,6 +6,7 @@ import { buildKeyLevels } from "../../build/marketStructure/levels.js";
 import { buildStructureBreaks } from "../../build/marketStructure/breaks.js";
 import { analyzeMarketStructure } from "../../build/marketStructure/index.js";
 import { buildTradePlan } from "../../build/marketStructure/plan.js";
+import { buildTradePlanForChart } from "../../build/marketStructure/service.js";
 
 const BASE_TIME = 1_700_000_000;
 const STEP = 900;
@@ -51,6 +52,38 @@ test("a pivot is withheld until the bar after its last right flank exists", () =
   assert.ok(found, "pivot appears once its confirmation bar exists");
   assert.equal(found.confirmed_at, after[peak + 4].timeIso);
   assert.equal(found.confirmed_index, peak + 4);
+});
+
+test("trade-plan structure analysis uses the successor series to confirm the final pivot", async () => {
+  const symbol = "OANDA:EURUSD";
+  const bars = seriesFrom([100, 110, 102, 118, 106, 126, 110, 132]);
+  const context = {
+    activeChartIndex: 0,
+    charts: [{ index: 0, symbol, resolution: "15", studies: [] }],
+  };
+  const tv = {
+    getChartContext: async () => context,
+    getReplayStatus: async () => ({ available: true, started: false, toolbarVisible: false }),
+    getOhlcv: async () => ({ symbol, resolution: "15", count: bars.length, bars }),
+    getExecutionQuotes: async () => [],
+  };
+
+  const result = await buildTradePlanForChart(tv, { symbol, timeframe: "15", higherTimeframes: [] });
+  const expected = analyzeMarketStructure({
+    symbol,
+    timeframe: "15",
+    bars: bars.slice(0, -1),
+    eligible: bars,
+  });
+  const withoutSuccessor = analyzeMarketStructure({
+    symbol,
+    timeframe: "15",
+    bars: bars.slice(0, -1),
+  });
+
+  assert.deepEqual(result.structure_analysis, expected);
+  assert.ok(expected.swings.swings.some((swing) => swing.bar_index === node(6)));
+  assert.equal(withoutSuccessor.swings.swings.some((swing) => swing.bar_index === node(6)), false);
 });
 
 test("equal extrema are not pivots", () => {

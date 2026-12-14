@@ -1,10 +1,10 @@
-﻿import test from "node:test";
+import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANNOTATION_LAYERS, buildPlanAnnotations, reconcileAnnotations, resolveAnnotationLayers } from "../../build/chartAnnotations.js";
-import { applyPlanAnnotations, clearPlanAnnotations, readPlanAnnotations } from "../../build/chartAnnotationService.js";
+import { applyPlanAnnotations, clearPlanAnnotations, readPlanAnnotations, resolveMaxChartShapes } from "../../build/chartAnnotationService.js";
 import {
   chartAnnotationKey,
   findChartAnnotationEntry,
@@ -521,9 +521,10 @@ test("an overlay larger than one chart-API call is written in batches and record
     const result = await applyPlanAnnotations(tv, {
       plan: plan(), symbol: "OANDA:EURUSD", timeframe: "15", chartIndex: 0,
       anchorTime: OPTIONS.anchorTime, analysis, layers: ["all"], maxSwings: 24, maxLevels: 8, maxBreaks: 8,
-      maxChartShapes: 100, confirm: true, registryPath,
+      confirm: true, registryPath,
     });
     assert.equal(result.created.length, 40, "MAX_SPECS caps the overlay");
+    assert.equal(result.capacity.chart_limit, null, "no chart-wide limit is assumed by default");
     assert.ok(tv.batches.length >= 2, "written in more than one call");
     assert.ok(tv.batches.every((size) => size <= 20), "no batch exceeds the chart API cap");
     assert.equal(tv.batches.reduce((total, size) => total + size, 0), 40);
@@ -579,7 +580,7 @@ test("the overlay is planned against the chart's own drawing limit", async () =>
     const result = await applyPlanAnnotations(tv, {
       plan: plan(), symbol: "OANDA:EURUSD", timeframe: "15", chartIndex: 0,
       anchorTime: OPTIONS.anchorTime, analysis: crowdedAnalysis(), layers: ["all"],
-      maxSwings: 24, maxLevels: 8, maxBreaks: 8, confirm: true, registryPath,
+      maxSwings: 24, maxLevels: 8, maxBreaks: 8, maxChartShapes: 27, confirm: true, registryPath,
     });
     assert.equal(result.capacity.chart_limit, 27);
     assert.equal(result.capacity.chart_shapes, 9);
@@ -590,6 +591,46 @@ test("the overlay is planned against the chart's own drawing limit", async () =>
     assert.equal(tv.live.size, 27, "exactly the chart limit");
     const registry = await readChartAnnotationRegistry(registryPath);
     assert.equal(registry.entries[0].shape_ids.length, 18);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("chart limits are opt-in and a zero budget leaves a previous overlay untouched", async () => {
+  const previousLimit = process.env.TV_MAX_CHART_SHAPES;
+  try {
+    delete process.env.TV_MAX_CHART_SHAPES;
+    assert.equal(resolveMaxChartShapes(), null);
+    process.env.TV_MAX_CHART_SHAPES = "18";
+    assert.equal(resolveMaxChartShapes(), 18);
+  } finally {
+    if (previousLimit === undefined) delete process.env.TV_MAX_CHART_SHAPES;
+    else process.env.TV_MAX_CHART_SHAPES = previousLimit;
+  }
+
+  const directory = await mkdtemp(join(tmpdir(), "tv-annotations-zero-budget-"));
+  const registryPath = join(directory, "registry.json");
+  const tv = creatingChart();
+  try {
+    const first = await applyPlanAnnotations(tv, {
+      plan: plan(), symbol: "OANDA:EURUSD", timeframe: "15", chartIndex: 0,
+      anchorTime: OPTIONS.anchorTime, confirm: true, registryPath, maxChartShapes: 20,
+    });
+    const owned = first.created.map((shape) => shape.id);
+    for (let index = 0; index < 20; index += 1) tv.live.add("other-" + index);
+
+    const changedPlan = plan();
+    changedPlan.stop.price -= 0.0001;
+    const result = await applyPlanAnnotations(tv, {
+      plan: changedPlan, symbol: "OANDA:EURUSD", timeframe: "15", chartIndex: 0,
+      anchorTime: OPTIONS.anchorTime, confirm: true, registryPath, maxChartShapes: 20,
+    });
+    assert.equal(result.action, "nothing_to_do");
+    assert.equal(result.would_remove, 0);
+    assert.equal(result.removed.length, 0);
+    assert.deepEqual(owned.filter((id) => tv.live.has(id)), owned);
+    const registry = await readChartAnnotationRegistry(registryPath);
+    assert.deepEqual(registry.entries[0].shape_ids, owned);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

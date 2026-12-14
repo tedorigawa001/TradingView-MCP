@@ -148,6 +148,8 @@ test("create, unchanged re-run, replace, and clear preserve unrelated shapes", a
     const created = await applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath });
     assert.equal(created.action, "create");
     assert.equal(created.created.length, 4);
+    assert.equal(created.registry_path, "registry.json");
+    assert.equal(JSON.stringify(created).includes(directory), false);
     assert.equal(tv.live.has("user-1"), true);
 
     const unchanged = await applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath });

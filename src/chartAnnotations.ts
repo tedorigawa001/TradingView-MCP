@@ -1,4 +1,4 @@
-﻿import { createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { PlanEntry, PlanTarget, TradePlanResult } from "./marketStructure/plan.js";
 import type { MarketStructureAnalysis } from "./marketStructure/index.js";
 

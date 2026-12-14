@@ -11638,6 +11638,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "BOS/CHoCH events and the nearest unbroken swing in each direction. A pivot is reported only " +
         "once the bar after its right flank exists, so nothing here looks ahead. Read-only. " +
         "Analysis only — not a signal and not an order.",
+      annotations: { readOnlyHint: true },
       inputSchema: {
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
@@ -11670,6 +11671,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "floor after spread, counter-bias, invalidated structure). Every price carries its basis. " +
         "Returns both a market-on-confirmation and a limit-at-retest entry when either applies. " +
         "Analysis only: no order is placed, nothing is automated.",
+      annotations: { readOnlyHint: true },
       inputSchema: {
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
@@ -11732,10 +11734,13 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "resistance zones, BOS/CHoCH markers and trendlines through the last two confirmed swings. " +
         "Layers are opt-in via layers (default: plan only; structure or all for everything). " +
         "Re-drawing the same plan replaces only the overlay this tool created; the user's own drawings " +
-        "are never touched. Without confirm=true it only reports what it would draw and remove. A " +
-        "refusal draws no plan layer but still draws any requested structure layer. The overlay is " +
-        "sized to the chart's own drawing budget (default 27 shapes including the user's), keeping the " +
-        "plan first and dropping the least important layers; capacity in the result says what fitted.",
+        "are never touched. Without confirm=true it only reports what it would draw and remove. " +
+        "confirm_chart_switch separately permits a temporary timeframe switch; it does not authorize " +
+        "drawing, so previews remain useful without drawing permission. " +
+        "A refusal draws no plan layer but still draws any requested structure layer. The overlay is " +
+        "capped only when max_chart_shapes or TV_MAX_CHART_SHAPES is configured, keeping the plan first " +
+        "and dropping the least important layers; capacity in the result says what fitted.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
@@ -11755,10 +11760,12 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         max_breaks: z.number().int().min(1).max(8).optional()
           .describe("Most recent BOS/CHoCH markers to draw. Default: 4"),
         max_chart_shapes: z.number().int().min(3).max(500).optional()
-          .describe("Total drawings the chart accepts, including the user's own. Default: 27 (TV_MAX_CHART_SHAPES)"),
+          .describe("Optional total drawing limit, including the user's own. If omitted, no chart-wide cap is applied."),
+        confirm_chart_switch: z.boolean().optional()
+          .describe("Must be true to permit a temporary timeframe switch. Does not authorize drawing. Default: false"),
         ...tradePlanAccountSchema,
         confirm: z.boolean().optional()
-          .describe("Must be true when the drawing would change, and when a temporary timeframe switch is needed. Default: false"),
+          .describe("Must be true to create or replace drawings. Without it, the tool only previews. Default: false"),
       },
     },
     async (args) =>
@@ -11783,7 +11790,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
             minRewardRisk: args.min_reward_risk,
             allowCounterBias: args.allow_counter_bias,
             account,
-            confirm: args.confirm,
+            confirm: args.confirm_chart_switch,
           });
           if (result.status === "confirmation_required" || result.plan === null) return jsonResult(result);
           const plan = result.plan;
@@ -11810,7 +11817,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
                 symbol: result.symbol,
                 timeframe: result.timeframe,
                 chartIndex: result.chart_index,
-                confirm: true,
+                confirm: args.confirm_chart_switch === true,
               }, runDraw)).value
             : await runDraw();
           return jsonResult({
@@ -11839,6 +11846,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "Report which analysis drawing this server owns on one chart, how much of it is still " +
         "present, and how many other shapes (the user's own lines, indicator drawings) exist or have " +
         "been recorded for other charts. Read-only.",
+      annotations: { readOnlyHint: true },
       inputSchema: {
         symbol: SYMBOL_SCHEMA.optional()
           .describe("Symbol the drawing was made for. Default: the chart's current symbol"),
@@ -11873,6 +11881,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "Remove the analysis drawing this server created on one chart. Only shape ids recorded in " +
         "its own registry are removed, so the user's drawings and indicator output stay untouched. " +
         "Without confirm=true it reports how many shapes it would remove.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         symbol: SYMBOL_SCHEMA.optional()
           .describe("Symbol the drawing was made for. Default: the chart's current symbol"),

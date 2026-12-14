@@ -2655,13 +2655,39 @@ export class TradingView {
           }
         }
         const expected = specs.length - errors.length;
+        const matchingShapes = (shapes) => {
+          const candidates = shapes.filter((shape) => !before.has(shape.id));
+          const matched = [];
+          for (const spec of specs) {
+            const index = candidates.findIndex((shape) => {
+              if (shape.name !== spec.shape) return false;
+              const details = typeof chart.getShapeById === "function" ? chart.getShapeById(shape.id) : shape;
+              if (!details) return false;
+              const points = typeof details.getPoints === "function" ? details.getPoints() : details.points;
+              if (!Array.isArray(points) || points.length !== spec.points.length ||
+                  !points.every((point, pointIndex) =>
+                    point.time === spec.points[pointIndex].time && point.price === spec.points[pointIndex].price)) return false;
+              let text = details.text;
+              if (text === undefined && typeof details.getProperties === "function") {
+                const properties = details.getProperties();
+                const textProperty = typeof properties?.childs === "function" ? properties.childs().text : properties?.text;
+                if (typeof textProperty === "string") text = textProperty;
+                else if (typeof textProperty?.state === "function") text = textProperty.state();
+                else if (typeof textProperty?.value === "function") text = textProperty.value();
+              }
+              return text === spec.text;
+            });
+            if (index >= 0) matched.push(candidates.splice(index, 1)[0]);
+          }
+          return matched;
+        };
         const deadline = Date.now() + 4000;
         let after = chart.getAllShapes();
-        let added = after.filter((shape) => !before.has(shape.id));
+        let added = matchingShapes(after);
         while (added.length < expected && Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 50));
           after = chart.getAllShapes();
-          added = after.filter((shape) => !before.has(shape.id));
+          added = matchingShapes(after);
         }
         return {
           requested: specs.length,
@@ -4738,17 +4764,7 @@ export class TradingView {
             }
             return readNative(series, source);
           };
-          // The pane can be mid-reload (a resolution switch or a redraw): the bar store is briefly
-          // detached from the series. Wait for it instead of declaring the chart unreadable.
-          let baseline = null;
-          // Only a data-verified switch waits: display-only switches must never pause for data.
-          if (strict) {
-            for (const readyBy = performance.now() + 4000; baseline === null && performance.now() < readyBy;) {
-              const snapshot = native();
-              baseline = snapshot === null ? null : snapshot.generation;
-              if (baseline === null) await wait(150);
-            }
-          }
+          const baseline = native()?.generation;
           if (strict && !baseline) throw new Error("native series generation or bar store is unavailable");
           const subscriptions = [];
           const owner = {};

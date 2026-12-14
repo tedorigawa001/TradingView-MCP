@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import type { TradingView } from "./tradingview.js";
 import { buildPlanAnnotations, reconcileAnnotations } from "./chartAnnotations.js";
 import type { AnnotationLayer, AnnotationsPlan } from "./chartAnnotations.js";
@@ -17,17 +18,12 @@ import { getInstrumentMetadata } from "./instrumentMetadata.js";
 
 type AnnotationChartApi = Pick<TradingView, "listChartShapes" | "createChartShapes" | "removeChartShapes">;
 
-/**
- * The chart quietly refuses new drawings past its own object limit and reports no error, so the
- * overlay is planned against this budget. Observed on a free-entitlement layout: 27 shapes total.
- */
-export const DEFAULT_MAX_CHART_SHAPES = 27;
-
-export function resolveMaxChartShapes(override?: number): number {
+export function resolveMaxChartShapes(override?: number): number | null {
   if (override !== undefined && Number.isFinite(override) && override > 0) return Math.trunc(override);
-  const configured = Number(process.env.TV_MAX_CHART_SHAPES);
-  if (Number.isFinite(configured) && configured > 0) return Math.trunc(configured);
-  return DEFAULT_MAX_CHART_SHAPES;
+  const raw = process.env.TV_MAX_CHART_SHAPES?.trim();
+  if (!raw) return null;
+  const configured = Number(raw);
+  return Number.isFinite(configured) && configured > 0 ? Math.trunc(configured) : null;
 }
 
 export type ApplyAnnotationsOptions = {
@@ -43,7 +39,7 @@ export type ApplyAnnotationsOptions = {
   maxSwings?: number;
   maxLevels?: number;
   maxBreaks?: number;
-  /** Total drawings the chart accepts, including the user's own. Defaults to 27. */
+  /** Optional total drawing limit, including the user's own. */
   maxChartShapes?: number;
   /** false previews the decision and writes nothing. */
   confirm: boolean;
@@ -66,7 +62,7 @@ export type ApplyAnnotationsResult = {
   specs: Array<{ key: string; price: number; shape: string; text: string }>;
   skipped: string[];
   capacity: {
-    chart_limit: number;
+    chart_limit: number | null;
     chart_shapes: number;
     reclaimable: number;
     available: number;
@@ -107,6 +103,7 @@ export async function applyPlanAnnotations(
   options: ApplyAnnotationsOptions,
 ): Promise<ApplyAnnotationsResult> {
   const registryPath = options.registryPath ?? resolveChartAnnotationRegistryPath();
+  const publicRegistryPath = basename(registryPath);
   const chartKey = chartAnnotationKey(options.symbol, options.timeframe, options.chartIndex);
   const chartLimit = resolveMaxChartShapes(options.maxChartShapes);
 
@@ -115,14 +112,15 @@ export async function applyPlanAnnotations(
   const live = new Set((await tv.listChartShapes(options.chartIndex)).map((shape) => shape.id));
   // The previous overlay is removed before drawing, so only the user's own drawings hold space.
   const reclaimable = (previous?.shape_ids ?? []).filter((id) => live.has(id)).length;
-  const available = Math.max(0, chartLimit - (live.size - reclaimable));
-  const annotations = annotationsFor(options, available);
+  const fullAnnotations = annotationsFor(options, 40);
+  const available = chartLimit === null ? fullAnnotations.specs.length : Math.max(0, chartLimit - (live.size - reclaimable));
+  const annotations = chartLimit === null ? fullAnnotations : annotationsFor(options, available);
   const capacity = {
     chart_limit: chartLimit,
     chart_shapes: live.size,
     reclaimable,
     available,
-    requested: annotations.specs.length,
+    requested: fullAnnotations.specs.length,
     drawn: 0,
     reached: false,
   };
@@ -136,9 +134,22 @@ export async function applyPlanAnnotations(
     specs: annotations.specs.map((spec) => ({ key: spec.key, price: spec.price, shape: spec.shape, text: spec.text })),
     skipped: annotations.skipped,
     capacity,
-    registry_path: registryPath,
+    registry_path: publicRegistryPath,
     data_use: { mode: "analysis_assist_only" as const, order_execution: "not_supported" as const },
   };
+
+  if (chartLimit !== null && available === 0 && fullAnnotations.specs.length > 0) {
+    return {
+      ...base,
+      action: options.confirm ? "nothing_to_do" : "preview",
+      preview: !options.confirm,
+      would_remove: 0,
+      removed: [],
+      created: [],
+      dropped_from_registry: [],
+      skipped: [...base.skipped, "capacity_zero_existing_overlay_preserved"],
+    };
+  }
 
   const decision = reconcileAnnotations(previous, { signature: annotations.signature, specs: annotations.specs }, live);
 
@@ -309,6 +320,7 @@ export async function readPlanAnnotations(
   options: { symbol: string; timeframe: string; chartIndex: number; registryPath?: string },
 ) {
   const registryPath = options.registryPath ?? resolveChartAnnotationRegistryPath();
+  const publicRegistryPath = basename(registryPath);
   const registry = await readChartAnnotationRegistry(registryPath);
   const resolved = resolveEntry(registry, options.symbol, options.timeframe, options.chartIndex);
   const { entry, chartKey } = resolved;
@@ -319,7 +331,7 @@ export async function readPlanAnnotations(
     chart_index: options.chartIndex,
     matched_by: resolved.matchedBy,
     other_timeframe_entries: resolved.other_timeframe_entries,
-    registry_path: registryPath,
+    registry_path: publicRegistryPath,
     entry: entry === null ? null : {
       analysis_id: entry.analysis_id,
       signature: entry.signature,
@@ -340,6 +352,7 @@ export async function clearPlanAnnotations(
   options: { symbol: string; timeframe: string; chartIndex: number; confirm: boolean; registryPath?: string },
 ) {
   const registryPath = options.registryPath ?? resolveChartAnnotationRegistryPath();
+  const publicRegistryPath = basename(registryPath);
   const registry = await readChartAnnotationRegistry(registryPath);
   const resolved = resolveEntry(registry, options.symbol, options.timeframe, options.chartIndex);
   const { entry, chartKey } = resolved;
@@ -354,7 +367,7 @@ export async function clearPlanAnnotations(
       would_remove: removable.length,
       removed: [] as string[],
       unowned_shapes_left_alone: live.size - removable.length,
-      registry_path: registryPath,
+      registry_path: publicRegistryPath,
     };
   }
 
@@ -372,6 +385,6 @@ export async function clearPlanAnnotations(
     removed: result.removed,
     failed: result.failed,
     unowned_shapes_left_alone: live.size - result.removed.length,
-    registry_path: registryPath,
+    registry_path: publicRegistryPath,
   };
 }

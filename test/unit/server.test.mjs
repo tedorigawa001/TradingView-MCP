@@ -1472,6 +1472,13 @@ test("exposes exactly the expected tools including the indicator table study", a
       "validate_trade_plan",
     ],
   );
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  assert.equal(byName.get("get_market_structure").annotations.readOnlyHint, true);
+  assert.equal(byName.get("get_trade_plan").annotations.readOnlyHint, true);
+  assert.equal(byName.get("get_chart_annotations").annotations.readOnlyHint, true);
+  assert.equal(byName.get("draw_trade_plan_on_chart").annotations.destructiveHint, true);
+  assert.equal(byName.get("clear_chart_annotations").annotations.destructiveHint, true);
+  assert.ok(byName.get("draw_trade_plan_on_chart").inputSchema.properties.confirm_chart_switch);
 });
 
 test("run_indicator_table_study validates scope, previews by default and captures under one lock through cleanup", async () => {

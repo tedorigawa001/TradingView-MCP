@@ -253,7 +253,9 @@ export async function withChartOnAnalysisTimeframe<T>(
   if (symbolSatisfies(chart.symbol, options.symbol, true) && normalizeResolution(chart.resolution) === options.timeframe) {
     return { value: await operation(), switched: false, restored: true };
   }
-  if (!options.confirm) throw new TradePlanConfirmationRequired([options.timeframe]);
+  if (!options.confirm) {
+    throw new Error("drawing on the analysis timeframe requires a temporary switch; confirm_chart_switch=true is required");
+  }
   const verified = async <R extends { note?: string }>(kind: string, change: () => Promise<R>) => {
     const result = await change();
     if (result?.note !== undefined) throw new Error(`${kind} change did not confirm data readiness`);
@@ -367,6 +369,7 @@ export async function buildTradePlanForChart(
     symbol: original.symbol,
     timeframe: analysisTimeframe,
     bars: primary.bars,
+    eligible: primary.eligible,
   });
   const plan = buildTradePlan({
     symbol: original.symbol,
