@@ -152,7 +152,10 @@ test("create, unchanged re-run, replace, and clear preserve unrelated shapes", a
     assert.equal(JSON.stringify(created).includes(directory), false);
     assert.equal(tv.live.has("user-1"), true);
 
-    const unchanged = await applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath });
+    // The same plan under a quote that moved: the cost-adjusted multiples differ, the drawing does not.
+    const requoted = plan();
+    for (const target of requoted.targets) target.cost_adjusted_r -= 0.004;
+    const unchanged = await applyPlanAnnotations(tv, { ...options, plan: requoted, confirm: true, registryPath });
     assert.equal(unchanged.action, "unchanged");
     assert.equal(unchanged.created.length, 0);
     assert.equal(unchanged.removed.length, 0);

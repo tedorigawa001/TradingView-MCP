@@ -10,8 +10,26 @@ import type { HigherTimeframeState, PlanQuote, TradePlanResult, TradePlanRules }
 /** Only the chart operations the plan needs; a narrower surface is easier to fake in tests. */
 type PlanChartApi = Pick<
   TradingView,
-  "getChartContext" | "getReplayStatus" | "getOhlcv" | "setSymbol" | "setResolution" | "getExecutionQuotes"
+  "getChartContext" | "getReplayStatus" | "getOhlcv" | "setSymbol" | "setResolution" | "getExecutionQuotes" | "setActiveChart"
 >;
+
+/**
+ * TradingView selects a pane when that pane's timeframe is switched. After a temporary switch,
+ * select the pane that was selected before it, so the user's selection, and any tool that works
+ * on the active chart, is where it was. The failure is returned, not thrown, so that the caller
+ * can report a failure of the switch itself first.
+ */
+async function restoreActiveChart(tv: PlanChartApi, before: number | null): Promise<Error | null> {
+  if (before === null) return null;
+  try {
+    if ((await tv.getChartContext()).activeChartIndex === before) return null;
+    await tv.setActiveChart(before);
+    if ((await tv.getChartContext()).activeChartIndex !== before) throw new Error(`chart ${before} is not selected`);
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
+  }
+}
 
 export type TradePlanServiceOptions = {
   symbol: string;
@@ -116,6 +134,7 @@ async function readClosedBars(
     return { bars: selected.closed, eligible: selected.eligible, switched: false, restored: true };
   }
   if (!options.confirm) throw new ConfirmationRequiredError();
+  const activeBefore = (await tv.getChartContext()).activeChartIndex;
   // A switch that reports a `note` did not confirm data readiness; treat it as a failed switch.
   const verified = async <T extends { note?: string }>(kind: string, change: () => Promise<T>) => {
     const result = await change();
@@ -133,9 +152,13 @@ async function readClosedBars(
     { symbol: options.symbol, resolution: options.timeframe },
     () => read(options.chartIndex),
   );
+  const selection = await restoreActiveChart(tv, activeBefore);
   if (transaction.operationError !== null) throw transaction.operationError;
   if (transaction.value === null) throw new Error(`could not read ${options.timeframe} bars`);
   if (!transaction.restored) throw new Error("the chart was not restored after the temporary timeframe read");
+  if (selection !== null) {
+    throw new Error(`the chart selection was not restored after the temporary timeframe read: ${selection.message}`);
+  }
   return { bars: transaction.value.closed, eligible: transaction.value.eligible, switched: true, restored: true };
 }
 
@@ -274,9 +297,13 @@ export async function withChartOnAnalysisTimeframe<T>(
     { symbol: options.symbol, resolution: options.timeframe },
     operation,
   );
+  const selection = await restoreActiveChart(tv, context.activeChartIndex);
   if (transaction.operationError !== null) throw transaction.operationError;
   if (transaction.value === null) throw new Error("drawing on the analysis timeframe produced no result");
   if (!transaction.restored) throw new Error("the chart was not restored after drawing on the analysis timeframe");
+  if (selection !== null) {
+    throw new Error(`the chart selection was not restored after drawing on the analysis timeframe: ${selection.message}`);
+  }
   return { value: transaction.value, switched: true, restored: transaction.restored };
 }
 

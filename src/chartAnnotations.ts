@@ -202,8 +202,9 @@ export function buildPlanAnnotations(
       });
 
       for (const target of plan.targets as PlanTarget[]) {
-        const r = target.cost_adjusted_r ?? target.r_multiple;
-        const rText = r === null ? "R unavailable" : `${r}R${target.cost_adjusted_r === null ? " gross" : " after costs"}`;
+        // Only the gross multiple is drawn. The cost-adjusted one moves with every quote, and a
+        // label that changes would turn the same plan into a new drawing on each call.
+        const rText = target.r_multiple === null ? "R unavailable" : `${target.r_multiple}R gross`;
         specs.push({
           key: `plan:${target.label}`,
           shape: "horizontal_line",

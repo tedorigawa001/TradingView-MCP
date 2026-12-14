@@ -235,7 +235,8 @@ test("a plan draws entry, stop and both targets with prices in the label", () =>
   assert.equal(annotations.specs[0].price, 1.07835);
   assert.match(annotations.specs[0].text, /ENTRY 1\.07835/);
   assert.match(annotations.specs[1].text, /STOP 1\.07790 · 4\.5 pips/);
-  assert.match(annotations.specs[2].text, /TP1 1\.07920 · 1\.71R after costs · 50%/);
+  assert.equal(annotations.specs[2].text, "TP1 1.07920 · 1.89R gross · 50%");
+  assert.equal(annotations.specs[3].text, "TP2 1.08005 · 3.78R gross · 50%");
   assert.equal(annotations.specs[0].points.length, 1);
   assert.equal(annotations.specs[0].points[0].time, OPTIONS.anchorTime);
   assert.equal(annotations.skipped.length, 0);
@@ -282,6 +283,24 @@ test("the signature is stable for the same plan and changes when a price changes
 
   const reanchored = buildPlanAnnotations(plan(), { ...OPTIONS, anchorTime: OPTIONS.anchorTime + 900 });
   assert.notEqual(reanchored.signature, first.signature, "a new bar means a new drawing");
+});
+
+test("a quote that moves changes neither the labels nor the signature", () => {
+  const first = buildPlanAnnotations(plan(), OPTIONS);
+  const requoted = plan();
+  for (const target of requoted.targets) {
+    target.cost_adjusted_r -= 0.004;
+    target.profitability_after_costs = false;
+  }
+  requoted.snapshot.quote = { bid: 1.07833, ask: 1.07841, mid: 1.07837, spread_price: 0.00008, source: "test", observed_at: null, age_ms: 10 };
+  const second = buildPlanAnnotations(requoted, OPTIONS);
+  assert.deepEqual(second.specs.map((spec) => spec.text), first.specs.map((spec) => spec.text));
+  assert.equal(second.signature, first.signature);
+
+  const unpriced = plan();
+  unpriced.targets[0].cost_adjusted_r = null;
+  unpriced.targets[0].r_multiple = null;
+  assert.equal(buildPlanAnnotations(unpriced, OPTIONS).specs[2].text, "TP1 1.07920 · R unavailable · 50%");
 });
 
 test("nothing is created over an empty chart, and nothing is removed from it", () => {

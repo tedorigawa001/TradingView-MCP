@@ -3351,3 +3351,67 @@ test("removeChartShapes reports partial removal and errors without claiming rema
     failed: [{ id: "stuck", error: "remove refused" }],
   });
 });
+
+function inPageApiCdp(api) {
+  let now = 0;
+  class TestDate {
+    static now() { return now; }
+  }
+  return {
+    evaluate(expression) {
+      return vm.runInNewContext(expression, {
+        window: { TradingViewApi: api },
+        Date: TestDate,
+        setTimeout(callback, delay) {
+          now += delay;
+          callback();
+          return 0;
+        },
+      });
+    },
+  };
+}
+
+test("setActiveChart selects a chart, waits for the selection and reads it back", async () => {
+  let active = 1;
+  let pending = null;
+  let reads = 0;
+  const calls = [];
+  const api = {
+    chartsCount: () => 2,
+    activeChartIndex() {
+      reads += 1;
+      // The selection lands a few reads after the request.
+      if (pending !== null && reads >= 4) {
+        active = pending;
+        pending = null;
+      }
+      return active;
+    },
+    setActiveChart(index) {
+      calls.push(index);
+      pending = index;
+    },
+  };
+  const tv = new TradingView(inPageApiCdp(api));
+  assert.deepEqual(JSON.parse(JSON.stringify(await tv.setActiveChart(0))), { active_index: 0, changed: true });
+  assert.deepEqual(calls, [0]);
+  assert.equal(active, 0);
+  assert.ok(reads >= 4, "the selection is polled until it holds");
+  assert.deepEqual(JSON.parse(JSON.stringify(await tv.setActiveChart(0))), { active_index: 0, changed: false });
+  assert.deepEqual(calls, [0], "an already selected chart is not selected again");
+});
+
+test("setActiveChart refuses a chart outside the layout, a build without selection and a selection that does not hold", async () => {
+  const calls = [];
+  const stuck = { chartsCount: () => 2, activeChartIndex: () => 1, setActiveChart: (index) => { calls.push(index); } };
+  await assert.rejects(() => new TradingView(inPageApiCdp(stuck)).setActiveChart(2), /chart index 2 is not in the layout/);
+  assert.deepEqual(calls, []);
+  await assert.rejects(() => new TradingView(inPageApiCdp(stuck)).setActiveChart(0), /the chart selection did not change to chart 0/);
+  assert.deepEqual(calls, [0]);
+  await assert.rejects(() => new TradingView(inPageApiCdp({ activeChartIndex: () => 1 })).setActiveChart(0),
+    /this TradingView build cannot select a chart/);
+  for (const bad of [-1, 1.5, Number.NaN, "0", undefined]) {
+    assert.throws(() => new TradingView(inPageApiCdp(stuck)).setActiveChart(bad), /chartIndex must be a non-negative integer/);
+  }
+});

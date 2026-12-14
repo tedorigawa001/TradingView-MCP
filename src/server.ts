@@ -255,6 +255,7 @@ export interface ServerDeps {
     | "setSymbol"
     | "setResolution"
     | "listChartShapes"
+    | "setActiveChart"
     | "createChartShapes"
     | "removeChartShapes"
   > & Partial<Pick<TradingView, "getNativeBarSeriesContext" | "captureBacktestSandbox">>;

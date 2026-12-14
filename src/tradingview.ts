@@ -2581,6 +2581,38 @@ export class TradingView {
   }
 
   /**
+   * Select one chart of the layout, as a click on its pane would. TradingView selects a pane by
+   * itself when that pane's timeframe is switched, so a temporary switch uses this to put the
+   * earlier selection back. The new selection is read back before it is reported.
+   */
+  setActiveChart(chartIndex: number): Promise<{ active_index: number; changed: boolean }> {
+    if (!Number.isInteger(chartIndex) || chartIndex < 0) {
+      throw new Error(`chartIndex must be a non-negative integer, got ${chartIndex}`);
+    }
+    return this.cdp.evaluate(`
+      (async () => {
+        const api = window.TradingViewApi;
+        if (!api) throw new Error("TradingViewApi not found on page");
+        const index = ${chartIndex};
+        if (typeof api.setActiveChart !== "function" || typeof api.activeChartIndex !== "function") {
+          throw new Error("this TradingView build cannot select a chart");
+        }
+        if (typeof api.chartsCount === "function" && index >= api.chartsCount()) {
+          throw new Error("chart index " + index + " is not in the layout");
+        }
+        if (api.activeChartIndex() === index) return { active_index: index, changed: false };
+        api.setActiveChart(index);
+        const deadline = Date.now() + 2000;
+        while (api.activeChartIndex() !== index && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        if (api.activeChartIndex() !== index) throw new Error("the chart selection did not change to chart " + index);
+        return { active_index: index, changed: true };
+      })()
+    `);
+  }
+
+  /**
    * Ids and names of every shape on one chart, including shapes that indicators draw.
    *
    * This is deliberately the only input to ownership checks: ids observed here after a write are
