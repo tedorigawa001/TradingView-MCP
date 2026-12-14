@@ -11657,7 +11657,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "once the bar after its right flank exists, so nothing here looks ahead. It writes nothing; " +
         "a timeframe that is not displayed needs confirm=true for a temporary switch. " +
         "Analysis only — not a signal and not an order.",
-      inputSchema: {
+      inputSchema: z.object({
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
           .describe("Analysis timeframe, e.g. 15, 60, 240, 1D. Default: 15"),
@@ -11667,7 +11667,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           .describe("Closed bars to analyse. Default: 300"),
         confirm: z.boolean().optional()
           .describe("Required when the requested timeframe is not already displayed: it permits a temporary resolution switch that is restored before returning. Default: false"),
-      },
+      }).strict(),
     },
     async ({ symbol, timeframe, chart_index, count, confirm }) =>
       chartOperations.run(async () => {
@@ -11689,7 +11689,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "floor after spread, counter-bias, invalidated structure). Every price carries its basis. " +
         "Returns both a market-on-confirmation and a limit-at-retest entry when either applies. " +
         "Analysis only: no order is placed, nothing is automated.",
-      inputSchema: {
+      inputSchema: z.object({
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
           .describe("Analysis timeframe. Default: 15"),
@@ -11710,7 +11710,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         ...tradePlanAccountSchema,
         confirm: z.boolean().optional()
           .describe("Required when a requested timeframe is not displayed: permits a temporary, verified resolution switch. Default: false"),
-      },
+      }).strict(),
     },
     async (args) =>
       chartOperations.run(async () => {
@@ -11760,7 +11760,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "capped only when max_chart_shapes or TV_MAX_CHART_SHAPES is configured, keeping the plan first " +
         "and dropping the least important layers; capacity in the result says what fitted.",
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-      inputSchema: {
+      inputSchema: z.object({
         symbol: SYMBOL_SCHEMA,
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
           .describe("Analysis timeframe. Default: 15"),
@@ -11782,11 +11782,12 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           .describe("Optional total drawing limit, including the user's own. If omitted, no chart-wide cap is applied."),
         confirm_chart_switch: z.boolean().optional()
           .describe("Must be true to permit a temporary timeframe switch. Does not authorize drawing. Default: false"),
+        max_quote_age_ms: z.number().int().positive().optional(),
         rules: tradePlanRulesSchema,
         ...tradePlanAccountSchema,
         confirm: z.boolean().optional()
           .describe("Must be true to create or replace drawings. Without it, the tool only previews. Default: false"),
-      },
+      }).strict(),
     },
     async (args) =>
       chartOperations.run(async () => {
@@ -11809,6 +11810,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
             riskPercent: args.risk_percent,
             minRewardRisk: args.min_reward_risk,
             allowCounterBias: args.allow_counter_bias,
+            maxQuoteAgeMs: args.max_quote_age_ms,
             rules: args.rules as Partial<TradePlanRules> | undefined,
             account,
             confirm: args.confirm_chart_switch,
@@ -11868,13 +11870,13 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "present, and how many other shapes (the user's own lines, indicator drawings) exist or have " +
         "been recorded for other charts. Read-only.",
       annotations: { readOnlyHint: true },
-      inputSchema: {
+      inputSchema: z.object({
         symbol: SYMBOL_SCHEMA.optional()
           .describe("Symbol the drawing was made for. Default: the chart's current symbol"),
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
           .describe("Analysis timeframe the drawing was made for. Default: 15, the same analysis timeframe the drawing tools use"),
         chart_index: z.number().int().nonnegative().optional(),
-      },
+      }).strict(),
     },
     async ({ symbol, timeframe, chart_index }) =>
       chartOperations.run(async () => {
@@ -11903,14 +11905,14 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "its own registry are removed, so the user's drawings and indicator output stay untouched. " +
         "Without confirm=true it reports how many shapes it would remove.",
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-      inputSchema: {
+      inputSchema: z.object({
         symbol: SYMBOL_SCHEMA.optional()
           .describe("Symbol the drawing was made for. Default: the chart's current symbol"),
         timeframe: z.string().regex(/^[A-Za-z0-9]{1,8}$/).optional()
           .describe("Analysis timeframe the drawing was made for. Default: 15, the same analysis timeframe the drawing tools use"),
         chart_index: z.number().int().nonnegative().optional(),
         confirm: z.boolean().optional().describe("Must be true to remove anything. Default: false"),
-      },
+      }).strict(),
     },
     async ({ symbol, timeframe, chart_index, confirm }) =>
       chartOperations.run(async () => {

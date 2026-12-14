@@ -3233,6 +3233,7 @@ test("createChartShapes waits for settled shapes and retries without rejected ov
       attempts += 1;
       if (options.overrides) throw new Error("unsupported override");
       pending = chartShape("created-1", options.shape, points, options.text);
+      return pending.id;
     },
   };
   const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([{
@@ -3259,12 +3260,13 @@ test("createChartShapes ignores a foreign shape whose type, text, prices or poin
     },
     getShapeById(id) { return live.get(id); },
     createMultipointShape(points, options) {
-      // The foreign shapes come first, so a check that is missing would pick one of them.
+      // Only the returned id can be eligible, regardless of insertion order.
       live.set("foreign-count", chartShape("foreign-count", options.shape, [...points, ...points], options.text));
       live.set("foreign-type", chartShape("foreign-type", "trend_line", points, options.text));
       live.set("foreign-text", chartShape("foreign-text", options.shape, points, "USER LINE"));
       live.set("foreign-points", chartShape("foreign-points", options.shape, [{ time: 100, price: 1.26 }], options.text));
       live.set("ours", chartShape("ours", options.shape, points, options.text));
+      return "ours";
     },
   };
   const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([{
@@ -3291,6 +3293,7 @@ test("createChartShapes names the request each shape matched and counts a shape 
       // The chart stores the first request at another price and the second as sent.
       const stored = next === 1 ? points.map((point) => ({ ...point, price: point.price + 0.00001 })) : points;
       live.set("shape-" + next, chartShape("shape-" + next, options.shape, stored, options.text));
+      return "shape-" + next;
     },
   };
   const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([
@@ -3304,7 +3307,7 @@ test("createChartShapes names the request each shape matched and counts a shape 
   assert.equal(result.after_count, 2);
 });
 
-test("createChartShapes matches a shape whose time the chart moved, and prefers one with the requested time", async () => {
+test("createChartShapes matches a shape whose time the chart moved, and checks the returned id", async () => {
   // Seen live on a weekly chart: a bar-open time comes back as the trading day of the bar before.
   const requested = { time: 1_796_594_400, price: 0.60878 };
   const spec = { shape: "horizontal_line", points: [requested], text: "ENTRY LIMIT 0.60878" };
@@ -3317,6 +3320,7 @@ test("createChartShapes matches a shape whose time the chart moved, and prefers 
       getShapeById(id) { return live.get(id); },
       createMultipointShape(points, options) {
         for (const [id, time] of storedShapes) live.set(id, chartShape(id, options.shape, [{ ...points[0], time }], options.text));
+        return storedShapes.at(-1)[0];
       },
     };
   };
@@ -3413,5 +3417,45 @@ test("setActiveChart refuses a chart outside the layout, a build without selecti
     /this TradingView build cannot select a chart/);
   for (const bad of [-1, 1.5, Number.NaN, "0", undefined]) {
     assert.throws(() => new TradingView(inPageApiCdp(stuck)).setActiveChart(bad), /chartIndex must be a non-negative integer/);
+  }
+});
+
+test("createChartShapes never claims an identical concurrent drawing on failure or without a unique returned id", async () => {
+  const spec = { shape: "horizontal_line", points: [{ time: 100, price: 1.25 }], text: "ENTRY", overrides: {} };
+  for (const mode of ["error", "missing", "different", "duplicate", "success"]) {
+    const live = new Map();
+    const chart = {
+      getAllShapes: () => [...live.values()],
+      getShapeById: id => live.get(id),
+      async createMultipointShape(points, options) {
+        live.set("foreign", chartShape("foreign", options.shape, points, options.text));
+        if (mode === "error") throw new Error("create failed");
+        if (mode === "missing") return;
+        if (mode === "different") return "not-on-chart";
+        live.set("own", chartShape("own", options.shape, points, options.text));
+        return "own";
+      },
+    };
+    const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes(mode === "duplicate" ? [spec, spec] : [spec]);
+    assert.deepEqual(Array.from(result.added, x => x.id), mode === "success" ? ["own"] : [], mode);
+    assert.equal(result.unmatched_new, live.size - result.added.length);
+    assert.equal(result.errors.length, mode === "error" ? 1 : 0);
+  }
+});
+
+test("createChartShapes requires a fresh id and matching type, text, point count and prices", async () => {
+  const spec = { shape: "horizontal_line", points: [{ time: 5, price: 100 }], text: "ENTRY" };
+  for (const mode of ["existing", "type", "text", "count", "price"]) {
+    const row = chartShape("id", mode === "type" ? "trend_line" : spec.shape,
+      mode === "count" ? [] : mode === "price" ? [{ time: 5, price: 101 }] : spec.points,
+      mode === "text" ? "OTHER" : spec.text);
+    let exists = mode === "existing";
+    const chart = {
+      getAllShapes: () => exists ? [row] : [],
+      getShapeById: () => row,
+      createMultipointShape() { exists = true; return "id"; },
+    };
+    const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([spec]);
+    assert.equal(result.added.length, 0, mode);
   }
 });

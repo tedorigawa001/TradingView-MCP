@@ -91,6 +91,16 @@ function annotationsFor(options: ApplyAnnotationsOptions, maxSpecs: number): Ann
   });
 }
 
+function verifiedLiveIds(entry: ChartAnnotationEntry | null, live: Set<string>): string[] {
+  if (entry === null) return [];
+  const ids = entry.shape_ids.filter((id) => live.has(id));
+  if (ids.length && (entry.ownership !== "returned_id_verified" ||
+      entry.chart_key !== chartAnnotationKey(entry.symbol, entry.timeframe, entry.chart_index))) {
+    throw new Error("unverified ownership of existing shapes; review the overlay manually before clearing or replacing it");
+  }
+  return ids;
+}
+
 /**
  * Draw the plan's entry, stop and targets as its own overlay, replacing only what this tool drew
  * before on the same chart.
@@ -111,7 +121,7 @@ export async function applyPlanAnnotations(
   const previous = findChartAnnotationEntry(registry, chartKey);
   const live = new Set((await tv.listChartShapes(options.chartIndex)).map((shape) => shape.id));
   // The previous overlay is removed before drawing, so only the user's own drawings hold space.
-  const reclaimable = (previous?.shape_ids ?? []).filter((id) => live.has(id)).length;
+  const reclaimable = verifiedLiveIds(previous, live).length;
   const fullAnnotations = annotationsFor(options, 40);
   const available = chartLimit === null ? fullAnnotations.specs.length : Math.max(0, chartLimit - (live.size - reclaimable));
   const annotations = chartLimit === null ? fullAnnotations : annotationsFor(options, available);
@@ -220,16 +230,32 @@ export async function applyPlanAnnotations(
     overrides: spec.overrides,
   }));
   const created: Array<{ id: string; name: string }> = [];
-  const errors: string[] = [];
   const missingFor: string[] = [];
   let rollbackNote = "the partial write was removed";
+  const rollback = async (error: unknown): Promise<never> => {
+    const message = error instanceof Error ? error.message : String(error);
+    const ids = created.map((shape) => shape.id);
+    if (ids.length === 0) throw error;
+    try {
+      const result = await tv.removeChartShapes(ids, options.chartIndex);
+      const remaining = new Set((await tv.listChartShapes(options.chartIndex)).map((shape) => shape.id));
+      const unconfirmed = ids.filter((id) => !result.removed.includes(id) || remaining.has(id));
+      if (unconfirmed.length || result.failed.length) {
+        const reasons = result.failed.map((failure) => failure.error).join("; ");
+        throw new Error(reasons || "removal not confirmed by response and readback");
+      }
+    } catch (failure) {
+      const detail = failure instanceof Error ? failure.message : String(failure);
+      throw new Error(`${message}; rollback unconfirmed for ${ids.join(", ")}: ${detail}`);
+    }
+    throw new Error(`${message}; ${rollbackNote}`);
+  };
   try {
     for (let index = 0; index < requested.length; index += 20) {
       const batch = requested.slice(index, index + 20);
       const result = await tv.createChartShapes(batch, options.chartIndex);
-      if (result.errors.length > 0) errors.push(...result.errors);
       created.push(...result.added.map((shape) => ({ id: shape.id, name: shape.name })));
-      if (result.added.length !== batch.length) {
+      if (result.errors.length > 0 || result.added.length !== batch.length) {
         if (result.errors.length > 0) {
           throw new Error(
             `chart accepted ${result.added.length} of ${batch.length} shapes in one batch: ${result.errors.join("; ")}`,
@@ -237,12 +263,12 @@ export async function applyPlanAnnotations(
         }
         const unmatched = result.unmatched_new ?? 0;
         if (unmatched > 0) {
-          // New shapes exist that equal no request in type, text and prices. They may be this
+          // Some new shapes lack verified ownership. They may be this
           // call's own shapes as the chart stored them, or the user's. Either way they are not
           // owned, so this is a failed write and not a full chart.
           rollbackNote = "the shapes that were verified were removed";
           throw new Error(
-            `${unmatched} new shape(s) on the chart match no requested shape in type, text and prices; ` +
+            `${unmatched} new shape(s) on the chart have no verified request id and content match; ` +
               `they are not recorded and stay on the chart`,
           );
         }
@@ -262,15 +288,8 @@ export async function applyPlanAnnotations(
       }
     }
   } catch (error) {
-    // Undo the partial write by ids observed on the chart, then leave the registry as it was.
-    if (created.length > 0) {
-      await tv.removeChartShapes(created.map((shape) => shape.id), options.chartIndex).catch(() => undefined);
-    }
-    throw error instanceof Error
-      ? new Error(`${error.message}; ${rollbackNote}`)
-      : error;
+    return rollback(error);
   }
-  if (errors.length > 0) base.skipped.push(...errors.map((message) => `shape_error:${message}`));
   capacity.drawn = created.length;
   if (missingFor.length > 0) {
     base.skipped.push(`capacity_reached:${created.length}_of_${annotations.specs.length}`, ...missingFor);
@@ -284,11 +303,16 @@ export async function applyPlanAnnotations(
     chart_index: options.chartIndex,
     analysis_id: annotations.analysis_id,
     signature: annotations.signature,
+    ownership: "returned_id_verified",
     shape_ids: created.map((shape) => shape.id),
     created_at: now,
     updated_at: now,
   };
-  await writeChartAnnotationRegistry(upsertChartAnnotationEntry(registry, entry), registryPath);
+  try {
+    await writeChartAnnotationRegistry(upsertChartAnnotationEntry(registry, entry), registryPath);
+  } catch (error) {
+    return rollback(error);
+  }
 
   return {
     ...base,
@@ -356,6 +380,7 @@ export async function readPlanAnnotations(
       signature: entry.signature,
       created_at: entry.created_at,
       updated_at: entry.updated_at,
+      ownership_verified: entry.ownership === "returned_id_verified",
       recorded_shapes: entry.shape_ids.length,
       present_shapes: entry.shape_ids.filter((id) => live.has(id)).length,
       missing_shape_ids: entry.shape_ids.filter((id) => !live.has(id)),
@@ -373,10 +398,11 @@ export async function clearPlanAnnotations(
   const registryPath = options.registryPath ?? resolveChartAnnotationRegistryPath();
   const publicRegistryPath = basename(registryPath);
   const registry = await readChartAnnotationRegistry(registryPath);
-  const resolved = resolveEntry(registry, options.symbol, options.timeframe, options.chartIndex);
-  const { entry, chartKey } = resolved;
+  // Cross-timeframe discovery is read-only. Never infer a deletion target.
+  const chartKey = chartAnnotationKey(options.symbol, options.timeframe, options.chartIndex);
+  const entry = findChartAnnotationEntry(registry, chartKey);
   const live = new Set((await tv.listChartShapes(options.chartIndex)).map((shape) => shape.id));
-  const removable = (entry?.shape_ids ?? []).filter((id) => live.has(id));
+  const removable = verifiedLiveIds(entry, live);
 
   if (!options.confirm) {
     return {

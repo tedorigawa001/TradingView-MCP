@@ -12785,6 +12785,25 @@ test("get_trade_plan and draw_trade_plan_on_chart take the same bounded rules an
   assert.deepEqual(drawing.plan.rules.overridden, ["chase_atr"]);
   assert.equal(drawing.drawing.preview, true);
 
+  for (const name of ["get_market_structure", "get_trade_plan", "draw_trade_plan_on_chart", "get_chart_annotations", "clear_chart_annotations"]) {
+    for (const extra of [{ thresholds: { stop_buffer_atr: 0.5 } }, { min_reward_riks: 2 }]) {
+      const refused = await client.callTool({ name, arguments: { symbol: base.symbol, timeframe: "15", ...extra } });
+      assert.equal(refused.isError, true, name);
+      assert.match(refused.content[0].text, /unrecognized|unexpected/i);
+    }
+  }
+  const identical = { ...base, count: 100, max_quote_age_ms: 3000, rules: { min_stop_atr: 2 } };
+  const results = [];
+  for (const name of ["get_trade_plan", "draw_trade_plan_on_chart"]) {
+    const response = await client.callTool({ name, arguments: identical });
+    assert.notEqual(response.isError, true, response.content[0].text);
+    const result = JSON.parse(response.content[0].text).plan;
+    assert.equal(result.settings.count, 100);
+    assert.equal(result.settings.max_quote_age_ms, 3000);
+    assert.match(result.settings_sha256, /^sha256:[a-f0-9]{64}$/);
+    results.push(result.settings_sha256);
+  }
+  assert.equal(results[0], results[1]);
   const before = reads;
   for (const name of ["get_trade_plan", "draw_trade_plan_on_chart"]) {
     for (const rules of [{ stop_bufer_atr: 0.5 }, { stop_buffer_atr: 5.1 }, { fresh_break_bars: 2.5 }, { min_stop_atr: "2" }]) {

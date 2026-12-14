@@ -7,10 +7,8 @@ import { readRegularFile } from "./fsDurability.js";
 /**
  * Ownership ledger for shapes this server drew on a chart.
  *
- * The registry is the only thing that can make a shape removable: cleanup intersects these ids
- * with what the chart actually holds, so a drawing the user made can never be deleted even if it
- * carries similar text. Shape ids can be reassigned right after creation, which is why callers
- * record the ids observed on the chart after the write, never the id the create call returned.
+ * Cleanup intersects recorded ids with the live chart. A create response alone is insufficient:
+ * only record a new id after the chart confirms that same id and the requested shape details.
  */
 export type ChartAnnotationEntry = {
   chart_key: string;
@@ -20,6 +18,8 @@ export type ChartAnnotationEntry = {
   analysis_id: string;
   signature: string;
   shape_ids: string[];
+  /** Absent on older entries inferred from shape content alone. */
+  ownership?: "returned_id_verified";
   created_at: string;
   updated_at: string;
 };

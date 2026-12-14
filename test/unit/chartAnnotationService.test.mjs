@@ -243,7 +243,7 @@ test("a new shape that matches no request fails the write instead of being repor
       () => applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath }),
       (error) => {
         assert.equal(error.message,
-          "1 new shape(s) on the chart match no requested shape in type, text and prices; " +
+          "1 new shape(s) on the chart have no verified request id and content match; " +
           "they are not recorded and stay on the chart; the shapes that were verified were removed");
         return true;
       },
@@ -301,5 +301,29 @@ test("a foreign shape that appears during a complete write is neither recorded n
     assert.deepEqual([...tv.live.keys()].sort(), ["user-1", "user-2"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("partial creation reports the original and unconfirmed rollback without claiming success", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "tv-rollback-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  for (const failure of ["throw", "refused", "still live"]) {
+    const tv = fakeChart(["user"]);
+    tv.setCreateFailureCount(1);
+    tv.removeChartShapes = async (ids) => {
+      assert.deepEqual(ids, ["created-1"]);
+      if (failure === "throw") throw new Error("removal unavailable");
+      if (failure === "refused") return { removed: [], failed: [{ id: ids[0], error: "refused" }] };
+      return { removed: ids, failed: [] };
+    };
+    const registryPath = join(directory, "registry.json");
+    await assert.rejects(() => applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath }), error => {
+      assert.match(error.message, /simulated partial create.*rollback.*created-1/);
+      assert.doesNotMatch(error.message, /was removed/);
+      if (failure === "throw") assert.match(error.message, /removal unavailable/);
+      return true;
+    });
+    assert.equal(tv.live.has("user"), true);
+    assert.deepEqual((await readChartAnnotationRegistry(registryPath)).entries, []);
   }
 });

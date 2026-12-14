@@ -1,3 +1,4 @@
+import { canonicalDefinitionHash } from "../canonicalDefinition.js";
 import { createHash } from "node:crypto";
 import type { OhlcvBar } from "../tradingview.js";
 import { analyzeMarketStructure } from "./index.js";
@@ -30,6 +31,8 @@ export type TradePlanInput = {
   symbol: string;
   timeframe: string;
   bars: OhlcvBar[];
+  /** Requested history length, before excluding open or unavailable bars. */
+  count?: number;
   higherTimeframes?: HigherTimeframeState[];
   quote?: PlanQuote | null;
   pipSize?: number | null;
@@ -74,9 +77,36 @@ export type PlanTarget = {
   allocation_percent: number;
 };
 
+// Fingerprint the effective calculation inputs separately from the bar/quote snapshot and drawing id.
+function planSettings(input: TradePlanInput, rules: TradePlanRules) {
+  const account = input.account;
+  return {
+    symbol: input.symbol,
+    timeframe: input.timeframe,
+    count: input.count ?? input.bars.length,
+    higher_timeframes: (input.higherTimeframes ?? []).map(({ timeframe, weight }) => ({ timeframe, weight })),
+    pip_size: input.pipSize ?? null,
+    risk_percent: input.riskPercent ?? DEFAULT_RISK_PERCENT,
+    min_reward_risk: input.minRewardRisk ?? DEFAULT_MIN_RR,
+    allow_counter_bias: input.allowCounterBias ?? false,
+    max_quote_age_ms: input.maxQuoteAgeMs ?? 60_000,
+    round_trip_fee_price: input.roundTripFeePrice ?? 0,
+    account: account == null ? null : {
+      equity: account.equity,
+      currency: account.currency.toUpperCase(),
+      quantity_step: account.quantity_step,
+      minimum_quantity: account.minimum_quantity,
+      quote_currency: (account.quote_currency ?? getInstrumentMetadata(input.symbol).quote_currency)?.toUpperCase() ?? null,
+    },
+    rules,
+  };
+}
+
 export type TradePlanResult = {
   schema_version: "1.0";
   plan_id: string;
+  settings: ReturnType<typeof planSettings>;
+  settings_sha256: string;
   status: "plan" | "conditional" | "no_plan";
   reason: string | null;
   reason_detail: string | null;
@@ -315,14 +345,13 @@ function confidenceOf(input: {
  * caller supplies account equity, and nothing here can place an order.
  */
 export function buildTradePlan(input: TradePlanInput): TradePlanResult {
-  const riskPercent = input.riskPercent ?? DEFAULT_RISK_PERCENT;
-  const minRr = input.minRewardRisk ?? DEFAULT_MIN_RR;
   const { applied: rules, overridden } = resolveTradePlanRules(input.rules);
   // Only the overridden rules enter the plan id, so default plans keep their ids when a rule is added.
   const ruleIdentity = overridden.length === 0
     ? {}
     : { rules: Object.fromEntries(overridden.map((name) => [name, rules[name as keyof TradePlanRules]])) };
-  const roundTripFee = input.roundTripFeePrice ?? 0;
+  const settings = planSettings(input, rules);
+  const { risk_percent: riskPercent, min_reward_risk: minRr, round_trip_fee_price: roundTripFee } = settings;
   if (!Number.isFinite(riskPercent) || riskPercent <= 0 || riskPercent > 10) {
     throw new Error("risk_percent must be in (0, 10]");
   }
@@ -346,7 +375,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   const atr = analysis.atr;
   const quote = input.quote ?? null;
   const spread = quote?.spread_price ?? null;
-  const maxQuoteAge = input.maxQuoteAgeMs ?? 60_000;
+  const maxQuoteAge = settings.max_quote_age_ms;
   const quoteStale = quote?.age_ms == null ? null : quote.age_ms > maxQuoteAge;
   const bias = biasOf(input.higherTimeframes ?? []);
   const warnings: string[] = [];
@@ -358,6 +387,8 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       order_execution: "not_supported" as const,
       automated_trading_decision: "not_permitted" as const,
     },
+    settings,
+    settings_sha256: canonicalDefinitionHash(settings),
     rules: { applied: rules, overridden },
     snapshot: {
       symbol: input.symbol,
@@ -611,7 +642,9 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
 
   const toTarget = (label: "tp1" | "tp2", target: { price: number; basis: string; level: KeyLevel | null }, allocation: number): PlanTarget => {
     const reward = direction === "long" ? target.price - primary.price : primary.price - target.price;
-    const grossR = reward / riskDistance;
+    // TP1's fallback was specified in R. Inverting its floating-point price can
+    // move an exact match below the floor, or a genuinely lower value onto it.
+    const grossR = label === "tp1" && target.level === null ? rules.fallback_target_r : reward / riskDistance;
     let costAdjusted: number | null = null;
     let profitable: boolean | null = null;
     if (quote !== null) {
@@ -631,7 +664,9 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
           target_slippage_price: quote.spread_price * rules.target_slippage_spreads,
           round_trip_fee_price: roundTripFee,
         });
-        costAdjusted = Number(modelled.net.reward_to_risk.toFixed(3));
+        const { stop_round_trip_price, target_round_trip_price } = modelled.costs;
+        costAdjusted = stop_round_trip_price === 0 && target_round_trip_price === 0
+          ? grossR : modelled.net.reward_to_risk;
         profitable = modelled.net.target_profitable_after_costs;
       } catch {
         costAdjusted = null;
@@ -644,23 +679,29 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
       level_id: target.level?.id ?? null,
       level_score: target.level?.score ?? null,
       distance_pips: pips(Math.abs(target.price - primary.price), input.pipSize),
-      r_multiple: Number(grossR.toFixed(3)),
+      r_multiple: grossR,
       cost_adjusted_r: costAdjusted,
       profitability_after_costs: profitable,
       allocation_percent: allocation,
     };
   };
 
-  const targets = [toTarget("tp1", tp1, 50), toTarget("tp2", tp2, 50)];
-  const firstRr = targets[0].cost_adjusted_r ?? targets[0].r_multiple ?? 0;
+  const rawTargets = [toTarget("tp1", tp1, 50), toTarget("tp2", tp2, 50)];
+  const firstRr = rawTargets[0].cost_adjusted_r ?? rawTargets[0].r_multiple ?? 0;
   if (firstRr < minRr) {
     return noPlan(
       "first_target_below_min_reward_risk",
-      `tp1 ${targets[0].price} is ${firstRr.toFixed(2)}R after costs, below the ${minRr}R floor`,
+      `tp1 ${rawTargets[0].price} is ${firstRr}R${rawTargets[0].cost_adjusted_r === null ? " gross" : " after costs"}, below the ${minRr}R floor`,
       direction,
     );
   }
 
+  // Only round for the response, after evaluating the floor.
+  const targets = rawTargets.map((target) => ({
+    ...target,
+    r_multiple: target.r_multiple === null ? null : Number(target.r_multiple.toFixed(3)),
+    cost_adjusted_r: target.cost_adjusted_r === null ? null : Number(target.cost_adjusted_r.toFixed(3)),
+  }));
   const stopAtr = riskDistance / atr;
   const confidence = confidenceOf({
     state: analysis.swings.state,
@@ -694,7 +735,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
     try {
       // The instrument's quote currency is known for the configured registry; falling back to it
       // stops a USD-quoted pair from reporting that no conversion exists when the account is USD.
-      const quoteCurrency = input.account.quote_currency ?? getInstrumentMetadata(input.symbol).quote_currency ?? null;
+      const quoteCurrency = settings.account?.quote_currency ?? null;
       const conversion = quoteCurrency === null || quoteCurrency === undefined
         ? null
         : quoteCurrency.toUpperCase() === input.account.currency.toUpperCase() ? 1 : null;

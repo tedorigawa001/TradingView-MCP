@@ -112,10 +112,35 @@ test("a failure of the operation itself is reported first, and the selection is 
   assert.deepEqual(state.calls, ["resolution:0:15", "resolution:0:1W", "select:1"]);
   assert.deepEqual([state.resolution, state.active], ["1W", 1]);
 
-  // Both fail: the operation's error is the one reported.
+  // Both failures must be visible.
   const both = layout({ active: 1, selectable: false });
   await assert.rejects(
     () => withChartOnAnalysisTimeframe(both.tv, { symbol: SYMBOL, timeframe: "15", chartIndex: 0, confirm: true }, async () => { throw new Error("the chart refused the shapes"); }),
-    /^Error: the chart refused the shapes$/,
+    /^Error: the chart refused the shapes.*selection was not restored.*chart 1 is not selected$/,
   );
+});
+
+test("temporary changes require a known active pane before any read switch or drawing", async () => {
+  const options = { symbol: SYMBOL, timeframe: "15", higherTimeframes: [], chartIndex: 0, confirm: true };
+  for (const active of [null, -1, 8]) {
+    const { tv, state } = layout({ active });
+    await assert.rejects(() => buildTradePlanForChart(tv, options), /active chart/);
+    await assert.rejects(() => withChartOnAnalysisTimeframe(tv, options, async () => "drawn"), /active chart/);
+    assert.deepEqual(state.calls, []);
+  }
+  const { tv } = layout({ active: 1, selectable: false });
+  tv.getOhlcv = async () => { throw new Error("bars unavailable"); };
+  await assert.rejects(() => buildTradePlanForChart(tv, options), /bars unavailable.*selection was not restored/);
+});
+
+test("simultaneous operation and resolution restoration failures retain both causes", async () => {
+  const { tv } = layout();
+  const change = tv.setResolution;
+  tv.setResolution = async (resolution, index) => {
+    if (resolution === "1W") throw new Error("restore refused");
+    return change(resolution, index);
+  };
+  await assert.rejects(() => withChartOnAnalysisTimeframe(tv,
+    { symbol: SYMBOL, timeframe: "15", chartIndex: 0, confirm: true },
+    async () => { throw new Error("drawing failed"); }), /drawing failed.*not restored.*restore refused/);
 });

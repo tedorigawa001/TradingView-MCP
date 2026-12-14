@@ -1,3 +1,4 @@
+import { canonicalDefinitionHash } from "../../build/canonicalDefinition.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -327,4 +328,54 @@ test("the chart service passes rules to the plan and refuses a bad rule before i
     /^Error: rule min_stop_atr must be a number in \[0, 10\]$/,
   );
   assert.deepEqual(bad.calls, []);
+});
+
+test("the minimum reward risk gate precedes display rounding with and without costs", () => {
+  for (const q of [null, quote(132, 132.00001)]) {
+    const trial = fallback_target_r => buildTradePlan(input({ quote: q, minRewardRisk: 1.35, rules: { fallback_target_r } }));
+    assert.equal(trial(1.3496).reason, "first_target_below_min_reward_risk");
+    assert.equal(trial(1.3504).status, "plan");
+  }
+});
+
+test("minimum reward risk gate accepts the exact fallback floor without hiding costs or a lower multiple", () => {
+  for (const floor of [1.35, 1.5]) {
+    const trial = (q, multiple = floor, fee = 0) => buildTradePlan(input({
+      quote: q, minRewardRisk: floor, roundTripFeePrice: fee,
+      rules: { stop_buffer_atr: 0.15, fallback_target_r: multiple },
+    }));
+    for (const q of [null, quote(132, 132)]) {
+      assert.equal(trial(q).status, "plan");
+      assert.equal(trial(q, floor - Number.EPSILON).reason, "first_target_below_min_reward_risk");
+    }
+    assert.equal(trial(quote(132, 132), floor, 0.00001).reason, "first_target_below_min_reward_risk");
+    assert.equal(trial(quote(132, 132.00001)).reason, "first_target_below_min_reward_risk");
+  }
+});
+
+test("settings digest covers all 64 combinations including refusals and ignores changes in market data", () => {
+  const hashes = new Set();
+  const statuses = new Set();
+  for (const stop_buffer_atr of [0.15, 0.25, 0.35, 0.5]) {
+    for (const target_min_level_score of [25, 35, 45, 55]) {
+      for (const minRewardRisk of [1, 1.35, 1.5, 2]) {
+        const result = buildTradePlan(input({ minRewardRisk, rules: { stop_buffer_atr, target_min_level_score } }));
+        assert.deepEqual(result.settings.rules, result.rules.applied);
+        assert.equal(result.settings.min_reward_risk, minRewardRisk);
+        assert.equal(result.settings_sha256, canonicalDefinitionHash(result.settings));
+        hashes.add(result.settings_sha256);
+        statuses.add(result.status);
+      }
+    }
+  }
+  assert.equal(hashes.size, 64);
+  assert.ok(statuses.has("plan") && statuses.has("no_plan"));
+  const digest = changes => buildTradePlan(input(changes)).settings_sha256;
+  assert.equal(digest({}), digest({ rules: { ...DEFAULT_TRADE_PLAN_RULES }, quote: null, minRewardRisk: 1 }));
+  const account = { equity: 50000, currency: "USD", minimum_quantity: 1, quantity_step: 1 };
+  for (const change of [{ riskPercent: 3 }, { allowCounterBias: true }, { maxQuoteAgeMs: 123 }, { roundTripFeePrice: 0.1 },
+    { account }, { pipSize: 0.01 }, { count: 99 }, { higherTimeframes: [] }]) {
+    assert.notEqual(digest(change), digest({}), JSON.stringify(change));
+  }
+  assert.equal(digest({ account }), digest({ account: { ...account, quote_currency: "USD" } }));
 });

@@ -2615,8 +2615,7 @@ export class TradingView {
   /**
    * Ids and names of every shape on one chart, including shapes that indicators draw.
    *
-   * This is deliberately the only input to ownership checks: ids observed here after a write are
-   * the ones recorded, because the id `createMultipointShape` returns can be reassigned.
+   * Check recorded ids against the live chart before attempting a removal.
    */
   listChartShapes(chartIndex?: number): Promise<Array<{ id: string; name: string }>> {
     assertChartIndex(chartIndex);
@@ -2632,13 +2631,9 @@ export class TradingView {
   }
 
   /**
-   * Create line shapes and report the ids that actually appeared, computed by diffing the chart
-   * before and after inside the same page evaluation. An unknown override is retried without
-   * overrides rather than silently skipping the shape.
-   *
-   * A new id is reported in `added` only when its type, text and prices equal one request, with
-   * that request's position as `spec_index`. Every other new id is only counted in
-   * `unmatched_new`: it may be the user's drawing, or a requested shape the chart stored differently.
+   * Accept only a new id returned by one successful request and verified by model readback.
+   * A same-looking concurrent drawing cannot establish ownership. Reassigned or missing ids
+   * are left unowned. Retry an unsupported override without overrides.
    * A point's time is not compared: the chart keeps it in its own form (the trading day at 00:00
    * UTC on daily and weekly charts) and can move it to another bar.
    */
@@ -2676,10 +2671,12 @@ export class TradingView {
         const before = new Set(chart.getAllShapes().map((shape) => shape.id));
         const errors = [];
         let overridesDropped = 0;
-        for (const spec of specs) {
+        const issued = new Map();
+        for (const [specIndex, spec] of specs.entries()) {
+          let id;
           const options = { shape: spec.shape, text: spec.text };
           try {
-            chart.createMultipointShape(spec.points, spec.overrides ? { ...options, overrides: spec.overrides } : options);
+            id = await chart.createMultipointShape(spec.points, spec.overrides ? { ...options, overrides: spec.overrides } : options);
           } catch (error) {
             if (!spec.overrides) {
               errors.push(String((error && error.message) || error));
@@ -2687,26 +2684,30 @@ export class TradingView {
             }
             overridesDropped++;
             try {
-              chart.createMultipointShape(spec.points, options);
+              id = await chart.createMultipointShape(spec.points, options);
             } catch (retryError) {
               errors.push(String((retryError && retryError.message) || retryError));
             }
+          }
+          if (typeof id === "string" && id.length && !before.has(id)) {
+            issued.set(id, issued.has(id) ? null : specIndex);
           }
         }
         const expected = specs.length - errors.length;
         const matchingShapes = (shapes) => {
           const candidates = shapes.filter((shape) => !before.has(shape.id));
           const matched = [];
-          for (const [specIndex, spec] of specs.entries()) {
-            const fits = (shape, withTimes) => {
+          for (const [id, specIndex] of issued) {
+            if (specIndex === null) continue;
+            const spec = specs[specIndex];
+            const fits = (shape) => {
               if (shape.name !== spec.shape) return false;
               const details = typeof chart.getShapeById === "function" ? chart.getShapeById(shape.id) : shape;
               if (!details) return false;
               const points = typeof details.getPoints === "function" ? details.getPoints() : details.points;
               if (!Array.isArray(points) || points.length !== spec.points.length ||
                   !points.every((point, pointIndex) =>
-                    point.price === spec.points[pointIndex].price &&
-                    (!withTimes || point.time === spec.points[pointIndex].time))) return false;
+                    point.price === spec.points[pointIndex].price)) return false;
               let text = details.text;
               if (text === undefined && typeof details.getProperties === "function") {
                 const properties = details.getProperties();
@@ -2717,15 +2718,12 @@ export class TradingView {
               }
               return text === spec.text;
             };
-            // Among new shapes equal in type, text and prices, one with the requested times wins.
-            let index = candidates.findIndex((shape) => fits(shape, true));
-            if (index < 0) index = candidates.findIndex((shape) => fits(shape, false));
-            if (index >= 0) {
-              const shape = candidates.splice(index, 1)[0];
-              matched.push({ id: shape.id, name: shape.name, spec_index: specIndex });
+            const rows = candidates.filter((shape) => shape.id === id);
+            if (rows.length === 1 && fits(rows[0])) {
+              matched.push({ id, name: rows[0].name, spec_index: specIndex });
             }
           }
-          return { matched, unmatched: candidates.length };
+          return { matched, unmatched: candidates.length - matched.length };
         };
         const deadline = Date.now() + 4000;
         let after = chart.getAllShapes();

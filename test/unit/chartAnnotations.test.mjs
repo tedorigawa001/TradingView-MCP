@@ -438,12 +438,13 @@ function fakeChart(shapeIds) {
   };
 }
 
-async function registryWith(chartKey) {
+async function registryWith(chartKey, verified = true) {
   const directory = await mkdtemp(join(tmpdir(), "tv-annotations-"));
   const path = join(directory, "registry.json");
   const now = new Date().toISOString();
   const registry = upsertChartAnnotationEntry({ schema_version: "1.0", entries: [] }, {
     chart_key: chartKey, symbol: "OANDA:EURUSD", timeframe: "15", chart_index: 0,
+    ownership: verified ? "returned_id_verified" : undefined,
     analysis_id: "plan-1", signature: "sig-1", shape_ids: ["a", "b"], created_at: now, updated_at: now,
   });
   await writeChartAnnotationRegistry(registry, path);
@@ -464,16 +465,20 @@ test("a drawing keyed on the analysis timeframe is still found from a chart on a
   }
 });
 
-test("clearing from a different chart timeframe removes only the recorded ids", async () => {
+test("clearing from a different chart timeframe never falls back to another overlay", async () => {
   const { path, directory } = await registryWith(chartAnnotationKey("OANDA:EURUSD", "15", 0));
   const tv = fakeChart(["a", "b", "u1"]);
   try {
     const preview = await clearPlanAnnotations(tv, { symbol: "OANDA:EURUSD", timeframe: "1", chartIndex: 0, confirm: false, registryPath: path });
-    assert.equal(preview.would_remove, 2);
+    assert.equal(preview.would_remove, 0);
     assert.equal(preview.removed.length, 0);
-    assert.equal(preview.unowned_shapes_left_alone, 1);
+    assert.equal(preview.unowned_shapes_left_alone, 3);
 
-    const cleared = await clearPlanAnnotations(tv, { symbol: "OANDA:EURUSD", timeframe: "1", chartIndex: 0, confirm: true, registryPath: path });
+    const other = await clearPlanAnnotations(tv, { symbol: "OANDA:EURUSD", timeframe: "1", chartIndex: 0, confirm: true, registryPath: path });
+    assert.deepEqual(other.removed, []);
+    assert.equal(tv.live.size, 3);
+    assert.equal((await readChartAnnotationRegistry(path)).entries.length, 1);
+    const cleared = await clearPlanAnnotations(tv, { symbol: "OANDA:EURUSD", timeframe: "15", chartIndex: 0, confirm: true, registryPath: path });
     assert.deepEqual(cleared.removed.sort(), ["a", "b"]);
     assert.deepEqual([...tv.live], ["u1"], "the user's shape survives");
     assert.deepEqual((await readChartAnnotationRegistry(path)).entries, []);
@@ -719,4 +724,15 @@ test("an overlay shorter than the plan is redrawn instead of reported unchanged"
   );
   assert.equal(decision.action, "replace");
   assert.match(decision.reason, /short/);
+});
+
+test("legacy content-only ownership cannot authorize removal or replacement", async (t) => {
+  const { path, directory } = await registryWith(chartAnnotationKey(OPTIONS.symbol, OPTIONS.timeframe, 0), false);
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const tv = fakeChart(["a", "b"]);
+  const options = { ...OPTIONS, registryPath: path, confirm: true };
+  assert.equal((await readPlanAnnotations(tv, options)).entry.ownership_verified, false);
+  await assert.rejects(() => clearPlanAnnotations(tv, options), /unverified ownership/);
+  await assert.rejects(() => applyPlanAnnotations(tv, { ...options, plan: plan() }), /unverified ownership/);
+  assert.deepEqual([...tv.live], ["a", "b"]);
 });
