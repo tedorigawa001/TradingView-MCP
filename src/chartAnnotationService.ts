@@ -237,12 +237,12 @@ export async function applyPlanAnnotations(
         }
         const unmatched = result.unmatched_new ?? 0;
         if (unmatched > 0) {
-          // New shapes exist that equal no request in type, text and points. They may be this
+          // New shapes exist that equal no request in type, text and prices. They may be this
           // call's own shapes as the chart stored them, or the user's. Either way they are not
           // owned, so this is a failed write and not a full chart.
           rollbackNote = "the shapes that were verified were removed";
           throw new Error(
-            `${unmatched} new shape(s) on the chart match no requested shape in type, text and points; ` +
+            `${unmatched} new shape(s) on the chart match no requested shape in type, text and prices; ` +
               `they are not recorded and stay on the chart`,
           );
         }

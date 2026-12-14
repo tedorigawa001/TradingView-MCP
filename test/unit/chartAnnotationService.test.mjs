@@ -240,7 +240,7 @@ test("a new shape that matches no request fails the write instead of being repor
       () => applyPlanAnnotations(tv, { ...options, plan: plan(), confirm: true, registryPath }),
       (error) => {
         assert.equal(error.message,
-          "1 new shape(s) on the chart match no requested shape in type, text and points; " +
+          "1 new shape(s) on the chart match no requested shape in type, text and prices; " +
           "they are not recorded and stay on the chart; the shapes that were verified were removed");
         return true;
       },

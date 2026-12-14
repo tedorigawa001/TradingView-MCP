@@ -2604,9 +2604,11 @@ export class TradingView {
    * before and after inside the same page evaluation. An unknown override is retried without
    * overrides rather than silently skipping the shape.
    *
-   * A new id is reported in `added` only when its type, text and points equal one request, with
+   * A new id is reported in `added` only when its type, text and prices equal one request, with
    * that request's position as `spec_index`. Every other new id is only counted in
    * `unmatched_new`: it may be the user's drawing, or a requested shape the chart stored differently.
+   * A point's time is not compared: the chart keeps it in its own form (the trading day at 00:00
+   * UTC on daily and weekly charts) and can move it to another bar.
    */
   createChartShapes(
     specs: Array<{
@@ -2664,14 +2666,15 @@ export class TradingView {
           const candidates = shapes.filter((shape) => !before.has(shape.id));
           const matched = [];
           for (const [specIndex, spec] of specs.entries()) {
-            const index = candidates.findIndex((shape) => {
+            const fits = (shape, withTimes) => {
               if (shape.name !== spec.shape) return false;
               const details = typeof chart.getShapeById === "function" ? chart.getShapeById(shape.id) : shape;
               if (!details) return false;
               const points = typeof details.getPoints === "function" ? details.getPoints() : details.points;
               if (!Array.isArray(points) || points.length !== spec.points.length ||
                   !points.every((point, pointIndex) =>
-                    point.time === spec.points[pointIndex].time && point.price === spec.points[pointIndex].price)) return false;
+                    point.price === spec.points[pointIndex].price &&
+                    (!withTimes || point.time === spec.points[pointIndex].time))) return false;
               let text = details.text;
               if (text === undefined && typeof details.getProperties === "function") {
                 const properties = details.getProperties();
@@ -2681,7 +2684,10 @@ export class TradingView {
                 else if (typeof textProperty?.value === "function") text = textProperty.value();
               }
               return text === spec.text;
-            });
+            };
+            // Among new shapes equal in type, text and prices, one with the requested times wins.
+            let index = candidates.findIndex((shape) => fits(shape, true));
+            if (index < 0) index = candidates.findIndex((shape) => fits(shape, false));
             if (index >= 0) {
               const shape = candidates.splice(index, 1)[0];
               matched.push({ id: shape.id, name: shape.name, spec_index: specIndex });

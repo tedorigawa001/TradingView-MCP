@@ -216,16 +216,26 @@ export function buildPlanAnnotations(
     }
   }
 
-  const needsStructure = layerSet.has("swings") || layerSet.has("levels") || layerSet.has("breaks") || layerSet.has("trendlines");
-  if (needsStructure && analysis === null) {
-    for (const layer of ["swings", "levels", "breaks", "trendlines"] as const) {
+  const structureLayers = ["swings", "levels", "breaks", "trendlines"] as const;
+  const needsStructure = structureLayers.some((layer) => layerSet.has(layer));
+  // Structure shapes are anchored to bar times. On a daily or weekly chart the drawing API keeps
+  // a point's time as the trading day at 00:00 UTC and moves a bar-open time to the bar before
+  // it (seen live on 1W). Until that conversion is verified, these layers are intraday only.
+  const intraday = /^\d+$/.test(options.timeframe);
+  if (needsStructure && !intraday) {
+    for (const layer of structureLayers) {
+      if (layerSet.has(layer)) skipped.push(`bar_time_anchor_unverified_on_${options.timeframe}:${layer}`);
+    }
+  } else if (needsStructure && analysis === null) {
+    for (const layer of structureLayers) {
       if (layerSet.has(layer)) skipped.push(`structure_unavailable_for_layer:${layer}`);
     }
   }
+  const structure = intraday ? analysis : null;
 
-  if (analysis !== null && layerSet.has("swings")) {
+  if (structure !== null && layerSet.has("swings")) {
     const max = clampInt(options.maxSwings, 12, 1, 24);
-    const recent = analysis.swings.swings.slice(-max);
+    const recent = structure.swings.swings.slice(-max);
     const gap = (atr ?? (recent.at(-1)?.price ?? 0) * 0.001) * 0.4;
     for (const swing of recent) {
       const above = swing.kind === "high";
@@ -245,9 +255,9 @@ export function buildPlanAnnotations(
     }
   }
 
-  if (analysis !== null && layerSet.has("levels")) {
+  if (structure !== null && layerSet.has("levels")) {
     const max = clampInt(options.maxLevels, 4, 1, 8);
-    const ranked = [...analysis.levels.levels]
+    const ranked = [...structure.levels.levels]
       .sort((left, right) => right.score - left.score)
       .slice(0, max)
       .sort((left, right) => right.price - left.price);
@@ -268,9 +278,9 @@ export function buildPlanAnnotations(
     }
   }
 
-  if (analysis !== null && layerSet.has("breaks")) {
+  if (structure !== null && layerSet.has("breaks")) {
     const max = clampInt(options.maxBreaks, 4, 1, 8);
-    const events = analysis.breaks.events.slice(-max);
+    const events = structure.breaks.events.slice(-max);
     if (events.length === 0) skipped.push("no_confirmed_breaks");
     for (const event of events) {
       const up = event.direction === "bullish";
@@ -292,9 +302,9 @@ export function buildPlanAnnotations(
     }
   }
 
-  if (analysis !== null && layerSet.has("trendlines")) {
-    const highs = analysis.swings.swings.filter((swing) => swing.kind === "high").slice(-2);
-    const lows = analysis.swings.swings.filter((swing) => swing.kind === "low").slice(-2);
+  if (structure !== null && layerSet.has("trendlines")) {
+    const highs = structure.swings.swings.filter((swing) => swing.kind === "high").slice(-2);
+    const lows = structure.swings.swings.filter((swing) => swing.kind === "low").slice(-2);
     const addLine = (swings: typeof highs, key: string, color: string, text: string) => {
       if (swings.length !== 2) return false;
       specs.push({

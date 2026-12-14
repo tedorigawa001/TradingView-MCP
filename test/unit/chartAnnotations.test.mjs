@@ -189,6 +189,23 @@ test("trendlines join the last two confirmed swings on each side", () => {
   }
 });
 
+test("on a daily or weekly timeframe only the plan is drawn, and every skipped layer says why", () => {
+  for (const timeframe of ["1D", "1W"]) {
+    const annotations = buildPlanAnnotations(plan(), { ...STRUCTURE_OPTIONS, timeframe });
+    assert.deepEqual(annotations.specs.map((spec) => spec.key), ["plan:entry", "plan:stop", "plan:tp1", "plan:tp2"]);
+    assert.deepEqual(annotations.skipped, ["swings", "levels", "breaks", "trendlines"]
+      .map((layer) => `bar_time_anchor_unverified_on_${timeframe}:${layer}`));
+  }
+  const onlyLevels = buildPlanAnnotations(plan(), { ...STRUCTURE_OPTIONS, timeframe: "1W", layers: ["levels"] });
+  assert.deepEqual([onlyLevels.specs.length, onlyLevels.skipped], [0, ["bar_time_anchor_unverified_on_1W:levels"]]);
+  for (const timeframe of ["1", "15", "240"]) {
+    const annotations = buildPlanAnnotations(plan(), { ...STRUCTURE_OPTIONS, timeframe });
+    assert.ok(annotations.specs.some((spec) => spec.key.startsWith("swing:")), timeframe);
+    assert.ok(annotations.specs.some((spec) => spec.key.startsWith("trendline:")), timeframe);
+    assert.equal(annotations.skipped.some((item) => item.startsWith("bar_time_anchor_unverified")), false);
+  }
+});
+
 test("a structure layer without an analysis is skipped with a reason, not faked", () => {
   const annotations = buildPlanAnnotations(plan(), { ...OPTIONS, layers: ["plan", "swings", "levels"] });
   assert.equal(annotations.specs.length, 4);

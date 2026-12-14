@@ -3250,7 +3250,7 @@ test("createChartShapes waits for settled shapes and retries without rejected ov
   assert.deepEqual(JSON.parse(JSON.stringify(result.errors)), []);
 });
 
-test("createChartShapes ignores a foreign shape whose type, text, or points do not match", async () => {
+test("createChartShapes ignores a foreign shape whose type, text, prices or point count do not match", async () => {
   const live = new Map();
   const intendedPoints = [{ time: 100, price: 1.25 }];
   const chart = {
@@ -3259,10 +3259,12 @@ test("createChartShapes ignores a foreign shape whose type, text, or points do n
     },
     getShapeById(id) { return live.get(id); },
     createMultipointShape(points, options) {
-      live.set("ours", chartShape("ours", options.shape, points, options.text));
+      // The foreign shapes come first, so a check that is missing would pick one of them.
+      live.set("foreign-count", chartShape("foreign-count", options.shape, [...points, ...points], options.text));
       live.set("foreign-type", chartShape("foreign-type", "trend_line", points, options.text));
       live.set("foreign-text", chartShape("foreign-text", options.shape, points, "USER LINE"));
-      live.set("foreign-points", chartShape("foreign-points", options.shape, [{ time: 101, price: 1.25 }], options.text));
+      live.set("foreign-points", chartShape("foreign-points", options.shape, [{ time: 100, price: 1.26 }], options.text));
+      live.set("ours", chartShape("ours", options.shape, points, options.text));
     },
   };
   const result = await new TradingView(inPageShapeCdp(chart)).createChartShapes([{
@@ -3272,8 +3274,8 @@ test("createChartShapes ignores a foreign shape whose type, text, or points do n
   }]);
 
   assert.deepEqual(JSON.parse(JSON.stringify(result.added)), [{ id: "ours", name: "horizontal_line", spec_index: 0 }]);
-  assert.equal(result.after_count, 4);
-  assert.equal(result.unmatched_new, 3);
+  assert.equal(result.after_count, 5);
+  assert.equal(result.unmatched_new, 4);
 });
 
 test("createChartShapes names the request each shape matched and counts a shape the chart stored differently", async () => {
@@ -3286,8 +3288,8 @@ test("createChartShapes names the request each shape matched and counts a shape 
     getShapeById(id) { return live.get(id); },
     createMultipointShape(points, options) {
       next += 1;
-      // The chart moves the first request's time to another bar and stores the second as sent.
-      const stored = next === 1 ? points.map((point) => ({ ...point, time: point.time - 60 })) : points;
+      // The chart stores the first request at another price and the second as sent.
+      const stored = next === 1 ? points.map((point) => ({ ...point, price: point.price + 0.00001 })) : points;
       live.set("shape-" + next, chartShape("shape-" + next, options.shape, stored, options.text));
     },
   };
@@ -3300,6 +3302,33 @@ test("createChartShapes names the request each shape matched and counts a shape 
   assert.equal(result.unmatched_new, 1);
   assert.equal(result.expected, 2);
   assert.equal(result.after_count, 2);
+});
+
+test("createChartShapes matches a shape whose time the chart moved, and prefers one with the requested time", async () => {
+  // Seen live on a weekly chart: a bar-open time comes back as the trading day of the bar before.
+  const requested = { time: 1_796_594_400, price: 0.60878 };
+  const spec = { shape: "horizontal_line", points: [requested], text: "ENTRY LIMIT 0.60878" };
+  const chartStoring = (storedShapes) => {
+    const live = new Map();
+    return {
+      getAllShapes() {
+        return [...live.values()].map(({ id, name }) => ({ id, name }));
+      },
+      getShapeById(id) { return live.get(id); },
+      createMultipointShape(points, options) {
+        for (const [id, time] of storedShapes) live.set(id, chartShape(id, options.shape, [{ ...points[0], time }], options.text));
+      },
+    };
+  };
+
+  const moved = await new TradingView(inPageShapeCdp(chartStoring([["moved", 1_795_996_800]]))).createChartShapes([spec]);
+  assert.deepEqual(JSON.parse(JSON.stringify(moved.added)), [{ id: "moved", name: "horizontal_line", spec_index: 0 }]);
+  assert.equal(moved.unmatched_new, 0);
+
+  const both = await new TradingView(inPageShapeCdp(chartStoring([["other-time", 1_795_996_800], ["same-time", requested.time]])))
+    .createChartShapes([spec]);
+  assert.deepEqual(JSON.parse(JSON.stringify(both.added)), [{ id: "same-time", name: "horizontal_line", spec_index: 0 }]);
+  assert.equal(both.unmatched_new, 1);
 });
 
 test("removeChartShapes reports partial removal and errors without claiming remaining ids", async () => {
