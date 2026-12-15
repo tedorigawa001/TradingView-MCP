@@ -33,9 +33,9 @@ try{
   guard=installNoWriteGuard();
   const approvalABytes=json({schema:'package-approval-v1',phase:'A',approval_kind:'A',decision:'approved',
     preparation:C.preparation,run:C.run,campaign_sha256:campaignHash(),campaign:C,
-    source:'User request in this chat (2026-12-14): 1と2を入れてからリリースに進みましょう',
+    source:'User request in this chat (2026-12-16): はい、0.1.56 のリリース準備を始めてください',
     approval_b_granted:false,
-    instruction:'0.1.55のリリース準備。0.1.54と同じ手順と新しい64 MiBキャンペーン。追加した11ソースに合わせた許可リストと固定数の更新、版更新、候補の検証、prep01の保存と読戻しまで。承認B・公開は含まない。'});
+    instruction:'0.1.56のリリース準備。0.1.55と同じ手順と新しい64 MiBキャンペーン。版更新、候補の検証、prep01の保存と読戻しまで。承認B・公開は含まない。'});
   writer.write('approval_a','approval-a.json',approvalABytes);report.approval_a_sha256=sha(approvalABytes);
   // Freeze the exact candidate BEFORE any test subprocess. Save these same
   // bytes, then bind both post-test and pre-readback checks to this candidate.
