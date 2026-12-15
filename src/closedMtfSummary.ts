@@ -95,7 +95,7 @@ export function summarizeClosedTimeframe(result: OhlcvResult, symbol: string, ti
   };
 }
 
-type SummaryApi = Pick<TradingView, "getChartContext" | "getReplayStatus" | "getOhlcv" | "setSymbol" | "setResolution">;
+type SummaryApi = Pick<TradingView, "getChartContext" | "getReplayStatus" | "getOhlcv" | "setSymbol" | "setResolution" | "setActiveChart">;
 type SummaryOptions = { symbol: string; chartIndex?: number; expectedTimeframe: string; timeframes?: ClosedMtfTimeframe[]; count?: number; confirm?: boolean };
 
 class ClosedMtfSafetyError extends Error {}
@@ -172,6 +172,7 @@ export async function buildClosedMtfSummary(tv: SummaryApi, options: SummaryOpti
     getChartContext: () => tv.getChartContext(),
     setSymbol: (symbol: string, index?: number) => verifiedChange("symbol", () => tv.setSymbol(symbol, index)),
     setResolution: (resolution: string, index?: number) => verifiedChange("timeframe", () => tv.setResolution(resolution, index)),
+    setActiveChart: (index: number) => tv.setActiveChart(index),
   };
   let restored = true;
   let safetyBlocked = false;

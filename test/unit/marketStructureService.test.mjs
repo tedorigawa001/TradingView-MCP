@@ -90,7 +90,7 @@ test("a selection that cannot be restored fails the call, after the timeframe is
   const drawing = layout({ active: 1, selectable: false });
   await assert.rejects(
     () => withChartOnAnalysisTimeframe(drawing.tv, { symbol: SYMBOL, timeframe: "15", chartIndex: 0, confirm: true }, async () => "drawn"),
-    /^Error: the chart selection was not restored after drawing on the analysis timeframe: chart 1 is not selected$/,
+    /^Error: the chart was not restored after drawing on the analysis timeframe: the chart selection was not restored: chart 1 is not selected$/,
   );
   assert.deepEqual(drawing.state.calls, ["resolution:0:15", "resolution:0:1W", "select:1"]);
   assert.equal(drawing.state.resolution, "1W");
@@ -98,7 +98,7 @@ test("a selection that cannot be restored fails the call, after the timeframe is
   const reading = layout({ active: 1, selectable: false });
   await assert.rejects(
     () => buildTradePlanForChart(reading.tv, { symbol: SYMBOL, timeframe: "15", higherTimeframes: [], chartIndex: 0, confirm: true }),
-    /^Error: the chart selection was not restored after the temporary timeframe read: chart 1 is not selected$/,
+    /^Error: the chart was not restored after the temporary timeframe read: the chart selection was not restored: chart 1 is not selected$/,
   );
   assert.equal(reading.state.resolution, "1W");
 });

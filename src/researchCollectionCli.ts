@@ -6,7 +6,7 @@ import { ResearchCollectionHeartbeatStore, resolveResearchCollectionHeartbeatPat
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { CdpClient } from "./cdp.js";
-import { assertChartState, changeChartState, readChartState, restoreChartState } from "./chartTransaction.js";
+import { assertChartState, changeChartState, paneBindingLost, readChartState, restoreChartSelection, restoreChartState, selectedChartIndex } from "./chartTransaction.js";
 // Paging a chart back to a required bar count is shared with the server, so it lives on its own.
 import { loadRequiredHistory, type HistoryCoverage } from "./chartHistory.js";
 export { loadRequiredHistory } from "./chartHistory.js";
@@ -66,6 +66,7 @@ const REGIME = { trendLookback: 20, atrLookback: 14, volatilityBaselineLookback:
 async function withChartTargets<T>(tv: TradingView, targets: ChartTarget[], operation: () => Promise<T>): Promise<T> {
   if (new Set(targets.map((item) => item.chartIndex)).size !== targets.length) throw new Error("research collection targets must use distinct charts");
   const originals = await Promise.all(targets.map(async (target) => ({ target, state: await readChartState(tv, target.chartIndex) })));
+  const selectedBefore = selectedChartIndex(await tv.getChartContext());
   let value: T | undefined;
   let operationError: unknown = null;
   try {
@@ -74,12 +75,18 @@ async function withChartTargets<T>(tv: TradingView, targets: ChartTarget[], oper
     value = await operation();
   } catch (error) { operationError = error; }
   const restoreErrors: string[] = [];
+  let bindingLost = paneBindingLost(operationError);
   for (const { target, state } of [...originals].reverse()) {
     try {
       await restoreChartState(tv, target.chartIndex, { symbol: state.symbol, resolution: state.resolution });
       await assertChartState(tv, target.chartIndex, { symbol: state.symbol, resolution: state.resolution });
-    } catch (error) { restoreErrors.push(error instanceof Error ? error.message : String(error)); }
+    } catch (error) {
+      bindingLost ||= paneBindingLost(error);
+      restoreErrors.push(error instanceof Error ? error.message : String(error));
+    }
   }
+  const selectionError = bindingLost ? null : await restoreChartSelection(tv, selectedBefore);
+  if (selectionError !== null) restoreErrors.push(selectionError.message);
   if (restoreErrors.length > 0) throw new Error(`research collection failed (${operationError instanceof Error ? operationError.message : operationError === null ? "none" : String(operationError)}) and chart restoration also failed (${restoreErrors.join("; ")})`);
   if (operationError !== null) throw operationError;
   return value as T;

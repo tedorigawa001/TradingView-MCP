@@ -80,3 +80,30 @@ test("a run whose heartbeat is refused still prints its result, with heartbeat n
   await assert.rejects(() => printPolicyRateCollection(async () => { throw new Error("chart failed"); }, write), /chart failed/);
   assert.equal(lines.length, 2);
 });
+
+test("policy-rate collection gives the chart selection back, and persists nothing when it cannot", async () => {
+  for (const selectable of [true, false]) {
+    const state = { symbol: "OANDA:EURUSD", resolution: "15" };
+    let active = 1;
+    const selected = [];
+    const saved = [];
+    const tv = {
+      getChartContext: async () => ({ activeChartIndex: active, charts: [{ index: 0, ...state, studies: [] }, { index: 1, symbol: "OANDA:XAUUSD", resolution: "60", studies: [] }] }),
+      setSymbol: async (symbol) => { active = 0; state.symbol = symbol; return { bars: 300 }; },
+      setResolution: async (resolution) => { active = 0; state.resolution = resolution; return { bars: 300 }; },
+      setActiveChart: async (index) => { selected.push(index); if (selectable) active = index; },
+      getOhlcv: async () => ({ symbol: state.symbol, resolution: state.resolution, bars: [{ timeIso: "2026-06-01T00:00:00.000Z", close: 4 },
+        { timeIso: "2026-06-17T00:00:00.000Z", close: 3.75 }, { timeIso: "2026-06-30T00:00:00.000Z", close: 3.75 }] }),
+    };
+    const run = () => collectPolicyRates(tv, { observeMany: async (items) => (saved.push(...items), { recorded: items, unchanged: 0, revisions: 0 }) },
+      { recordRun: async (value) => ({ sequence: 1, first_seen_at: value.observed_at }) }, 0, new Date("2026-07-01T12:00:00.000Z"), { acquire: async () => async () => {} });
+    if (selectable) {
+      assert.equal((await run()).status, "complete");
+      assert.deepEqual([selected, active, saved.length], [Array(8).fill(1), 1, 8]);
+    } else {
+      await assert.rejects(run, /failed to restore chart after USD/);
+      assert.deepEqual([selected, saved.length], [[1], 0]);
+    }
+    assert.deepEqual(state, { symbol: "OANDA:EURUSD", resolution: "15" });
+  }
+});

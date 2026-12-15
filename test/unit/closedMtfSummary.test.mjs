@@ -269,3 +269,27 @@ test("duplicate and unsupported frames or invalid counts fail before chart acces
     await assert.rejects(buildClosedMtfSummary({}, { ...options, ...patch }, () => cutoff));
   }
 });
+
+test("a temporary timeframe read gives the chart selection back, and a lost selection blocks the summary", async () => {
+  for (const selectable of [true, false]) {
+    const tv = api({ charts: [
+      { index: 0, symbol, resolution: "60", studies: [] },
+      { index: 1, symbol: "OANDA:XAUUSD", resolution: "15", studies: [] },
+    ] });
+    let active = 1;
+    const selected = [];
+    const { getChartContext, setResolution } = tv;
+    tv.getChartContext = async () => ({ ...(await getChartContext()), activeChartIndex: active });
+    tv.setResolution = async (next, index) => { active = index; return setResolution(next, index); };
+    tv.setActiveChart = async (index) => { selected.push(index); if (selectable) active = index; };
+    const result = await buildClosedMtfSummary(tv, { ...options, chartIndex: 0, timeframes: ["240", "15"], confirm: true }, () => cutoff);
+    if (selectable) {
+      assert.deepEqual([result.status, result.chart_restored, result.quality_issues], ["complete", true, []]);
+      assert.deepEqual([tv.switches, selected, active], [["240", "60", "15", "60"], [1, 1], 1]);
+    } else {
+      assert.deepEqual([result.status, result.chart_restored, result.summaries], ["blocked", false, []]);
+      assert.ok(result.quality_issues.includes("chart_restore_failed"));
+      assert.deepEqual(tv.switches, ["240", "60"], "no further timeframe is switched after a failed restoration");
+    }
+  }
+});

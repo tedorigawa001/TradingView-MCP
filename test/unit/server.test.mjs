@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createServer } from "../../build/server.js";
+import { ChartSwitchError } from "../../build/tradingview.js";
 import { ChartOperationLock } from "../../build/chartOperationLock.js";
 import { NativeBarHistory } from "../../build/nativeBarHistory.js";
 import { SMA_TEN_STUDY_ID } from "../../build/movingAverageContext.js";
@@ -5073,6 +5074,53 @@ test("evaluate_analysis_overlay_outcome blocks stale-resolution evidence and sti
   assert.match(parsed.detail, /does not match evaluation timeframe/);
   assert.equal(parsed.chartState.restored, true);
   assert.deepEqual(state.calls, ["15", "240"]);
+});
+
+test("evaluate_analysis_overlay_outcome gives the chart selection back and reports one it could not", async () => {
+  for (const mode of ["selectable", "stuck", "pane_lost", "pane_lost_at_switch"]) {
+    const state = { resolution: "240", calls: [] };
+    let active = 1;
+    const selected = [];
+    const deps = outcomeTimeframeDeps(state, {
+      setResolution: async (resolution, chartIndex) => {
+        state.calls.push(resolution);
+        active = chartIndex;
+        if ((mode === "pane_lost" && resolution === "240") || (mode === "pane_lost_at_switch" && resolution === "15")) {
+          throw new ChartSwitchError("target chart pane changed", false);
+        }
+        state.resolution = resolution;
+        return { symbol: "OANDA:USDJPY", resolution, changed: true, bars: 3 };
+      },
+      setActiveChart: async (index) => { selected.push(index); if (mode === "selectable") active = index; },
+    });
+    const { getChartContext } = deps.tv;
+    deps.tv.getChartContext = async () => ({ ...(await getChartContext()), activeChartIndex: active });
+    const client = await connectedClient(deps);
+    const evaluate = async (evaluation_timeframe) => JSON.parse((await client.callTool({ name: "evaluate_analysis_overlay_outcome", arguments: {
+      pine_id: OUTCOME_PINE_ID, chart_index: 0, expected_symbol: "OANDA:USDJPY", expected_timeframe: "240", evaluation_timeframe,
+    } })).content[0].text);
+    const parsed = await evaluate("15");
+    if (mode === "pane_lost_at_switch") {
+      assert.deepEqual([parsed.status, parsed.detail, parsed.chartState.restored, selected], ["blocked", "target chart pane changed", true, []]);
+      continue;
+    }
+    assert.equal(parsed.outcome, "target_before_stop", mode);
+    assert.deepEqual(state.calls, ["15", "240"], mode);
+    const issues = parsed.qualityIssues.filter((issue) => issue.endsWith("_restore_failed"));
+    if (mode === "selectable") {
+      assert.deepEqual([parsed.chartState.restored, Object.hasOwn(parsed.chartState, "selectionError"), issues], [true, false, []]);
+      assert.deepEqual([selected, active], [[1], 1]);
+      // No switch is needed here, so nothing is selected either.
+      const shown = await evaluate("240");
+      assert.equal(shown.chartState.changed, false);
+      assert.deepEqual([state.calls.length, selected.length], [2, 1]);
+    } else if (mode === "stuck") {
+      assert.deepEqual([parsed.chartState.restored, parsed.chartState.selectionError, issues],
+        [true, "the chart selection was not restored: chart 1 is not selected", ["chart_selection_restore_failed"]]);
+    } else {
+      assert.deepEqual([parsed.chartState.restored, issues, selected], [false, ["chart_timeframe_restore_failed"], []]);
+    }
+  }
 });
 
 test("evaluate_analysis_overlay_outcome preserves the result and reports a restore failure", async () => {
@@ -10893,6 +10941,61 @@ test("run_strategy_regime_matrix supports per-job correlation_regime override an
   assert.deepEqual(preview.definition.uniqueReferenceSymbols, ["TVC:DXY", "TVC:US10Y"]);
   assert.equal(preview.definition.referenceComparisonCount, 2);
   assert.equal(preview.definition.inferenceWarnings.includes("multiple_reference_symbols_inspected_in_matrix"), true);
+});
+
+test("run_strategy_regime_matrix runs every job on its own chart after a job switched the reference chart", async () => {
+  const pineId = "USER;strat12345";
+  const charts = [
+    { index: 0, symbol: "OANDA:EURUSD", resolution: "60", studies: [] },
+    { index: 1, symbol: "TVC:DXY", resolution: "60", studies: [] },
+  ];
+  const original = structuredClone(charts);
+  let active = 0;
+  let study = null;
+  const ranOn = [];
+  const start = Date.UTC(2026, 0, 1);
+  const change = (index, key, value) => {
+    charts[index][key] = value;
+    active = index; // TradingView selects a pane when it is switched.
+    return { symbol: charts[index].symbol, resolution: charts[index].resolution, bars: 200 };
+  };
+  const identity = () => ({ strategy: "Test Strategy", symbol: study.symbol, timeframe: study.timeframe, studyId: study.id, pineId, pineVersion: "1.0",
+    inputs: [], currency: "USD", initialCapital: 100000, dateRange: null });
+  const client = await connectedClient(makeDeps({ tv: {
+    getChartContext: async () => structuredClone({ layoutName: "two", activeChartIndex: active, chartsCount: 2, charts }),
+    getReplayStatus: async () => ({ started: false, toolbarVisible: false }),
+    listPineScripts: async () => [{ pineId, kind: "strategy", version: "1.0", name: "Test Strategy" }],
+    setSymbol: async (symbol, index) => change(index, "symbol", symbol),
+    setResolution: async (resolution, index) => change(index, "resolution", resolution),
+    setActiveChart: async (index) => { active = index; },
+    getOhlcv: async (_count, index) => ({ symbol: charts[index].symbol, resolution: charts[index].resolution, count: 200,
+      bars: Array.from({ length: 200 }, (_, position) => {
+        const time = start + position * 3_600_000;
+        const close = 100 + position * 0.5 + (position % 3) * 0.1 * (index + 1);
+        return { time: time / 1000, timeIso: new Date(time).toISOString(), open: close - 0.1, high: close + 0.2, low: close - 0.3, close, volume: 1 };
+      }) }),
+    // As in the app, an unbound backtest runs on the selected chart.
+    runBacktest: async () => {
+      ranOn.push(active);
+      study = { id: `temporary-${ranOn.length}`, symbol: charts[active].symbol, timeframe: charts[active].resolution };
+      return { studyId: study.id, pineId, keptOnChart: true, removedFromChart: false, strategy: "Test Strategy", summary: {}, totalTrades: 0, trades: [] };
+    },
+    getStrategyReport: async () => ({ ...identity(), summary: {}, totalTrades: 0, trades: [] }),
+    getStrategyTradeLedger: async () => ({ ...identity(), schemaVersion: "1.0", ledgerId: `sha256:${"a".repeat(64)}`, summary: { totalTrades: 0 },
+      totalTrades: 0, availableTrades: 0, countMatchesSummary: true, ordering: "strategy_report", offset: 0, limit: 500, returned: 0, nextOffset: null,
+      complete: true, unavailableFields: [], qualityIssues: [], trades: [] }),
+    removePineFromChart: async (_pineId, studyId) => ({ removed: true, pineId, studyId, name: "Test Strategy", chartIndex: 0 }),
+  } }));
+  const job = (reference) => ({ symbol: "OANDA:EURUSD", timeframe: "60", pine_id: pineId, correlation_regime: {
+    reference_chart_index: 1, expected_reference_symbol: reference, count: 200, allow_reference_symbol_switch: true } });
+  const result = JSON.parse((await client.callTool({ name: "run_strategy_regime_matrix", arguments: {
+    expected_symbol: "OANDA:EURUSD", expected_timeframe: "60", count: 200, confirm: true,
+    jobs: [job("TVC:US10Y"), job("OANDA:XAUUSD")],
+  } })).content[0].text);
+  assert.deepEqual(ranOn, [0, 0], "the second strategy must not run on the reference chart");
+  assert.deepEqual(result.results.map((row) => [row.chartRestored, row.error]), [[true, null], [true, null]]);
+  assert.equal(active, 0);
+  assert.deepEqual(charts, original);
 });
 
 test("run_strategy_regime_matrix rejects reference symbol switch when allow_reference_symbol_switch is omitted", async () => {

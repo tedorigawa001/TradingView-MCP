@@ -278,6 +278,8 @@ issue. Collection or restoration failures continue to fail as errors.
 
 Chart switches return `dataReady: true` after the requested pane and native series agree on the symbol and timeframe, the previous data has been cleared for the new series generation, and the completion notification for that generation arrives with a positive bar count. The final pane readback must still match the resolved exchange listing and timeframe. An already-selected target verifies the current series without writing. A switch selects its pane, as TradingView does by default. If readiness cannot be verified within eight seconds, the operation fails and attempts to restore the previous setting on the same pane, including its data. A step that fails before writing leaves the earlier steps of the same request restorable. When a write may still be pending, nothing more is written and the error says restoration was not verified. `wait_for_data: false` explicitly opts into display-only switching and returns `dataReady: false` with `bars: null`.
 
+TradingView can select a pane when that pane is switched, and tools that name no chart act on the selected one. A tool that switches a chart temporarily therefore selects the earlier chart again once every pane is restored. If that fails, the tool reports a failed chart restoration; `evaluate_analysis_overlay_outcome` keeps its result and adds `chart_selection_restore_failed`. A selection that was unknown before the switch is left as it is. `set_symbol` and `set_timeframe` are lasting changes and do not select the earlier chart again.
+
 **Data outside the chart**
 
 | Tool | Description |

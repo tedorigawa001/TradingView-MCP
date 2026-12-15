@@ -30,7 +30,7 @@ export const indicatorTableStudySchema = z.object({
 }).strict();
 
 export type IndicatorTableStudyApi = Pick<TradingView, "getChartContext" | "getReplayStatus" |
-  "listPineScripts" | "getPineSource" | "setSymbol" | "setResolution" | "loadMoreHistory" |
+  "listPineScripts" | "getPineSource" | "setSymbol" | "setResolution" | "setActiveChart" | "loadMoreHistory" |
   "addPineToChart" | "removePineFromChart" | "getPineStudyStatus" | "getIndicatorTables" | "getIndicatorInputs">;
 
 const message = (error: unknown) => redactSecrets(error instanceof Error ? error.message : String(error));

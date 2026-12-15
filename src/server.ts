@@ -141,7 +141,7 @@ import type { PolicyRateCollectionHeartbeatStore } from "./policyRateCollectionH
 import type { OfficialPolicyRateHistoryStore } from "./policyRateOfficialHistory.js";
 import { reconcileGoldOpenInterest } from "./openInterestReconciliation.js";
 import { evaluateStrategyByRegime } from "./strategyRegimeEvaluation.js";
-import { assertBacktestSandboxClear, assertChartState, beginBacktestSandbox, changeChartState, withTemporaryChartState } from "./chartTransaction.js";
+import { assertBacktestSandboxClear, assertChartState, beginBacktestSandbox, changeChartState, paneBindingLost, restoreChartSelection, selectedChartIndex, withTemporaryChartState } from "./chartTransaction.js";
 import { redactSecrets } from "./redact.js";
 import { describeErrorChain } from "./errorChain.js";
 import { computeDeflatedSharpe } from "./deflatedSharpe.js";
@@ -4870,13 +4870,12 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           let currentTimeframe = originalTimeframe;
           let switchResult: Awaited<ReturnType<typeof tv.setResolution>> | null = null;
           let restoreResult: Awaited<ReturnType<typeof tv.setResolution>> | null = null;
+          let selectionError: string | null = null;
+          let bindingLost = false;
 
-          resolveAnalysisChart(
-            await tv.getChartContext(),
-            chart.index,
-            expected_symbol,
-            expected_timeframe,
-          );
+          const contextBefore = await tv.getChartContext();
+          resolveAnalysisChart(contextBefore, chart.index, expected_symbol, expected_timeframe);
+          const selectedBefore = selectedChartIndex(contextBefore);
 
           try {
             if (timeframeChangeRequired) {
@@ -4903,6 +4902,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
               throw new Error(`no OHLCV bars loaded for evaluation timeframe ${evidenceTimeframe}`);
             }
           } catch (err) {
+            bindingLost = paneBindingLost(err);
             operationError = redactSecrets(err instanceof Error ? err.message : String(err));
           } finally {
             if (timeframeChangeRequired) {
@@ -4917,6 +4917,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
                 currentTimeframe = restoredChart.resolution;
               } catch (err) {
                 restored = false;
+                bindingLost ||= paneBindingLost(err);
                 restoreError = redactSecrets(err instanceof Error ? err.message : String(err));
                 try {
                   const current = (await tv.getChartContext()).charts.find(
@@ -4927,6 +4928,8 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
                   currentTimeframe = "unknown";
                 }
               }
+              const selection = bindingLost ? null : await restoreChartSelection(tv, selectedBefore);
+              if (selection !== null) selectionError = redactSecrets(selection.message);
             }
           }
 
@@ -4942,6 +4945,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
               switchResult,
               restoreResult,
               restoreError,
+              ...(selectionError === null ? {} : { selectionError }),
             },
           };
         };
@@ -4986,6 +4990,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           qualityIssues: [
             ...result.qualityIssues,
             ...(evidence.chartState.restored ? [] : ["chart_timeframe_restore_failed"]),
+            ...(evidence.chartState.selectionError === undefined ? [] : ["chart_selection_restore_failed"]),
           ],
           source: {
             kind: timeframeChangeRequired

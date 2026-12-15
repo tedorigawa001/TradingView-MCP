@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { attemptLockFile, readRegularFileWithStat, syncDirectoryEntry } from "./fsDurability.js";
-import { ChartSwitchError, type BacktestSandboxSnapshot, type ChartInfo, type TradingView } from "./tradingview.js";
+import { ChartSwitchError, type BacktestSandboxSnapshot, type ChartContext, type ChartInfo, type TradingView } from "./tradingview.js";
 
 /** Call with the shared chart lock held. An empty or unreadable record also blocks execution. */
 export async function assertBacktestSandboxClear(path: string | undefined): Promise<void> {
@@ -54,6 +54,7 @@ export async function beginBacktestSandbox(
 
 type ChartStateApi = Pick<TradingView, "getChartContext" | "setSymbol" | "setResolution">;
 type ChartReadApi = Pick<TradingView, "getChartContext">;
+type ChartSelectionApi = Pick<TradingView, "getChartContext" | "setActiveChart">;
 type SwitchResult = Awaited<ReturnType<TradingView["setSymbol"]>>;
 type ChartTarget = { symbol?: string; resolution?: string };
 /**
@@ -92,11 +93,41 @@ const sameResolution = (left: string, right: string) =>
   normalizeResolution(left) === normalizeResolution(right);
 
 export async function readChartState(api: ChartReadApi, chartIndex: number): Promise<ChartInfo> {
+  return chartStateIn(await api.getChartContext(), chartIndex);
+}
+
+function chartStateIn(context: ChartContext, chartIndex: number): ChartInfo {
   if (!Number.isInteger(chartIndex) || chartIndex < 0) throw new Error("chartIndex must be a non-negative integer");
-  const chart = (await api.getChartContext()).charts.find((candidate) => candidate.index === chartIndex);
+  const chart = context.charts.find((candidate) => candidate.index === chartIndex);
   if (!chart) throw new Error(`chart index ${chartIndex} is not available`);
   return { ...chart, studies: chart.studies.map((study) => ({ ...study })) };
 }
+
+/** The chart selected in the layout, or null when the page does not name one of its charts. */
+export function selectedChartIndex(context: ChartContext): number | null {
+  const index = context.activeChartIndex;
+  return context.charts.some((chart) => chart.index === index) ? index : null;
+}
+
+/**
+ * Select the chart that was selected before a temporary switch. TradingView selects a pane by itself when that pane is
+ * switched, and tools that name no chart act on the selected one. Call it once every pane is restored, since restoring
+ * a pane selects it again. A selection that was unknown before (null) is left as it is.
+ */
+export async function restoreChartSelection(api: ChartSelectionApi, before: number | null): Promise<Error | null> {
+  if (before === null) return null;
+  try {
+    if ((await api.getChartContext()).activeChartIndex === before) return null;
+    await api.setActiveChart(before);
+    if ((await api.getChartContext()).activeChartIndex !== before) throw new Error(`chart ${before} is not selected`);
+    return null;
+  } catch (error) {
+    return new Error(`the chart selection was not restored: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+/** The pane a switch was writing to is no longer known, so nothing more may be changed in the layout. */
+export const paneBindingLost = (error: unknown): boolean => error instanceof ChartSwitchError && !error.rollbackVerified;
 
 export async function assertChartState(
   api: ChartReadApi,
@@ -205,7 +236,7 @@ export async function changeChartState(
       operations: applied.operations,
     };
   } catch (err) {
-    if (err instanceof ChartSwitchError && !err.rollbackVerified) throw err;
+    if (paneBindingLost(err)) throw err;
     try {
       await restoreChartState(api, chartIndex, original);
     } catch (restoreErr) {
@@ -217,14 +248,20 @@ export async function changeChartState(
   }
 }
 
+/**
+ * Run an operation with one chart switched, then restore that chart and the chart selection. `restored` covers both, and
+ * `restoreError` names every part that was not put back.
+ */
 export async function withTemporaryChartState<T>(
-  api: ChartStateApi,
+  api: ChartStateApi & ChartSelectionApi,
   chartIndex: number,
   target: ChartTarget,
   operation: () => Promise<T>,
   options: { resolutionFirst?: boolean } = {},
 ) {
-  const original = await readChartState(api, chartIndex);
+  const context = await api.getChartContext();
+  const original = chartStateIn(context, chartIndex);
+  const selectedBefore = selectedChartIndex(context);
   let change: Awaited<ReturnType<typeof changeChartState>> | null = null;
   let value: T | null = null;
   let operationError: unknown = null;
@@ -235,13 +272,20 @@ export async function withTemporaryChartState<T>(
   } catch (err) {
     operationError = err;
   } finally {
-    if (operationError instanceof ChartSwitchError && !operationError.rollbackVerified) {
+    if (paneBindingLost(operationError)) {
       restoreError = operationError;
     } else {
       try {
         await restoreChartState(api, chartIndex, original);
       } catch (err) {
         restoreError = err;
+      }
+      const selectionError = paneBindingLost(restoreError) ? null : await restoreChartSelection(api, selectedBefore);
+      if (selectionError !== null) {
+        restoreError = restoreError === null ? selectionError : new Error(
+          `${restoreError instanceof Error ? restoreError.message : String(restoreError)}; ${selectionError.message}`,
+          { cause: restoreError },
+        );
       }
     }
   }

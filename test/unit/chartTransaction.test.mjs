@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assertChartState, changeChartState, withTemporaryChartState } from "../../build/chartTransaction.js";
+import { assertChartState, changeChartState, paneBindingLost, selectedChartIndex, withTemporaryChartState } from "../../build/chartTransaction.js";
 import { ChartSwitchError } from "../../build/tradingview.js";
 
 function fakeCharts() {
@@ -198,4 +198,175 @@ test("a research binding still needs the exact symbol it names", async () => {
   // A chart showing that ticker on some exchange does not satisfy a binding to the bare name.
   charts[1].symbol = "OANDA:EURUSD";
   await assert.rejects(assertChartState(api, 1, { symbol: "EURUSD", resolution: "60" }), /does not match expected EURUSD/);
+});
+
+// A layout that behaves like TradingView: switching a pane also selects it.
+function selectingLayout({ active = 1, selectable = true } = {}) {
+  const state = { active, calls: [] };
+  const charts = [
+    { index: 0, symbol: "OANDA:USDJPY", resolution: "240", studies: [] },
+    { index: 1, symbol: "OANDA:XAUUSD", resolution: "60", studies: [] },
+    { index: 2, symbol: "TVC:DXY", resolution: "1D", studies: [] },
+  ];
+  const api = {
+    getChartContext: async () => structuredClone({ layoutName: "three", activeChartIndex: state.active, chartsCount: 3, charts }),
+    setSymbol: async (symbol, index) => {
+      state.calls.push(`symbol:${index}:${symbol}`);
+      charts[index].symbol = symbol;
+      state.active = index;
+      return { symbol, resolution: charts[index].resolution, changed: true, bars: 100 };
+    },
+    setResolution: async (resolution, index) => {
+      state.calls.push(`timeframe:${index}:${resolution}`);
+      charts[index].resolution = resolution;
+      state.active = index;
+      return { symbol: charts[index].symbol, resolution, changed: true, bars: 100 };
+    },
+    setActiveChart: async (index) => {
+      state.calls.push(`select:${index}`);
+      if (selectable) state.active = index;
+      return { active_index: index, changed: true };
+    },
+  };
+  return { api, charts, state };
+}
+
+test("a temporary switch selects the earlier chart again, after the switched chart is restored", async () => {
+  for (const [target, switched, back] of [
+    [{ resolution: "15" }, ["timeframe:0:15"], ["timeframe:0:240"]],
+    [{ symbol: "OANDA:EURUSD" }, ["symbol:0:OANDA:EURUSD"], ["symbol:0:OANDA:USDJPY"]],
+    [{ symbol: "OANDA:EURUSD", resolution: "15" }, ["symbol:0:OANDA:EURUSD", "timeframe:0:15"], ["symbol:0:OANDA:USDJPY", "timeframe:0:240"]],
+  ]) {
+    const { api, charts, state } = selectingLayout({ active: 2 });
+    const before = structuredClone(charts);
+    const run = await withTemporaryChartState(api, 0, target, async () => {
+      state.calls.push("operation");
+      return state.active;
+    });
+    assert.deepEqual([run.value, run.restored, run.restoreError, run.operationError], [0, true, null, null]);
+    assert.deepEqual(state.calls, [...switched, "operation", ...back, "select:2"]);
+    assert.equal(state.active, 2);
+    assert.deepEqual(charts, before);
+  }
+});
+
+test("a chart that stayed selected is not selected again", async () => {
+  // The switched chart was the selected one.
+  const own = selectingLayout({ active: 0 });
+  assert.equal((await withTemporaryChartState(own.api, 0, { resolution: "15" }, async () => "ran")).restored, true);
+  assert.deepEqual([own.state.calls, own.state.active], [["timeframe:0:15", "timeframe:0:240"], 0]);
+  // The target was already shown, so no pane was switched.
+  const shown = selectingLayout({ active: 2 });
+  assert.equal((await withTemporaryChartState(shown.api, 0, { resolution: "240" }, async () => "ran")).restored, true);
+  assert.deepEqual([shown.state.calls, shown.state.active], [[], 2]);
+});
+
+test("a failed operation or a failed switch still gives the selection back", async () => {
+  const failing = selectingLayout({ active: 2 });
+  const run = await withTemporaryChartState(failing.api, 0, { resolution: "15" }, async () => { throw new Error("evidence failed"); });
+  assert.match(run.operationError.message, /^evidence failed$/);
+  assert.deepEqual([run.restored, run.restoreError, failing.state.active], [true, null, 2]);
+
+  const refused = selectingLayout({ active: 2 });
+  const setResolution = refused.api.setResolution;
+  refused.api.setResolution = async (resolution, index) => {
+    if (resolution === "15") { refused.state.active = index; throw new Error("unsupported timeframe"); }
+    return setResolution(resolution, index);
+  };
+  const switched = await withTemporaryChartState(refused.api, 0, { symbol: "OANDA:EURUSD", resolution: "15" }, async () => assert.fail("ran"));
+  assert.match(switched.operationError.message, /^unsupported timeframe$/);
+  assert.deepEqual([switched.restored, refused.state.active, refused.charts[0].symbol], [true, 2, "OANDA:USDJPY"]);
+});
+
+test("a selection that cannot be given back is a failed restoration that keeps the value", async () => {
+  const stuck = selectingLayout({ active: 2, selectable: false });
+  const run = await withTemporaryChartState(stuck.api, 0, { resolution: "15" }, async () => "kept");
+  assert.deepEqual([run.value, run.operationError, run.restored], ["kept", null, false]);
+  assert.equal(run.restoreError.message, "the chart selection was not restored: chart 2 is not selected");
+  assert.equal(stuck.charts[0].resolution, "240");
+
+  const refusing = selectingLayout({ active: 2 });
+  const cause = new Error("this TradingView build cannot select a chart");
+  refusing.api.setActiveChart = async () => { throw cause; };
+  const refused = await withTemporaryChartState(refusing.api, 0, { resolution: "15" }, async () => "kept");
+  assert.equal(refused.restoreError.message, "the chart selection was not restored: this TradingView build cannot select a chart");
+  assert.equal(refused.restoreError.cause, cause);
+
+  // Both the timeframe and the selection fail: neither failure hides the other.
+  const both = selectingLayout({ active: 2, selectable: false });
+  const setResolution = both.api.setResolution;
+  const refusal = new Error("restore refused");
+  both.api.setResolution = async (resolution, index) => {
+    if (resolution === "240") throw refusal;
+    return setResolution(resolution, index);
+  };
+  const failed = await withTemporaryChartState(both.api, 0, { resolution: "15" }, async () => "kept");
+  assert.equal(failed.restored, false);
+  assert.equal(failed.restoreError.message, "restore refused; the chart selection was not restored: chart 2 is not selected");
+  assert.equal(failed.restoreError.cause, refusal);
+
+  // The timeframe fails but the selection can still be given back.
+  const half = selectingLayout({ active: 2 });
+  const change = half.api.setResolution;
+  half.api.setResolution = async (resolution, index) => {
+    if (resolution === "240") throw refusal;
+    return change(resolution, index);
+  };
+  const partly = await withTemporaryChartState(half.api, 0, { resolution: "15" }, async () => "kept");
+  assert.equal(partly.restoreError, refusal);
+  assert.deepEqual([partly.restored, half.state.active], [false, 2]);
+});
+
+test("a selection that was unknown before the switch is left alone", async () => {
+  for (const active of [null, undefined, -1, 8]) {
+    const { api, state } = selectingLayout();
+    state.active = active;
+    const run = await withTemporaryChartState(api, 0, { resolution: "15" }, async () => "ran");
+    assert.deepEqual([run.value, run.restored, run.restoreError], ["ran", true, null], String(active));
+    assert.deepEqual(state.calls, ["timeframe:0:15", "timeframe:0:240"], String(active));
+  }
+  for (const index of [-1, 0.5, "0"]) {
+    const { api, state } = selectingLayout();
+    await assert.rejects(() => withTemporaryChartState(api, index, { resolution: "15" }, async () => "ran"), /chartIndex must be a non-negative integer/);
+    assert.deepEqual(state.calls, []);
+  }
+  assert.equal(selectedChartIndex({ activeChartIndex: 1, charts: [{ index: 0 }, { index: 1 }] }), 1);
+  assert.equal(selectedChartIndex({ activeChartIndex: 2, charts: [{ index: 0 }, { index: 1 }] }), null);
+  assert.equal(selectedChartIndex({ activeChartIndex: null, charts: [{ index: 0 }] }), null);
+});
+
+test("nothing is selected once the pane being switched is no longer known", async () => {
+  const lost = new ChartSwitchError("target chart pane changed", false);
+  const duringSwitch = selectingLayout({ active: 2 });
+  duringSwitch.api.setResolution = async (_resolution, index) => { duringSwitch.state.active = index; throw lost; };
+  const run = await withTemporaryChartState(duringSwitch.api, 0, { resolution: "15" }, async () => assert.fail("ran"));
+  assert.deepEqual([run.operationError, run.restoreError, run.restored], [lost, lost, false]);
+  assert.deepEqual(duringSwitch.state.calls, []);
+
+  const duringRestore = selectingLayout({ active: 2 });
+  const setResolution = duringRestore.api.setResolution;
+  duringRestore.api.setResolution = async (resolution, index) => {
+    if (resolution === "240") throw lost;
+    return setResolution(resolution, index);
+  };
+  const restored = await withTemporaryChartState(duringRestore.api, 0, { resolution: "15" }, async () => "ran");
+  assert.deepEqual([restored.value, restored.restoreError, restored.restored], ["ran", lost, false]);
+  assert.deepEqual(duringRestore.state.calls, ["timeframe:0:15"]);
+  assert.deepEqual([paneBindingLost(lost), paneBindingLost(new ChartSwitchError("rolled back", true)), paneBindingLost(new Error("x")), paneBindingLost(null)],
+    [true, false, false, false]);
+});
+
+test("a switch inside another returns to the outer chart, and the outer one to the first selection", async () => {
+  const { api, state } = selectingLayout({ active: 2 });
+  const selected = [];
+  const outer = await withTemporaryChartState(api, 0, { resolution: "60" }, async () => {
+    selected.push(state.active);
+    const inner = await withTemporaryChartState(api, 1, { resolution: "15" }, async () => { selected.push(state.active); });
+    assert.equal(inner.restored, true);
+    selected.push(state.active);
+  });
+  assert.equal(outer.restored, true);
+  assert.deepEqual(selected, [0, 1, 0]);
+  assert.equal(state.active, 2);
+  assert.deepEqual(state.calls, ["timeframe:0:60", "timeframe:1:15", "timeframe:1:60", "select:0", "timeframe:0:240", "select:2"]);
 });

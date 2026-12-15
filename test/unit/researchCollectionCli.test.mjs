@@ -4,9 +4,10 @@ import { readFile } from "node:fs/promises";
 import { mkdtemp, readFile as readBytes, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FORWARD_SIGNAL_START, loadRequiredHistory, parseResearchCollectionCliArguments, printResearchCollection, researchHeartbeatRun, sourceFor,
+import { FORWARD_SIGNAL_START, loadRequiredHistory, parseResearchCollectionCliArguments, printResearchCollection, researchHeartbeatRun, runResearchCollection, sourceFor,
   summarizeResearchCollection } from "../../build/researchCollectionCli.js";
 import { ResearchCollectionHeartbeatStore } from "../../build/researchCollectionHeartbeat.js";
+import { ChartSwitchError } from "../../build/tradingview.js";
 
 test("research collection CLI requires an explicit chart-switch confirmation", () => {
   assert.throws(() => parseResearchCollectionCliArguments([], {}), /chart switching is disabled/);
@@ -206,4 +207,62 @@ test("each forward hypothesis names its start once, and the study and the window
     assert.equal(source.split(`"${start}"`).length - 1, 1, `${id} start appears more than once`);
   }
   assert.equal(source.includes("signalFrom: FORWARD_SIGNAL_START["), true);
+});
+
+// Three charts, the third one selected. Every read fails, so each collector ends right after its switches.
+function collectionLayout({ selectable = true, failRestore = null, failSwitch = null } = {}) {
+  const charts = [
+    { index: 0, symbol: "OANDA:GBPUSD", resolution: "60", studies: [] },
+    { index: 1, symbol: "TVC:DXY", resolution: "60", studies: [] },
+    { index: 2, symbol: "OANDA:USDJPY", resolution: "240", studies: [] },
+  ];
+  const state = { active: 2, selected: [], seen: [] };
+  const change = (index, key, value) => {
+    if (failRestore !== null && value === "OANDA:GBPUSD") throw failRestore;
+    if (failSwitch !== null) { state.active = index; throw failSwitch; }
+    charts[index][key] = value;
+    state.active = index;
+    return { symbol: charts[index].symbol, resolution: charts[index].resolution, changed: true, bars: 300 };
+  };
+  const tv = {
+    getChartContext: async () => structuredClone({ layoutName: "three", activeChartIndex: state.active, chartsCount: 3, charts }),
+    getReplayStatus: async () => ({ started: false, toolbarVisible: false }),
+    setSymbol: async (symbol, index) => change(index, "symbol", symbol),
+    setResolution: async (resolution, index) => change(index, "resolution", resolution),
+    setActiveChart: async (index) => { state.selected.push(index); if (selectable) state.active = index; },
+    getOhlcv: async (_count, index) => { state.seen.push(index); throw new Error("bars unavailable"); },
+    loadMoreHistory: async () => { throw new Error("bars unavailable"); },
+  };
+  const run = () => runResearchCollection(tv, { assertEventHypothesesRegistered: async () => {} }, { acquire: async () => async () => {} });
+  return { charts, state, run, original: structuredClone(charts) };
+}
+
+test("research collection gives the chart selection back after each collector restored its charts", async () => {
+  const layout = collectionLayout();
+  const results = await layout.run();
+  assert.deepEqual(results.map((item) => [item.status, item.error]), Array(3).fill(["error", "bars unavailable"]));
+  assert.ok(layout.state.seen.length >= 3);
+  assert.deepEqual([layout.state.selected, layout.state.active], [[2, 2, 2], 2]);
+  assert.deepEqual(layout.charts, layout.original);
+});
+
+test("research collection reports a selection it could not give back, and selects nothing once a pane is lost", async () => {
+  const stuck = await collectionLayout({ selectable: false }).run();
+  assert.equal(stuck[0].error, "research collection failed (bars unavailable) and chart restoration also failed " +
+    "(the chart selection was not restored: chart 2 is not selected)");
+
+  const lost = collectionLayout({ failRestore: new ChartSwitchError("target chart pane changed", false) });
+  const results = await lost.run();
+  assert.equal(results[0].error, "research collection failed (bars unavailable) and chart restoration also failed (target chart pane changed)");
+  assert.deepEqual(lost.state.selected, []);
+
+  // Lost while switching: the charts still look original, but the panes are no longer known.
+  const early = collectionLayout({ failSwitch: new ChartSwitchError("target chart pane changed", false) });
+  assert.equal((await early.run())[0].error, "target chart pane changed");
+  assert.deepEqual([early.state.selected, early.charts], [[], early.original]);
+
+  // An ordinary restore failure still gives the selection back.
+  const refused = collectionLayout({ failRestore: new Error("restore refused") });
+  assert.match((await refused.run())[0].error, /also failed \(restore refused\)$/);
+  assert.equal(refused.state.selected[0], 2);
 });

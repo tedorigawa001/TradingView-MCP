@@ -38,7 +38,7 @@ export class PolicyRateHeartbeatError extends Error {
 }
 
 export async function collectPolicyRates(
-  tv: Pick<TradingView, "getOhlcv" | "setSymbol" | "setResolution" | "getChartContext">,
+  tv: Pick<TradingView, "getOhlcv" | "setSymbol" | "setResolution" | "setActiveChart" | "getChartContext">,
   store: Pick<PolicyRateFirstSeenStore, "observeMany">,
   heartbeat: Pick<PolicyRateCollectionHeartbeatStore, "recordRun">,
   chartIndex: number,

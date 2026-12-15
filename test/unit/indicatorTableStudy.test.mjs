@@ -376,3 +376,26 @@ test('table SHA-256 uses deterministic key and tooltip ordering without trimming
   assert.equal(hashIndicatorTable(table).sha256,`sha256:${createHash('sha256').update(canonical,'utf8').digest('hex')}`);
   assert.notEqual(hashIndicatorTable(table).sha256,hashIndicatorTable({...table,grid:[['A','B']]}).sha256);
 });
+
+test('indicator table study gives the chart selection back after each symbol and stops when it cannot', async()=>{
+  for (const selectable of [true,false]) {
+    let active=0;
+    const selected=[];
+    const f=fixture({setActiveChart:async index=>{selected.push(index);if(selectable)active=index;}});
+    const {getChartContext,setSymbol,setResolution}=f.tv;
+    f.tv.getChartContext=async()=>({...await getChartContext(),activeChartIndex:active});
+    f.tv.setSymbol=async(symbol,index)=>{active=index;return setSymbol(symbol,index);};
+    f.tv.setResolution=async(resolution,index)=>{active=index;return setResolution(resolution,index);};
+    const result=await runIndicatorTableStudy(f.tv,{...request,confirm:true},f.timing);
+    assert.deepEqual(f.charts,f.original);
+    if (selectable) {
+      assert.equal(result.status,'complete');
+      assert.deepEqual([selected,active],[[0,0],0]);
+    } else {
+      assert.equal(result.status,'aborted');
+      assert.deepEqual([result.processed,result.remaining],[1,1]);
+      assert.deepEqual(result.jobs[0].cleanup.errors,['the chart selection was not restored: chart 0 is not selected']);
+      assert.equal(result.jobs[0].chartRestored,false);
+    }
+  }
+});
