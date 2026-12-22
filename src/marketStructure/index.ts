@@ -137,6 +137,7 @@ export function analyzeMarketStructure(input: MarketStructureInput): MarketStruc
       "Descriptive structure from confirmed native OHLCV pivots. Labels describe what the bars did, not what they will do.",
       "No indicator, volume profile, order flow, resampling or forward fill is used; the signature is only as fresh as the last closed bar.",
       "Level scores rank evidence carried by a level, not the probability that it holds on the next test.",
+      "The newest swings are provisional: a later pivot of the same kind or a changed ATR noise threshold can replace one, and a break measured from it is then no longer reported.",
     ],
   };
 }

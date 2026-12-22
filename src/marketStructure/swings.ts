@@ -45,7 +45,7 @@ export type SwingAnalysis = {
 };
 
 export const SWING_RULE = Object.freeze({
-  version: "confirmed_swings_v1",
+  version: "confirmed_swings_v2",
   atr_period: 14,
   min_swing_change_atr: 0.5,
 });
@@ -62,7 +62,8 @@ type Options = {
  * the more extreme one replaces the earlier one, because the earlier extreme was not a turning
  * point once price went further. Opposite-kind pivots whose displacement is below
  * `minSwingChangeAtr` ATRs are dropped as noise before labelling, so a label always describes a
- * move wide enough to be visible rather than a one-tick wiggle.
+ * move wide enough to be visible rather than a one-tick wiggle. The two same-kind pivots around
+ * such a wiggle belong to one leg and are merged into the more extreme one as well.
  */
 export function buildSwingStructure(
   pivots: ConfirmedPivot[],
@@ -108,18 +109,17 @@ export function buildSwingStructure(
       kept.push(pivot);
       continue;
     }
-    const displacement = Math.abs(pivot.price - previous.price);
-    if (threshold > 0 && displacement < threshold) {
-      // Replace the previous swing with this later one only when it is more extreme in its own
-      // direction; otherwise the whole wiggle is noise and neither pivot is a turning point.
+    if (pivot.kind === previous.kind) {
+      // The opposite pivot between these two was dropped, so both sit on one leg. Only its extreme
+      // is a turning point, however far apart the two prices are.
       filtered++;
-      const previousKind = previous.kind === "swing_high" ? "high" : "low";
-      const currentKind = pivot.kind === "swing_high" ? "high" : "low";
-      if (previousKind === currentKind) {
-        const moreExtreme =
-          currentKind === "high" ? pivot.price > previous.price : pivot.price < previous.price;
-        if (moreExtreme) kept[kept.length - 1] = pivot;
-      }
+      const moreExtreme =
+        pivot.kind === "swing_high" ? pivot.price > previous.price : pivot.price < previous.price;
+      if (moreExtreme) kept[kept.length - 1] = pivot;
+      continue;
+    }
+    if (threshold > 0 && Math.abs(pivot.price - previous.price) < threshold) {
+      filtered++;
       continue;
     }
     kept.push(pivot);

@@ -349,3 +349,60 @@ test("a trade plan is refused right after the last higher low is lost", () => {
   assert.deepEqual([plan.status, plan.reason], ["no_plan", "fresh_opposing_break"], plan.reason_detail);
   assert.equal(plan.structure.latest_break.level, 109.95);
 });
+
+// Flat bars with a true range of 10, so the ATR is 10 and a turn below 5 is noise.
+const TEN_ATR = Array.from({ length: 40 }, (_, index) => bar(index, 100, 105, 95, 100));
+const pivot = (kind, index, price) => ({
+  kind, price, bar_index: index, bar_time: TEN_ATR[index].time, bar_open_at: TEN_ATR[index].timeIso,
+  confirmed_at: TEN_ATR[index + 4].timeIso, confirmed_index: index + 4,
+});
+const high = (index, price) => pivot("swing_high", index, price);
+const low = (index, price) => pivot("swing_low", index, price);
+const swingRows = (analysis) => analysis.swings.map((swing) => [swing.label, swing.bar_index, swing.price]);
+
+test("two highs around a turn that is noise are one swing at the higher one", () => {
+  const result = buildSwingStructure([low(2, 80), high(6, 110), low(10, 107), high(14, 130), low(18, 100)], TEN_ATR);
+  assert.equal(result.atr, 10);
+  assert.deepEqual(swingRows(result), [["L", 2, 80], ["H", 14, 130], ["HL", 18, 100]]);
+  // Distances are measured from the opposite swing, not from the merged high.
+  assert.deepEqual(result.swings.map((swing) => [swing.bars_since_opposite, swing.displacement_atr]), [[null, null], [12, 5], [4, 3]]);
+  assert.deepEqual([result.counts.noise_pivots_filtered, result.counts.kept_swings], [2, 3]);
+  assert.ok(result.quality_issues.includes("noise_pivots_filtered:2"));
+  assert.equal(result.rule.version, "confirmed_swings_v2");
+});
+
+test("two lows around a turn that is noise are one swing at the lower one", () => {
+  const result = buildSwingStructure([high(2, 130), low(6, 100), high(10, 103), low(14, 80), high(18, 110)], TEN_ATR);
+  assert.deepEqual(swingRows(result), [["H", 2, 130], ["L", 14, 80], ["LH", 18, 110]]);
+});
+
+test("a later pivot of the same kind that is not more extreme leaves the swing where it is", () => {
+  // 110 is two ATR below 130, but no real turn lies between them.
+  const far = buildSwingStructure([high(6, 130), low(10, 127), high(14, 110), low(18, 90)], TEN_ATR);
+  assert.deepEqual(swingRows(far), [["H", 6, 130], ["L", 18, 90]]);
+  const equal = buildSwingStructure([high(6, 130), low(10, 127), high(14, 130), low(18, 90)], TEN_ATR);
+  assert.deepEqual(swingRows(equal), [["H", 6, 130], ["L", 18, 90]]);
+  const lows = buildSwingStructure([low(6, 90), high(10, 93), low(14, 110), high(18, 130)], TEN_ATR);
+  assert.deepEqual(swingRows(lows), [["L", 6, 90], ["H", 18, 130]]);
+});
+
+test("a merged high does not count as a higher high against its own leg", () => {
+  // Highs 150 and 145, lows 120 and 110. The 130 before the noise would have made 145 a higher high.
+  const result = buildSwingStructure([high(2, 150), low(6, 120), high(10, 130), low(14, 127), high(18, 145), low(22, 110)], TEN_ATR);
+  assert.deepEqual(swingRows(result), [["H", 2, 150], ["L", 6, 120], ["LH", 18, 145], ["LL", 22, 110]]);
+  assert.equal(result.state, "bearish");
+});
+
+test("a turn of exactly the noise threshold is kept", () => {
+  const result = buildSwingStructure([low(2, 80), high(6, 110), low(10, 105), high(14, 130)], TEN_ATR);
+  assert.deepEqual(swingRows(result), [["L", 2, 80], ["H", 6, 110], ["HL", 10, 105], ["HH", 14, 130]]);
+});
+
+test("a price series with a one-tick pullback alternates from its pivots to its swings", () => {
+  const bars = seriesFrom([120, 100, 130, 129, 150, 125, 145, 140]);
+  const { pivots } = pivotsOf(bars);
+  assert.deepEqual(pivots.filter((row) => row.kind === "swing_high").map((row) => row.price), [130.05, 150.05, 145.05]);
+  const { swings } = buildSwingStructure(pivots, bars);
+  assert.deepEqual(swings.map((swing) => [swing.kind, swing.price]), [["low", 99.95], ["high", 150.05], ["low", 124.95], ["high", 145.05]]);
+  assert.ok(analyzeMarketStructure({ symbol: "OANDA:EURUSD", timeframe: "15", bars }).limitations.some((text) => text.startsWith("The newest swings are provisional")));
+});
