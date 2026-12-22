@@ -28,7 +28,10 @@ export type BreakAnalysis = {
   events: StructureBreak[];
   latest: StructureBreak | null;
   state_before_latest: StructureState | null;
-  /** Nearest unbroken confirmed swing in each direction, i.e. where the next break would be. */
+  /**
+   * The last confirmed swing in each direction while no close has broken it, i.e. where the next
+   * break would be. Null after a break until a new swing is confirmed.
+   */
   pending: {
     above: { price: number; swing_id: string } | null;
     below: { price: number; swing_id: string } | null;
@@ -37,7 +40,7 @@ export type BreakAnalysis = {
 };
 
 export const BREAK_RULE = Object.freeze({
-  version: "structure_breaks_v1",
+  version: "structure_breaks_v2",
   trigger: "closed bar close strictly beyond the most recent confirmed unbroken swing",
   one_event_per_swing: "a swing can produce at most one break event; a later swing replaces it",
 });
@@ -76,14 +79,16 @@ export function buildStructureBreaks(
 
   for (let index = 0; index < bars.length; index++) {
     const bar = bars[index];
-    // Swings become usable only once their confirmation bar has opened.
+    // Swings become usable only once their confirmation bar has opened. A later swing always
+    // replaces an earlier one, also when it is less extreme: the higher low of an uptrend is the
+    // low whose loss is a CHoCH, and waiting for an older, lower one would miss the reversal.
     while (pointer < ordered.length && Date.parse(ordered[pointer].confirmed_at) <= Date.parse(bar.timeIso)) {
       const swing = ordered[pointer++];
       if (swing.kind === "high") {
-        if (lastUnbrokenHigh === null || swing.price > lastUnbrokenHigh.price) lastUnbrokenHigh = swing;
+        lastUnbrokenHigh = swing;
         confirmedHighs.push(swing);
       } else {
-        if (lastUnbrokenLow === null || swing.price < lastUnbrokenLow.price) lastUnbrokenLow = swing;
+        lastUnbrokenLow = swing;
         confirmedLows.push(swing);
       }
     }

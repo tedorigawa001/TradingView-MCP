@@ -11658,7 +11658,7 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       description:
         "Read confirmed market structure from closed native OHLCV: alternating swing highs/lows " +
         "labelled HH/HL/LH/LL, horizontal support/resistance levels with touch and rejection counts, " +
-        "BOS/CHoCH events and the nearest unbroken swing in each direction. A pivot is reported only " +
+        "BOS/CHoCH events and the last confirmed swing in each direction while it is unbroken. A pivot is reported only " +
         "once the bar after its right flank exists, so nothing here looks ahead. It writes nothing; " +
         "a timeframe that is not displayed needs confirm=true for a temporary switch. " +
         "Analysis only — not a signal and not an order.",
@@ -11692,7 +11692,9 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "filtered by 1h/4h structural bias, and refuse with a stated reason when the setup is not " +
         "there (no directional structure, stop inside one ATR, first target below the reward/risk " +
         "floor after spread, counter-bias, invalidated structure). Every price carries its basis. " +
-        "Returns both a market-on-confirmation and a limit-at-retest entry when either applies. " +
+        "Returns both a market-on-confirmation and a limit-at-retest entry when either applies; a retest " +
+        "limit whose stop is inside the noise is left out, and a second target at or below zero is too, " +
+        "each with a warning. " +
         "Analysis only: no order is placed, nothing is automated.",
       inputSchema: z.object({
         symbol: SYMBOL_SCHEMA,

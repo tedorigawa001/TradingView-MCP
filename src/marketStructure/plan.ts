@@ -209,9 +209,9 @@ export const TRADE_PLAN_RULE_SPECS: Readonly<Record<keyof TradePlanRules, TradeP
   stop_buffer_atr: { default: 0.25, min: 0, max: 5, integer: false,
     description: "Distance of the stop beyond the invalidating swing, in ATR. The spread stays the floor." },
   min_stop_atr: { default: 1, min: 0, max: 10, integer: false,
-    description: "Refuse the plan when the stop is closer to the entry than this many ATR." },
+    description: "Refuse the plan when the stop is closer to the entry than this many ATR. A retest limit that close is left out." },
   min_stop_spreads: { default: 3, min: 0, max: 50, integer: false,
-    description: "Refuse the plan when the stop is closer to the entry than this many spreads." },
+    description: "Refuse the plan when the stop is closer to the entry than this many spreads. A retest limit that close is left out." },
   max_stop_atr: { default: 6, min: 0.1, max: 50, integer: false,
     description: "Warn when the stop is wider than this many ATR." },
   chase_atr: { default: 1.5, min: 0, max: 20, integer: false,
@@ -342,8 +342,9 @@ function confidenceOf(input: {
  *
  * The stop is always beyond the swing that would invalidate the idea, never a fixed pip count.
  * Targets are the nearest opposing confirmed levels, and the plan is refused when the first one
- * does not clear the reward/risk floor after costs. Nothing here sizes a position unless the
- * caller supplies account equity, and nothing here can place an order.
+ * does not clear the reward/risk floor after costs. Every price of a plan is above zero, as the
+ * analysed bars are: a wide stop can put a measured move below it. Nothing here sizes a position
+ * unless the caller supplies account equity, and nothing here can place an order.
  */
 export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   const { applied: rules, overridden } = resolveTradePlanRules(input.rules);
@@ -549,6 +550,9 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
 
   const buffer = Math.max(atr * rules.stop_buffer_atr, spread ?? 0);
   const stopPrice = direction === "long" ? stopSwing.price - buffer : stopSwing.price + buffer;
+  if (stopPrice <= 0) {
+    return noPlan("invalid_stop_geometry", `the stop would be ${stopPrice.toFixed(5)}, at or below zero`, direction);
+  }
 
   // Entry: market only once the break is fact; otherwise a limit at the level that would confirm it.
   const brokeAlready = direction === "long" ? lastClose > breakLevel : lastClose < breakLevel;
@@ -574,7 +578,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
     ? entryOf("market", lastClose, "last closed bar close, after the break", null)
     : null;
   const limitPrice = breakLevel;
-  const limitEntry =
+  const retestEntry =
     direction === "long"
       ? limitPrice < lastClose ? entryOf("limit", limitPrice, "retest of the broken swing high", null) : null
       : limitPrice > lastClose ? entryOf("limit", limitPrice, "retest of the broken swing low", null) : null;
@@ -591,6 +595,11 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
           : `requires a ${input.timeframe} close below ${breakLevel}`,
       );
 
+  // The retest sits nearer the stop than the market entry, so it needs the noise check of its own.
+  const minimumRisk = Math.max(atr * rules.min_stop_atr, (spread ?? 0) * rules.min_stop_spreads);
+  const retestInsideNoise = retestEntry !== null && retestEntry.risk_distance < minimumRisk;
+  const limitEntry = retestInsideNoise ? null : retestEntry;
+
   const primary = marketEntry ?? limitEntry ?? conditionalEntry;
   if (primary === null) {
     return noPlan(
@@ -601,7 +610,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   }
   const riskDistance = primary.risk_distance;
   const riskAtr = riskDistance / atr;
-  if (riskDistance < Math.max(atr * rules.min_stop_atr, (spread ?? 0) * rules.min_stop_spreads)) {
+  if (riskDistance < minimumRisk) {
     return noPlan(
       "stop_inside_noise",
       `stop distance ${riskDistance.toFixed(5)} is below ${rules.min_stop_atr} ATR ` +
@@ -613,6 +622,7 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
     warnings.push(`stop_wide:${riskAtr.toFixed(1)}_atr`);
   }
   if (chase) warnings.push("market_entry_chasing_extension");
+  if (retestInsideNoise) warnings.push("retest_limit_omitted_stop_inside_noise");
 
   const candidates = targetCandidates(analysis.levels.levels, primary.price, direction, atr, rules);
   const picked: KeyLevel[] = [];
@@ -647,6 +657,15 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
   if (!Number.isFinite(tp1.price) || (direction === "long" ? tp1.price <= primary.price : tp1.price >= primary.price)) {
     return noPlan("invalid_target_geometry", "tp1 does not sit beyond the entry in the trade direction", direction);
   }
+  if (tp1.price <= 0) {
+    return noPlan(
+      "invalid_target_geometry",
+      `tp1 would be ${tp1.price.toFixed(5)}, at or below zero, with the stop ${riskAtr.toFixed(1)} ATR from the entry`,
+      direction,
+    );
+  }
+  const secondTarget = tp2.price > 0;
+  if (!secondTarget) warnings.push("second_target_omitted_not_above_zero");
 
   const toTarget = (label: "tp1" | "tp2", target: { price: number; basis: string; level: KeyLevel | null }, allocation: number): PlanTarget => {
     const reward = direction === "long" ? target.price - primary.price : primary.price - target.price;
@@ -694,7 +713,9 @@ export function buildTradePlan(input: TradePlanInput): TradePlanResult {
     };
   };
 
-  const rawTargets = [toTarget("tp1", tp1, 50), toTarget("tp2", tp2, 50)];
+  const rawTargets = secondTarget
+    ? [toTarget("tp1", tp1, 50), toTarget("tp2", tp2, 50)]
+    : [toTarget("tp1", tp1, 100)];
   const firstRr = rawTargets[0].cost_adjusted_r ?? rawTargets[0].r_multiple ?? 0;
   if (firstRr < minRr) {
     return noPlan(

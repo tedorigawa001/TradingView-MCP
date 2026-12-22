@@ -158,7 +158,7 @@ These five tools exist to answer one question — what is the entry, the stop an
 
 | Tool | Description |
 |---|---|
-| `get_market_structure` | Confirmed pivots, alternating swings labelled HH/HL/LH/LL, support/resistance levels with touch and rejection counts, BOS/CHoCH events, and the nearest unbroken swing in each direction |
+| `get_market_structure` | Confirmed pivots, alternating swings labelled HH/HL/LH/LL, support/resistance levels with touch and rejection counts, BOS/CHoCH events, and the last confirmed swing in each direction while it is unbroken |
 | `get_trade_plan` | Entry (market-on-confirmation and limit-at-retest, priced separately), stop beyond the invalidating swing, two targets at the nearest opposing levels, cost-adjusted R, breakeven win rate, optional position size — or a refusal with the reason |
 | `draw_trade_plan_on_chart` | Draws that plan and/or the structure behind it — entry/stop/target lines, HH/HL/LH/LL swing labels, scored support/resistance zones, BOS/CHoCH markers, swing trendlines — and verifies the shapes appeared; `confirm_chart_switch:true` permits timeframe switching and `confirm:true` separately permits drawing |
 | `get_chart_annotations` | Which analysis drawing this server owns on a chart, how much of it is still there, and which ids went missing |
@@ -174,7 +174,7 @@ Every evaluated plan, including `no_plan`, returns `plan.settings` and `plan.set
 
 The registry assigns a pip size of 0.01 and quote currency JPY to `OANDA:GBPJPY`, `FX_IDC:GBPJPY` and `FXTF:GBPJPY`. Each feed keeps its own symbol in the settings digest. The registry leaves the tick size unset for FX_IDC and FXTF. It never infers a contract from a ticker suffix.
 
-Check `plan.warnings` even on refusals. With `pip_size_unavailable`, pip distances are null and the one-ATR target warning still uses price distances. When sizing is requested, `quote_currency_unavailable` means the registry lacks the currency and `quote_currency_mismatch` means the supplied currency conflicts with it. Both leave sizing unavailable. This tool only sizes positions when the verified quote currency matches the account currency.
+Check `plan.warnings` even on refusals. With `pip_size_unavailable`, pip distances are null and the one-ATR target warning still uses price distances. When sizing is requested, `quote_currency_unavailable` means the registry lacks the currency and `quote_currency_mismatch` means the supplied currency conflicts with it. Both leave sizing unavailable. This tool only sizes positions when the verified quote currency matches the account currency. `retest_limit_omitted_stop_inside_noise` means the retest entry was left out because its stop would be closer than `min_stop_atr` or `min_stop_spreads` allow; the market entry stands. `second_target_omitted_not_above_zero` means the second measured move would end at or below zero, so tp1 carries the whole allocation; a first target or a stop there refuses the plan.
 
 | Rule | Default | Range | Meaning |
 |---|---|---|---|
@@ -182,8 +182,8 @@ Check `plan.warnings` even on refusals. With `pip_size_unavailable`, pip distanc
 | `opposing_break_block_bars` | 3 | 0 to 50 | Refuse the plan when a break against its direction is at most this many bars old. |
 | `fresh_break_bars` | 60 | 1 to 500 | A break in the plan's direction at most this many bars old counts as fresh in the confidence score. |
 | `stop_buffer_atr` | 0.25 | 0 to 5 | Distance of the stop beyond the invalidating swing, in ATR. The spread stays the floor. |
-| `min_stop_atr` | 1 | 0 to 10 | Refuse the plan when the stop is closer to the entry than this many ATR. |
-| `min_stop_spreads` | 3 | 0 to 50 | Refuse the plan when the stop is closer to the entry than this many spreads. |
+| `min_stop_atr` | 1 | 0 to 10 | Refuse the plan when the stop is closer to the entry than this many ATR. A retest limit that close is left out. |
+| `min_stop_spreads` | 3 | 0 to 50 | Refuse the plan when the stop is closer to the entry than this many spreads. A retest limit that close is left out. |
 | `max_stop_atr` | 6 | 0.1 to 50 | Warn when the stop is wider than this many ATR. |
 | `chase_atr` | 1.5 | 0 to 20 | Flag a market entry as chasing when price is more than this many ATR beyond the break level. |
 | `target_min_distance_atr` | 0.25 | 0 to 10 | A level qualifies as a target only when it is more than this many ATR beyond the entry. |

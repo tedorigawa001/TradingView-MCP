@@ -300,3 +300,52 @@ test("position size is omitted without account equity and computed with it", () 
   assert.ok(sized.size.quantity > 0);
   assert.ok(sized.size.estimated_loss_at_stop <= sized.size.risk_amount + 1e-6);
 });
+
+const breaksOf = (bars) => buildStructureBreaks(buildSwingStructure(pivotsOf(bars).pivots, bars).swings, bars);
+const breakRows = (result) => result.events.map((event) => [event.direction, event.kind, event.structural_context, event.level]);
+
+test("a close through the last higher low is a CHoCH while an older, lower low still holds", () => {
+  // Lows 103.95 and 109.95, then a fall that ends at 107: only the last low is lost. The series
+  // ends before 107 can be confirmed as a low itself.
+  const result = breaksOf(seriesFrom([100, 110, 104, 118, 110, 126, 107, 107.4]).slice(0, -2));
+  assert.deepEqual(breakRows(result).at(-1), ["bearish", "choch", "reversal", 109.95]);
+  assert.equal(result.events.filter((event) => event.direction === "bearish").length, 1);
+  assert.equal(result.latest.state_before, "bullish");
+  assert.equal(result.pending.below, null, "nothing is pending until a new low is confirmed");
+  assert.equal(result.pending.above.price, 126.05);
+  assert.equal(result.rule.version, "structure_breaks_v2");
+});
+
+test("a close through the last lower high is a CHoCH while an older, higher high still holds", () => {
+  const result = breaksOf(seriesFrom([200, 190, 196, 182, 190, 174, 193, 192.6]).slice(0, -2));
+  assert.deepEqual(breakRows(result).at(-1), ["bullish", "choch", "reversal", 190.05]);
+  assert.equal(result.events.filter((event) => event.direction === "bullish").length, 1);
+  assert.equal(result.latest.state_before, "bearish");
+  assert.equal(result.pending.above, null, "nothing is pending until a new high is confirmed");
+  assert.equal(result.pending.below.price, 173.95);
+});
+
+test("the pending swings are the last confirmed ones, not the most extreme ones", () => {
+  const rising = breaksOf(seriesFrom([100, 110, 104, 118, 110, 126, 116, 122]));
+  assert.deepEqual([rising.pending.below.price, rising.pending.above.price], [115.95, 126.05]);
+  const falling = breaksOf(seriesFrom([200, 190, 196, 182, 190, 174, 184, 178]));
+  assert.deepEqual([falling.pending.above.price, falling.pending.below.price], [184.05, 173.95]);
+});
+
+test("one fall through several older lows is one break, and the next one needs a new swing", () => {
+  // The fall from 126 to 98 passes the lows 109.95 and 103.95; the bounce to 106 confirms a new low.
+  const once = breaksOf(seriesFrom([100, 110, 104, 118, 110, 126, 98, 106]));
+  assert.deepEqual(breakRows(once).filter(([direction]) => direction === "bearish"), [["bearish", "choch", "reversal", 109.95]]);
+  const again = breaksOf(seriesFrom([100, 110, 104, 118, 110, 126, 98, 106, 90, 91]));
+  assert.deepEqual(breakRows(again).filter(([direction]) => direction === "bearish").map((row) => row[3]), [109.95, 97.95]);
+});
+
+test("a trade plan is refused right after the last higher low is lost", () => {
+  // Same shape; the bar that closes at 106 is the break, two bars before the end.
+  const bars = seriesFrom([100, 110, 104, 118, 110, 126, 106, 106.5]).slice(0, -2);
+  const analysis = analyzeMarketStructure({ symbol: "OANDA:EURUSD", timeframe: "15", bars });
+  assert.equal(analysis.swings.state, "bullish");
+  const plan = buildTradePlan(bullishPlanInput({ bars, quote: null }));
+  assert.deepEqual([plan.status, plan.reason], ["no_plan", "fresh_opposing_break"], plan.reason_detail);
+  assert.equal(plan.structure.latest_break.level, 109.95);
+});

@@ -10,6 +10,7 @@ import {
   buildTradePlan,
   resolveTradePlanRules,
 } from "../../build/marketStructure/plan.js";
+import { buildPlanAnnotations } from "../../build/chartAnnotations.js";
 import { buildTradePlanForChart } from "../../build/marketStructure/service.js";
 
 const BASE_TIME = 1_700_000_000;
@@ -453,4 +454,103 @@ test("settings digest covers all 64 combinations including refusals and ignores 
     assert.notEqual(digest(change), digest({}), JSON.stringify(change));
   }
   assert.equal(digest({ account }), digest({ account: { ...account, quote_currency: "USD" } }));
+});
+
+// The same bars with round numbers, so a limit of a rule can be hit exactly: the ATR is 10, the
+// entry 132, the broken level 110 and the invalidating low 100. Without a buffer the stop is 100.
+const round = (change = () => {}) => ({
+  quote: null,
+  analysis: analysisWith((copy) => {
+    copy.atr = 10;
+    copy.levels.levels = [];
+    copy.swings.last_low.price = 100;
+    copy.breaks.latest.level = 110;
+    change(copy);
+  }),
+});
+const RETEST_OMITTED = "retest_limit_omitted_stop_inside_noise";
+const SECOND_OMITTED = "second_target_omitted_not_above_zero";
+
+test("a retest limit whose stop is inside the noise is left out, and the market entry stands", () => {
+  const rules = { stop_buffer_atr: 0 };
+  const kept = buildTradePlan(input({ ...round(), rules }));
+  assert.equal(kept.entries.limit.price, 110);
+  assert.equal(kept.entries.limit.risk_distance, 10, "exactly one ATR is enough");
+  assert.equal(kept.warnings.includes(RETEST_OMITTED), false);
+
+  const omitted = buildTradePlan(input({ ...round((copy) => { copy.breaks.latest.level = 109; }), rules }));
+  assert.equal(omitted.status, "plan");
+  assert.equal(omitted.entries.limit, null);
+  assert.ok(omitted.warnings.includes(RETEST_OMITTED), JSON.stringify(omitted.warnings));
+  assert.deepEqual([omitted.stop, omitted.targets], [kept.stop, kept.targets]);
+  assert.deepEqual([omitted.entries.market.price, omitted.entries.market.risk_distance], [132, 32]);
+  assert.notEqual(omitted.plan_id, kept.plan_id);
+});
+
+test("both noise rules apply to the retest limit", () => {
+  // Unchanged fixture: the market entry is 5.72 ATR from the stop, the retest limit 4.09 ATR.
+  const limit = (overrides) => buildTradePlan(input(overrides)).entries.limit;
+  assert.equal(limit({}).price, BREAK_LEVEL);
+  assert.equal(limit({ rules: { min_stop_atr: 4 } }).price, BREAK_LEVEL);
+  assert.equal(limit({ rules: { min_stop_atr: 5 } }), null);
+  // With a 2.0 spread the stop is 109.95: the market entry is 11.0 spreads away, the limit 8.05.
+  const wide = { quote: quote(131, 133) };
+  assert.equal(limit({ ...wide, rules: { min_stop_spreads: 8 } }).price, BREAK_LEVEL);
+  assert.equal(limit({ ...wide, rules: { min_stop_spreads: 9 } }), null);
+});
+
+// A falling staircase: the last close 100 is below the swing low 114.95, and the last confirmed
+// swing high is 128.05. A short's measured moves run towards zero.
+const FALLING = seriesFrom([200, 170, 190, 140, 165, 115, 128, 100]);
+function shortPlan(stopSwing, rules = {}, overrides = {}) {
+  const analysis = analyzeMarketStructure({ symbol: SYMBOL, timeframe: "15", bars: FALLING });
+  assert.equal(analysis.swings.state, "bearish");
+  assert.equal(analysis.swings.last_high.price, 128.05);
+  if (stopSwing !== null) analysis.swings.last_high.price = stopSwing;
+  return buildTradePlan(input({
+    bars: FALLING, analysis, higherTimeframes: [], quote: null,
+    rules: { stop_buffer_atr: 0, target_min_level_score: 100, ...rules }, ...overrides,
+  }));
+}
+
+test("a first target at or below zero refuses the plan", () => {
+  for (const [stopSwing, price] of [[150, "0.00000"], [170, "-40.00000"]]) {
+    const plan = shortPlan(stopSwing);
+    assert.deepEqual([plan.status, plan.reason, plan.direction], ["no_plan", "invalid_target_geometry", "short"]);
+    assert.match(plan.reason_detail, new RegExp(`^tp1 would be ${price}, at or below zero, with the stop [\\d.]+ ATR from the entry$`));
+    assert.deepEqual([plan.targets, plan.stop], [[], null]);
+  }
+});
+
+test("a second target at or below zero is left out and tp1 carries the whole allocation", () => {
+  const two = shortPlan(124);
+  assert.deepEqual(two.targets.map((target) => [target.label, target.price, target.allocation_percent]), [["tp1", 52, 50], ["tp2", 4, 50]]);
+  assert.equal(two.warnings.includes(SECOND_OMITTED), false);
+
+  for (const [stopSwing, first] of [[125, 50], [149, 2]]) {
+    const plan = shortPlan(stopSwing);
+    assert.equal(plan.status, "plan");
+    assert.deepEqual(plan.targets.map((target) => [target.label, target.price, target.allocation_percent]), [["tp1", first, 100]]);
+    assert.ok(plan.warnings.includes(SECOND_OMITTED), JSON.stringify(plan.warnings));
+    assert.equal(plan.risk_reward.gross, 2);
+  }
+
+  // The real series, with the default buffer and nothing replaced.
+  const natural = shortPlan(null, { stop_buffer_atr: 0.25 });
+  assert.equal(natural.targets.length, 1);
+  assert.ok(natural.targets[0].price > 0);
+  const drawn = buildPlanAnnotations(natural, { symbol: SYMBOL, timeframe: "15", chartIndex: 0, anchorTime: BASE_TIME, pipSize: 0.0001 });
+  assert.deepEqual(drawn.specs.map((spec) => spec.key), ["plan:entry", "plan:stop", "plan:tp1"]);
+  assert.match(drawn.specs.at(-1).text, / · 100%$/);
+});
+
+test("a stop at or below zero refuses the plan", () => {
+  const at = (low) => buildTradePlan(input({ ...round((copy) => { copy.swings.last_low.price = low; }) }));
+  // The buffer is a quarter of the ATR of 10.
+  for (const [low, price] of [[2.5, "0.00000"], [2, "-0.50000"]]) {
+    const plan = at(low);
+    assert.deepEqual([plan.status, plan.reason], ["no_plan", "invalid_stop_geometry"]);
+    assert.equal(plan.reason_detail, `the stop would be ${price}, at or below zero`);
+  }
+  assert.deepEqual([at(3).status, at(3).stop.price], ["plan", 0.5]);
 });
