@@ -23,7 +23,7 @@ import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.
 import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
 import { runStrategyMonteCarlo, strategyMonteCarloSchema } from "./strategyMonteCarlo.js";
 import { analyzeStrategyTradeDependence, tradeDependenceSchema, StrategyOutcomeStore,
-  strategyDeltaSchema, explainStrategyDelta } from "./strategyTradeDependence.js";
+  strategyDeltaSchema, explainStrategyDelta, analyzeParameterStability, parameterStabilitySchema } from "./strategyTradeDependence.js";
 import { analyzeStrategyContribution, strategyContributionSchema } from "./strategyContribution.js";
 import { stressStrategyCosts, strategyCostStressSchema } from "./strategyCostStress.js";
 import { checkReplayScenario, replayScenarioSchema } from "./replayScenario.js";
@@ -6727,6 +6727,20 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     },
     async input => {
       try { return jsonResult(analyzeStrategyContribution(input), true); }
+      catch (error) { return errorResult(error); }
+    },
+  );
+
+  server.registerTool(
+    "analyze_parameter_stability",
+    {
+      description: "Freeze a parameter grid and criteria with action plan, then analyze immutable outcome ledgers. " +
+        "Reports net profit, drawdown, neighbors, jumps and robustness across periods and booked exclusions.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: parameterStabilitySchema,
+    },
+    async input => {
+      try { return jsonResult(await analyzeParameterStability(input, strategyOutcomes), true); }
       catch (error) { return errorResult(error); }
     },
   );

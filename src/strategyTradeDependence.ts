@@ -375,3 +375,196 @@ export async function explainStrategyDelta(raw:z.input<typeof strategyDeltaSchem
     unresolvedIds,exclusions:unresolvedIds.length ? null : exclusions,
     total:rows.length,offset,nextOffset:offset+limit<rows.length ? offset+limit : null,rows:rows.slice(offset,offset+limit)};
 }
+
+// Parameter stability over the same immutable opportunity ledgers as explain_strategy_delta.
+const label=z.string().min(1).max(64).refine(s=>s===s.trim());
+const axis=z.strictObject({
+  name:label,
+  values:z.array(z.number().finite()).min(3).max(256)
+    .refine(xs=>xs.every((x,i)=>!i || x>xs[i-1]),"axis must be strictly increasing"),
+});
+const period=z.strictObject({name:label,fromMs:money.positive(),toMs:money.positive()});
+const exclusion=z.strictObject({name:label,ids:z.array(z.string().min(1).max(128)).min(1).max(32)});
+const planSchema=z.strictObject({
+  baselineId:side.shape.sourceSha256,x:axis,y:axis.optional(),
+  criteria:z.strictObject({
+    minTrades:money.min(1).max(500),minImprovementMinor:money,maxDrawdownIncreaseMinor:money,
+    netJumpMinor:money.positive(),drawdownJumpMinor:money.positive(),
+  }),
+  periods:z.array(period).max(12).default([]),
+  exclusions:z.array(exclusion).max(8).default([]),
+});
+const trialSchema=z.union([
+  z.strictObject({index:money.nonnegative(),artifactId:side.shape.sourceSha256}),
+  z.strictObject({index:money.nonnegative(),failure:label}),
+]);
+export const parameterStabilitySchema=z.strictObject({
+  action:z.enum(["plan","analyze"]),plan:planSchema,expectedPlanSha256:side.shape.sourceSha256.optional(),
+  trials:z.array(trialSchema).max(256).optional(),
+  offset:money.min(0).max(255).optional(),limit:money.min(1).max(20).optional(),
+}).refine(q=>q.action==="plan"
+  ? q.trials===undefined && !q.expectedPlanSha256 && q.offset===undefined && q.limit===undefined
+  : q.trials!==undefined && !!q.expectedPlanSha256,"plan first, then supply its hash and trials");
+
+type Plan=z.infer<typeof planSchema>;
+type Trial=z.infer<typeof trialSchema>;
+type Metrics=ReturnType<typeof metrics>;
+const method="parameter_stability_v1";
+
+
+function validatePlan(plan:Plan,base:Book) {
+  if (plan.y?.name===plan.x.name || plan.x.values.length*(plan.y?.values.length??1)>256)
+    throw Error("duplicate axes or grid exceeds 256 cells");
+  const names=new Set(["all"]);
+  let end=base.scope.fromMs;
+  for (const p of plan.periods) {
+    if (names.has(p.name) || p.fromMs<end || p.fromMs>=p.toMs || p.toMs>base.scope.toMs)
+      throw Error("duplicate, unordered or invalid period");
+    names.add(p.name);
+    end=p.toMs;
+  }
+  const known=new Set(base.trades.map(t=>t.id));
+  for (const e of plan.exclusions) {
+    if (names.has(e.name) || new Set(e.ids).size!==e.ids.length || e.ids.some(id=>!known.has(id)))
+      throw Error("duplicate or unknown exclusion");
+    names.add(e.name);
+  }
+}
+
+// Compare signal cohorts. Skips must be explicit, even in periods with no fills.
+function validateUniverse(base:Book,book:Book) {
+  if (JSON.stringify(base.scope)!==JSON.stringify(book.scope)) throw Error("scope mismatch");
+  const signals=new Map(book.trades.map(t=>[t.id,t]));
+  if (base.trades.length!==signals.size || base.trades.some(t=>{
+    const u=signals.get(t.id);
+    return !u || t.signalMs!==u.signalMs || (t.fill && u.fill &&
+      (t.fill.entryMs!==u.fill.entryMs || t.fill.direction!==u.fill.direction));
+  })) throw Error("opportunity mismatch");
+}
+
+function summarize(book:Book,plan:Plan) {
+  const filled=book.trades.flatMap(t=>t.fill?[{...t.fill,id:t.id,signalMs:t.signalMs}]:[]);
+  return [
+    metrics(filled),
+    ...plan.periods.map(p=>metrics(filled.filter(t=>t.signalMs>=p.fromMs && t.signalMs<p.toMs))),
+    ...plan.exclusions.map(e=>{
+      const excluded=new Set(e.ids);
+      return metrics(filled.filter(t=>!excluded.has(t.id)));
+    }),
+  ];
+}
+
+function compare(value:Metrics,ref:Metrics,c:Plan["criteria"]) {
+  const improvementMinor=money.parse(value.netProfitMinor-ref.netProfitMinor);
+  const drawdownIncreaseMinor=money.parse(value.maxDrawdownMinor-ref.maxDrawdownMinor);
+  const pass=Math.min(value.trades,ref.trades)>=c.minTrades &&
+    improvementMinor>=c.minImprovementMinor && drawdownIncreaseMinor<=c.maxDrawdownIncreaseMinor;
+  return {...value,improvementMinor,drawdownIncreaseMinor,pass};
+}
+type Checks=ReturnType<typeof compare>[];
+type Cell={status:"completed";artifactId:string;checks:Checks} |
+  {status:"untried"} | {status:"failed";failure:string};
+
+function average(values:number[]) {
+  if (!values.length) return null;
+  return Number(values.reduce((s,v)=>s+BigInt(v),0n))/values.length;
+}
+
+function neighborhood(index:number,cells:Cell[],plan:Plan) {
+  const width=plan.x.values.length,height=plan.y?.values.length??1;
+  const x=index%width,y=Math.floor(index/width),center=cells[index];
+  const missing:number[]=[],jumps:number[]=[],near:Checks[]=[];
+  const criteria=plan.criteria;
+  let outside=0;
+  for (const dy of height===1?[0]:[-1,0,1]) for (const dx of [-1,0,1]) {
+    if (!dx && !dy) continue;
+    if (x+dx<0 || x+dx>=width || y+dy<0 || y+dy>=height) { outside++; continue; }
+    const i=index+dy*width+dx;
+    const neighbor=cells[i];
+    if (neighbor.status!=="completed") { missing.push(i); continue; }
+    near.push(neighbor.checks);
+    if (center.status!=="completed") continue;
+    const a=center.checks[0],b=neighbor.checks[0];
+    if (Math.abs(a.netProfitMinor-b.netProfitMinor)>=criteria.netJumpMinor ||
+        Math.abs(a.maxDrawdownMinor-b.maxDrawdownMinor)>=criteria.drawdownJumpMinor) jumps.push(i);
+  }
+  const local=center.status==="completed"?[center.checks,...near]:[];
+  const complete=local.length>0 && !outside && !missing.length && !jumps.length;
+  const baseStable=complete && local.every(checks=>checks[0].pass);
+  const split=1+plan.periods.length;
+  const periodStable=baseStable && local.every(checks=>checks.slice(1,split).every(c=>c.pass));
+  const exclusionStable=baseStable && local.every(checks=>checks.slice(split).every(c=>c.pass));
+  return {index,x:plan.x.values[x],y:plan.y?.values[y]??null,...center,
+    neighbors:{count:near.length,outside,missing,jumps,
+      meanNetMinor:average(near.map(a=>a[0].netProfitMinor)),
+      meanDrawdownMinor:average(near.map(a=>a[0].maxDrawdownMinor)),
+      localMeanNetMinor:average(local.map(a=>a[0].netProfitMinor))},
+    baseStable,periodStable,exclusionStable,stable:periodStable && exclusionStable};
+}
+
+// Keep disconnected runs separate. A rectangular envelope can include failed cells.
+function ranges(indices:number[],width:number) {
+  const result:{first:number;last:number}[]=[];
+  for (const i of indices) {
+    const last=result.at(-1);
+    if (last && i%width && last.last+1===i) last.last=i;
+    else result.push({first:i,last:i});
+  }
+  return result;
+}
+
+export async function analyzeParameterStability(raw:z.input<typeof parameterStabilitySchema>,
+  store:Pick<StrategyOutcomeStore,"get">) {
+  const {action,plan,expectedPlanSha256,trials,limit=10,offset=0}=parameterStabilitySchema.parse(raw);
+  const width=plan.x.values.length,height=plan.y?.values.length??1,expectedTrials=width*height;
+  const planSha256=sha({method,plan});
+  if (action==="analyze" && expectedPlanSha256!==planSha256) throw Error("plan hash mismatch");
+  const indexed=new Map<number,Trial>();
+  for (const t of trials??[]) {
+    if (t.index>=expectedTrials || indexed.has(t.index)) throw Error("duplicate or out-of-grid index");
+    indexed.set(t.index,t);
+  }
+  if (offset>=expectedTrials) throw Error("offset outside grid");
+  const load=async (id:string)=>{
+    const data=await store.get(id);
+    if (sha(data)!==id) throw Error("outcome hash mismatch");
+    return data;
+  };
+  const base=await load(plan.baselineId);
+  validatePlan(plan,base);
+  const baseline=summarize(base,plan);
+  const header={method,planSha256,expectedTrials,plan,scope:base.scope,
+    scenarios:["all",...plan.periods.map(p=>p.name),...plan.exclusions.map(e=>e.name)],baseline};
+  if (action==="plan") return header;
+
+  const counts={expected:expectedTrials,completed:0,failed:0,untried:0};
+  const cells:Cell[]=[];
+  const cache=new Map<string,Checks>();
+  for (let index=0;index<expectedTrials;index++) {
+    const trial=indexed.get(index);
+    if (!trial) { cells.push({status:"untried"});counts.untried++;continue; }
+    if ("failure" in trial) { cells.push({status:"failed",failure:trial.failure});counts.failed++;continue; }
+    let checks=cache.get(trial.artifactId);
+    if (!checks) {
+      const data=await load(trial.artifactId);
+      validateUniverse(base,data);
+      checks=summarize(data,plan).map((m,i)=>compare(m,baseline[i],plan.criteria));
+      cache.set(trial.artifactId,checks);
+    }
+    cells.push({status:"completed",artifactId:trial.artifactId,checks});
+    counts.completed++;
+  }
+  const rows=cells.map((_,i)=>neighborhood(i,cells,plan));
+  const stableIndices=rows.filter(r=>r.stable).map(r=>r.index);
+  function matrix<T>(get:(cell:Cell)=>T) {
+    return Array.from({length:height},(_,i)=>cells.slice(i*width,(i+1)*width).map(get));
+  }
+  const heatmap={
+    netMinor:matrix(c=>c.status==="completed"?c.checks[0].netProfitMinor:null),
+    maxDrawdownMinor:matrix(c=>c.status==="completed"?c.checks[0].maxDrawdownMinor:null),
+    status:matrix(c=>c.status),
+  };
+  const runSha256=sha({planSha256,trials:[...indexed.values()].sort((a,b)=>a.index-b.index)});
+  return {...header,runSha256,counts,heatmap,stableIndices,stableRanges:ranges(stableIndices,width),
+    offset,nextOffset:offset+limit<rows.length?offset+limit:null,rows:rows.slice(offset,offset+limit)};
+}
