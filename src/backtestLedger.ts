@@ -5,6 +5,8 @@ import { lstat, mkdir, open, link, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { noFollowFlag, openExclusiveFile, posixModeEnforced, syncDirectoryEntry } from "./fsDurability.js";
+import { findConfirmedPivots } from "./marketStructure/pivots.js";
+import { buildSwingStructure } from "./marketStructure/swings.js";
 
 export const BACKTEST_LEDGER_MAX_BYTES = 32 * 1024 * 1024;
 const hashSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -303,6 +305,48 @@ const signalEvidenceSchema = z.strictObject({
 }).refine(x=>x.fromTime<x.toTime, "invalid signal window");
 
 type Candle = [time: number, open: number, high: number, low: number, close: number];
+type HourlyCandle = [...Candle, 60];
+const utcSecond=z.number().int().min(0).max(4_102_444_800);
+const releaseCalendar=z.strictObject({
+  sourceSha256:hashSchema,
+  timing:z.enum(["observed","release_time_proxy"]),
+  fromTime:utcSecond, toTime:utcSecond,
+  releases:z.array(z.strictObject({
+    id:signalSchema.shape.id, releasedAt:utcSecond, knownAt:utcSecond,
+  })).max(10000),
+}).refine(c=>c.fromTime<c.toTime && new Set(c.releases.map(e=>e.id)).size===c.releases.length &&
+  c.releases.every(e=>e.releasedAt>=c.fromTime && e.releasedAt<c.toTime && e.knownAt>=e.releasedAt &&
+    (c.timing==="observed" || e.knownAt===e.releasedAt)), "invalid event window, ID or availability");
+const featureEvidenceSchema = z.strictObject({
+  calendar:releaseCalendar.optional(),
+  hourly: z.strictObject({
+    sourceSha256: hashSchema,
+    bars: z.custom<HourlyCandle[]>(v=>Array.isArray(v) && v.length>0 && v.length<=150_000),
+  }).optional(),
+});
+
+function validateHours(hours: HourlyCandle[], minutes: Candle[], through: number) {
+  let prev=-1, j=0;
+  for (const bar of hours) {
+    if (!Array.isArray(bar) || bar.length!==6 || !bar.every(Number.isSafeInteger)) return "invalid H1 tuple";
+    const [time,o,h,l,c,count]=bar;
+    if (time<=prev || time%HOUR || time+HOUR>through || count!==60) return "invalid or incomplete H1";
+    if (l<1 || h>1e12 || h<Math.max(o,c) || l>Math.min(o,c)) return "invalid H1 range";
+    prev=time;
+    while (j<minutes.length && minutes[j][0]<time) j++;
+    const start=j;
+    let high=-Infinity, low=Infinity;
+    while (j<minutes.length && minutes[j][0]<time+HOUR) {
+      const [t,open,hi,lo,close]=minutes[j++];
+      if (hi>h || lo<l || (t===time && o!==open) || (t===time+HOUR-60 && c!==close))
+        return "H1 inconsistent with M1";
+      high=Math.max(high,hi);
+      low=Math.min(low,lo);
+    }
+    if (j-start===60 && (high!==h || low!==l)) return "H1 inconsistent with full M1 range";
+  }
+}
+
 const pathLedgerSchema = z.object({
   schemaVersion: z.literal("trade-paths-v1"),
   symbol: symbolSchema,
@@ -314,6 +358,7 @@ const pathLedgerSchema = z.object({
   confirmedThrough: minute,
   trades: z.array(pathTradeSchema).min(1).max(5000),
   signalEvidence: signalEvidenceSchema.optional(),
+  featureEvidence: featureEvidenceSchema.optional(),
   // Validate in one pass, with bounded diagnostics even for large invalid arrays.
   bars: z.custom<Candle[]>(value => Array.isArray(value) && value.length >= 1 && value.length <= 600_000),
 }).strict().superRefine((data, ctx) => {
@@ -329,6 +374,11 @@ const pathLedgerSchema = z.object({
     if (low < 1 || high > 1e12 || high < Math.max(open, close) || low > Math.min(open, close)) return fail("invalid OHLC range");
     if (boundaries.has(time)) fills.set(time, bar);
     previous = time;
+  }
+  const hourly=data.featureEvidence?.hourly;
+  if (hourly) {
+    const issue=validateHours(hourly.bars,data.bars,data.confirmedThrough);
+    if (issue) return fail(issue);
   }
   for (const t of data.trades) {
     if (t.exitTime >= data.confirmedThrough) return fail("unconfirmed trade");
@@ -373,7 +423,7 @@ type MinuteR = { time: number; open: number; high: number; low: number; close: n
 type Coverage = "complete" | "gap" | "short_tail" | "missing_anchor" | "partial_exit" | "not_active" | "not_reached";
 
 function page<T extends { coverage: Coverage }>(data: PathLedger, q: Observation, rows: T[]) {
-  const { trades: _trades, bars: _bars, signalEvidence: _signals, ...scope } = data;
+  const { trades: _trades, bars: _bars, signalEvidence: _signals, featureEvidence: _features, ...scope } = data;
   const { artifactId, offset, limit, ...parameters } = q;
   const end = offset + limit;
   const coverageCounts: Record<string, number> = {};
@@ -517,4 +567,148 @@ export function analyzeBarrierOrder(data: PathLedger, options: z.input<typeof ba
   const tpFirstBounds = { minimum: counts.tp_first, maximum: counts.tp_first + counts.ambiguous,
     denominator: rows.length - counts.insufficient };
   return { ...page(data, q, rows), counts, tpFirstBounds };
+}
+
+
+const HOUR = 3600;
+export const tradeFeaturesSchema = z.strictObject({
+  artifactId: hashSchema,
+  pipTicks: ticks,
+  timeZone: z.enum(["America/New_York","Asia/Tokyo","Europe/London","UTC"]).default("America/New_York"),
+  offset: observation.shape.offset,
+  limit: z.number().int().min(1).max(50).default(20),
+});
+
+// Sorted, unique UTC grid. Only a complete bucket can have exactly width/step observations.
+function completedBars(bars: Candle[], step: number, width: number) {
+  const out: Candle[] = [];
+  for (let i=0; i<bars.length;) {
+    const [time,open,high,low] = bars[i];
+    const end = (Math.floor(time/width)+1)*width;
+    let h=high, l=low, j=i+1;
+    while (j<bars.length && bars[j][0]<end) {
+      h=Math.max(h,bars[j][2]);
+      l=Math.min(l,bars[j][3]);
+      j++;
+    }
+    if ((j-i)*step===width) out.push([time,open,h,l,bars[j-1][4]]);
+    i=j;
+  }
+  return out;
+}
+
+function indicators(bars: Candle[], width: number) {
+  const index = new Map<number,number>();
+  let atr=0, ema=0;
+  const values=bars.map(([time,,high,low,close],i)=>{
+    const prev=bars[i-1]?.[4] ?? close;
+    const tr=Math.max(prev,high)-Math.min(prev,low);
+    atr=i===0 ? tr : (13*atr+tr)/14;
+    ema=i===0 ? close : ema+(close-ema)*2/21;
+    const closedAt=time+width;
+    index.set(closedAt,i);
+    return {closedAt,tr,atr,ema};
+  });
+  return {index,values,bars};
+}
+
+function hourlyFeatures(series: ReturnType<typeof indicators>, i:number, side:number, pip:number) {
+  const {values,bars}=series;
+  const [,o,h,l,c]=bars[i], range=h-l;
+  const {closedAt,atr}=values[i];
+  const prior=i>=17 ? values[i-4] : null;
+  const sumTR=(end:number)=>values.slice(end-24,end).reduce((sum,x)=>sum+x.tr,0);
+  const base=i>=47 ? sumTR(i-23) : 0;
+  const upper=range ? (h-Math.max(o,c))/range : null;
+  const lower=range ? (Math.min(o,c)-l)/range : null;
+  return {closedAt,atrPips:i>=13 ? atr/pip : null,atrBaseTime:prior?.closedAt ?? null,
+    atrChangePct:prior?.atr ? (atr/prior.atr-1)*100 : null,
+    rangeRatio:base ? sumTR(i+1)/base : null,rangeFrom:bars[i-47]?.[0] ?? null,
+    bodyRatio:range ? Math.abs(c-o)/range : null,upperWickRatio:upper,lowerWickRatio:lower,
+    adverseWickRatio:side===1 ? lower : upper};
+}
+
+function confirmedStructure(series: ReturnType<typeof indicators>, i:number, nextOpen:number|undefined) {
+  // Match the structure tool's 299 closed bars and a successor opening, without its extremes.
+  if (i<298 || nextOpen===undefined) return null;
+  const bars=series.bars.slice(i-298,i+1).map(([time,open,high,low,close])=>({
+    time,timeIso:new Date(time*1000).toISOString(),open,high,low,close,volume:null,
+  }));
+  const time=series.values[i].closedAt;
+  const next={time,timeIso:new Date(time*1000).toISOString(),
+    open:nextOpen,high:nextOpen,low:nextOpen,close:nextOpen,volume:null};
+  const {pivots}=findConfirmedPivots(bars,[...bars,next],{left_bars:3,right_bars:3});
+  const {swings,state,quality_issues}=buildSwingStructure(pivots,bars);
+  if (quality_issues.includes("insufficient_swings_for_trend_classification")) return null;
+  return {state,fromTime:bars[0].time,lastConfirmedAt:Date.parse(swings.at(-1)!.confirmed_at)/1000};
+}
+
+function emaFeatures(series: ReturnType<typeof indicators>, i:number, width:number,
+  price:number, side:number, pip:number) {
+  const {ema,closedAt}=series.values[i];
+  const prev=series.values[i-1];
+  if (i<20 || closedAt-prev.closedAt!==width) return null;
+  return {closedAt,previousClosedAt:prev.closedAt,emaTicks:ema,
+    slopePips:side*(ema-prev.ema)/pip,deviationPct:side*(price/ema-1)*100};
+}
+
+function releaseLookup(calendar: z.infer<typeof releaseCalendar>|undefined) {
+  // Most recent publication first, then stable ID order for simultaneous releases.
+  const releases=[...calendar?.releases ?? []].sort((a,b)=>
+    b.releasedAt-a.releasedAt || (a.id<b.id ? -1 : 1));
+  return (asOf:number)=>{
+    if (!calendar) return {eventStatus:"unavailable",lastRelease:null};
+    if (asOf<calendar.fromTime || asOf>=calendar.toTime) return {eventStatus:"outside_window",lastRelease:null};
+    const event=releases.find(e=>e.knownAt<=asOf);
+    return event ? {eventStatus:"known",lastRelease:{...event,elapsedSeconds:asOf-event.releasedAt}}
+      : {eventStatus:"no_known_release",lastRelease:null};
+  };
+}
+
+export function analyzeTradeFeatures(data: PathLedger, raw: z.input<typeof tradeFeaturesSchema>) {
+  const {artifactId,offset,limit,...settings}=tradeFeaturesSchema.parse(raw);
+  verifyPathArtifact(data,artifactId);
+  if (offset>=data.trades.length) throw Error("offset outside ledger");
+  const method="entry_features_v1";
+  const runSha256=digest(Buffer.from(JSON.stringify({method,artifactId,settings})));
+  const formatter=new Intl.DateTimeFormat("en-GB",{timeZone:settings.timeZone,hour:"2-digit",hourCycle:"h23"});
+  const hourly=data.featureEvidence?.hourly;
+  const calendar=data.featureEvidence?.calendar;
+  const releaseAt=releaseLookup(calendar);
+  const hours=hourly ? hourly.bars.map(([t,o,h,l,c]):Candle=>[t,o,h,l,c]) : completedBars(data.bars,60,HOUR);
+  const h1=indicators(hours,HOUR);
+  const h4=indicators(completedBars(h1.bars,HOUR,4*HOUR),4*HOUR);
+  const openings=new Map(data.bars.map(b=>[b[0],b[1]]));
+  const end=offset+limit;
+  const rows=data.trades.slice(offset,end).map(t=>{
+    const asOf=t.entryTime, side=t.direction==="long" ? 1 : -1;
+    const i=h1.index.get(Math.floor(asOf/HOUR)*HOUR);
+    const j=h4.index.get(Math.floor(asOf/(4*HOUR))*4*HOUR);
+    const base={id:t.id,asOf,direction:t.direction,localHour:Number(formatter.format(asOf*1000)),...releaseAt(asOf)};
+    if (!openings.has(asOf)) return {...base,status:"missing_entry",missing:["entry_open"],h1:null,h4:null};
+    const one=i===undefined ? null : {...hourlyFeatures(h1,i,side,settings.pipTicks),
+      structure:confirmedStructure(h1,i,openings.get(h1.values[i].closedAt)),
+      ema20:emaFeatures(h1,i,HOUR,t.entryTicks,side,settings.pipTicks)};
+    const four=j===undefined ? null : {closedAt:h4.values[j].closedAt,
+      ema20:emaFeatures(h4,j,4*HOUR,t.entryTicks,side,settings.pipTicks)};
+    const missing:string[]=[];
+    if (!one) missing.push("h1_bar");
+    else {
+      if (!one.ema20) missing.push("h1_ema20");
+      if (!one.structure) missing.push("h1_structure");
+      if (one.rangeRatio===null) missing.push("range_ratio");
+      if (one.bodyRatio===null) missing.push("candle_ratios");
+      if (one.atrPips===null) missing.push("atr14");
+      if (one.atrChangePct===null) missing.push("atr_change");
+    }
+    if (!four) missing.push("h4_bar");
+    else if (!four.ema20) missing.push("h4_ema20");
+    return {...base,status:missing.length ? "partial" : "complete",missing,h1:one,h4:four};
+  });
+  return {method,artifactId,runSha256,settings,symbol:data.symbol,sourceSha256:data.sourceSha256,
+    hourlySourceSha256:hourly?.sourceSha256 ?? null,
+    calendar:calendar ? {sourceSha256:calendar.sourceSha256,timing:calendar.timing,
+      fromTime:calendar.fromTime,toTime:calendar.toTime} : null,
+    priceBasis:data.priceBasis,tickSize:data.tickSize,total:data.trades.length,offset,
+    nextOffset:end<data.trades.length ? end : null,rows};
 }

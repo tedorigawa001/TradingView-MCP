@@ -8,6 +8,7 @@ import { TradingViewNotAvailableError, type CdpClient } from "./cdp.js";
 import type { OhlcvBar, StrategyPineIdentity, StrategyReport, StrategyTradeLedger, TradingView } from "./tradingview.js";
 import { assertStrategyInputSweepOptions } from "./tradingview.js";
 import { TradePathStore, tradePathsSchema, barrierOrderSchema, analyzeTradePaths, analyzeBarrierOrder,
+  tradeFeaturesSchema, analyzeTradeFeatures,
   BacktestLedgerStore, backtestLedgerSummarySchema, summarizeBacktestLedger } from "./backtestLedger.js";
 import { BacktestSliceJournalStore, backtestSliceResearchIdSchema } from "./backtestSliceJournal.js";
 import { PROXY_SET_SOURCE_PREFIX, ForecastSetStore, forecastSetComponentHashes, forecastSetInputSchema, forecastSetSourceDigest, normalizeInlineForecastSet } from "./forecastSet.js";
@@ -6081,6 +6082,20 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         const result = await researchTrials.check(researchTrialsCheckSchema.parse(query));
         return jsonResult(summary_only ? summarizeTrialsAssessment(result) : result);
       } catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "analyze_trade_features",
+    {
+      description: "Attach as-of entry features from immutable local bars, including hourly volatility, candle shape, " +
+        "confirmed structure, EMA slopes, session and previously released events. No chart access.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: tradeFeaturesSchema,
+    },
+    async input => {
+      try { return jsonResult(analyzeTradeFeatures(await tradePaths.get(input.artifactId), input), true); }
+      catch (error) { return errorResult(error); }
     },
   );
 
