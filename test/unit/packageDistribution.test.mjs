@@ -113,7 +113,7 @@ test('verifier identity binds runner, core, tests and allowlist before and after
     ['scripts/prepare-package-reverify.mjs',Buffer.from('prepare')],
     ['test/unit/packageDistribution.test.mjs',Buffer.from('tests')],
     ['test/unit/packageApproval.test.mjs',Buffer.from('approval-tests')],
-    ['packaging/npm-js-0.1.56.json',Buffer.from('paths')]
+    ['packaging/npm-js-0.1.57.json',Buffer.from('paths')]
   ]);
   const before=verifier.captureVerifierInputs(p=>inputs.get(p));
   assert.deepEqual(before.record.files.map(f=>f.path),[...inputs.keys()].sort());
@@ -216,32 +216,32 @@ test('actual finalization and writer use Windows paths for success, identity dri
   }
 });
 
-test('the fixed 247 paths of the published 0.1.55 allowlist carry over unchanged',()=>{
-  const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.56.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
+test('the fixed 247 paths of the published 0.1.56 allowlist carry over unchanged',()=>{
+  const m=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.57.json',import.meta.url))),p=JSON.parse(readFileSync(new URL('../../package.json',import.meta.url))),
     lock=JSON.parse(readFileSync(new URL('../../package-lock.json',import.meta.url))),
-    previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.55.json',import.meta.url)));
+    previous=JSON.parse(readFileSync(new URL('../../packaging/npm-js-0.1.56.json',import.meta.url)));
   assert.equal(validateManifest(m,p,lock).length,247);
   assert.deepEqual([m.files,m.pathCount,m.pathsSha256,m.excluded,m.requiredShared],
     [previous.files,previous.pathCount,previous.pathsSha256,previous.excluded,previous.requiredShared]);
-  // Only the two version fields differ, so the published 0.1.55 allowlist fails on its version.
-  assert.deepEqual({...m,targetVersion:'0.1.55',verificationVersion:'0.1.55'},previous);
+  // Only the two version fields differ, so the published 0.1.56 allowlist fails on its version.
+  assert.deepEqual({...m,targetVersion:'0.1.56',verificationVersion:'0.1.56'},previous);
   assert.throws(()=>validateManifest(previous,p,lock),/version_change/);
   for(const mutation of ['swap','missing','version','bin']){
     const a=structuredClone(m),b=structuredClone(p);
     if(mutation==='swap')a.files[0]='build/not-approved.js';
     if(mutation==='missing')b.files=b.files.slice(1);
-    if(mutation==='version')b.version='0.1.55';
+    if(mutation==='version')b.version='0.1.56';
     if(mutation==='bin')b.bin.extra='build/not-approved.js';
     assert.throws(()=>validateManifest(a,b,lock));
   }
 });
-test('release candidate is fixed to 0.1.56 across package, lock and distribution metadata',()=>{
-  assert.equal(verifier.RELEASE_VERSION,'0.1.56');
-  assert.equal(verifier.DISTRIBUTION_MANIFEST,'packaging/npm-js-0.1.56.json');
-  const pkg={name:'candidate',version:'0.1.56'},lock={name:'candidate',version:'0.1.56',packages:{'':{name:'candidate',version:'0.1.56'}}},
-    manifest={targetVersion:'0.1.56',verificationVersion:'0.1.56'};
+test('release candidate is fixed to 0.1.57 across package, lock and distribution metadata',()=>{
+  assert.equal(verifier.RELEASE_VERSION,'0.1.57');
+  assert.equal(verifier.DISTRIBUTION_MANIFEST,'packaging/npm-js-0.1.57.json');
+  const pkg={name:'candidate',version:'0.1.57'},lock={name:'candidate',version:'0.1.57',packages:{'':{name:'candidate',version:'0.1.57'}}},
+    manifest={targetVersion:'0.1.57',verificationVersion:'0.1.57'};
   verifier.validateReleaseVersions(manifest,pkg,lock);
-  for(const version of ['0.1.55','0.1.57'])for(const field of ['package','lock','lockRoot','target','verification']){
+  for(const version of ['0.1.56','0.1.58'])for(const field of ['package','lock','lockRoot','target','verification']){
     const p=structuredClone(pkg),l=structuredClone(lock),m=structuredClone(manifest);
     if(field==='package')p.version=version;if(field==='lock')l.version=version;if(field==='lockRoot')l.packages[''].version=version;
     if(field==='target')m.targetVersion=version;if(field==='verification')m.verificationVersion=version;
