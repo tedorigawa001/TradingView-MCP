@@ -1,3 +1,12 @@
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { readRegularFile } from "./fsDurability.js";
+import { join } from "node:path";
+import { ImmutableArtifactStore, resolveBacktestLedgerDirectory } from "./backtestLedger.js";
+import { paired, pairedSchema } from "./strategyMonteCarlo.js";
+import { localPlan, localWalkForward } from "./strategyWalkForward.js";
+import type { StrategyOutcomeStore } from "./strategyTradeDependence.js";
+import type { ResearchTrialStore } from "./researchTrials.js";
 import { z } from "zod";
 import type { StrategyReport, StrategyTradeLedger } from "./tradingview.js";
 
@@ -334,4 +343,220 @@ export function diagnoseStrategyTradeOverlap(input: z.infer<typeof strategyOverl
     continuity: discontinuity ? "discontinuous" : "unconfirmed",
     continuousAggregationEligible: false,
   };
+}
+
+// Local research records are separate from chart experiments and the trial-count journal.
+const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const label = z.string().regex(/^[A-Za-z0-9_.:-]{1,120}$/);
+const note = z.string().trim().min(1).max(500);
+const walk = z.strictObject({
+  kind: z.literal("walkForward"), plan: localPlan, costIndex: z.number().int().min(0).max(47),
+});
+const specification = z.strictObject({
+  researchId: label, seriesId: label, timeframe: label, parentExperimentId: sha.optional(), trialSetId: label.optional(),
+  dataVersion: sha, strategySha256: sha,
+  executionModel: note, costModel: note,
+  decision: z.enum(["adopt", "hold", "reject"]), reason: note,
+  evaluation: z.discriminatedUnion("kind", [
+    walk, z.strictObject({kind:z.literal("pairedMonteCarlo"),options:pairedSchema}),
+  ]),
+});
+const command = z.discriminatedUnion("action", [
+  z.strictObject({ action: z.literal("preview"), spec: specification }),
+  z.strictObject({ action: z.literal("save"), spec: specification, confirm: z.literal(true), expectedExperimentId: sha }),
+  z.strictObject({ action: z.literal("read"), experimentId: sha }),
+  z.strictObject({ action: z.literal("rerun"), experimentId: sha }),
+  z.strictObject({ action: z.literal("report"), experimentId: sha }),
+  z.strictObject({ action: z.literal("compare"), experimentId: sha, otherExperimentId: sha }),
+]);
+// The MCP SDK requires an object at the root. Check the exact action contract before doing I/O.
+export const researchExperimentSchema = z.strictObject({
+  action: z.enum(["preview","save","read","rerun","report","compare"]), spec: specification.optional(),
+  confirm: z.literal(true).optional(), expectedExperimentId: sha.optional(), experimentId: sha.optional(), otherExperimentId: sha.optional(),
+}).refine(value => command.safeParse(value).success, "unexpected or missing experiment arguments");
+
+const hashJSON = (value: unknown) => "sha256:" + createHash("sha256").update(JSON.stringify(value)).digest("hex");
+// Capture the installed computation modules once, not a different build copied in after startup.
+const modules = ["strategyExperiment","strategyWalkForward","strategyMonteCarlo","strategyTradeDependence",
+  "seededRandom","backtestLedger"];
+const buildDigest = Promise.all(modules.map(async name => {
+  const path = fileURLToPath(new URL("./" + name + ".js", import.meta.url));
+  const bytes = await readRegularFile(path, "research module", 2 * 1024 * 1024);
+  return [name, createHash("sha256").update(bytes).digest("hex")];
+})).then(hashJSON, () => null);
+const object = z.record(z.string(), z.unknown());
+const recordFields = z.strictObject({
+  version: z.literal("research-experiment-v1"), spec: specification,
+  environment: z.strictObject({node: label, platform: label, arch: label, codeSha256: sha}),
+  trial: z.strictObject({recordSha256:sha,configurationCount:z.number().int().positive(),countBasis:label}).nullable(),
+  scope: object, sources: z.array(z.strictObject({id: label, artifactId: sha, sourceSha256: sha})),
+  settingsSha256: sha, inputSha256: sha, outputSha256: sha, output: object, summary: object,
+});
+type RecordV1 = z.infer<typeof recordFields>;
+
+function recordHashes({spec, sources, scope, trial, output}:
+  Pick<RecordV1,"spec" | "sources" | "scope" | "trial" | "output">) {
+  const {evaluation,decision,reason,parentExperimentId,...metadata} = spec;
+  const settingsSha256 = hashJSON({evaluation,scope,timeframe:spec.timeframe,
+    executionModel:spec.executionModel,costModel:spec.costModel});
+  return {settingsSha256, inputSha256:hashJSON({metadata,sources,scope,settingsSha256,trial}),
+    outputSha256:hashJSON(output)};
+}
+
+// The external ID binds the file bytes. Also check what the manifest says about those bytes
+// before serving a report or accepting this file as a parent, even without the original books.
+const mcSummary = z.array(z.object({id:label, trialSha256:sha, probabilitySoleFirst:z.number()}));
+const recordSchema = recordFields.refine(record => {
+  const {spec, sources, summary, output} = record;
+  const {evaluation} = spec;
+  const hashes = recordHashes(record);
+  if (hashes.settingsSha256 !== record.settingsSha256 || hashes.inputSha256 !== record.inputSha256 ||
+      hashes.outputSha256 !== record.outputSha256 || Boolean(spec.trialSetId) !== Boolean(record.trial)) return false;
+  const methods = evaluation.kind === "walkForward" ? evaluation.plan.candidates : evaluation.options.comparison.methods;
+  if (methods.length !== sources.length || methods.some(({id,artifactId},i) =>
+    sources[i].id !== id || sources[i].artifactId !== artifactId)) return false;
+  if (evaluation.kind === "walkForward") {
+    const {fixed,selected,folds,trades} = output;
+    return Array.isArray(fixed) && fixed.length === methods.length && !!selected && Array.isArray(trades) &&
+      Array.isArray(folds) && folds.length === evaluation.plan.foldCount &&
+      hashJSON(summary) === hashJSON({fixed,selected,foldCount:folds.length,trialCount:1,seed:null,
+        selectionMetric:evaluation.plan.selectionMetric});
+  }
+  const projected = mcSummary.safeParse(output.results);
+  const {seed,blockLength} = evaluation.options;
+  return projected.success && projected.data.length === methods.length &&
+    hashJSON(summary) === hashJSON({trialCount:10000,seed,blockLength,selectionMetric:"none",methods:projected.data});
+}, "inconsistent experiment manifest");
+type BookStore = Pick<StrategyOutcomeStore,"get">;
+
+async function computeRecord(spec: RecordV1["spec"], books: BookStore, trials: Pick<ResearchTrialStore,"check">,
+  signal?: AbortSignal): Promise<RecordV1> {
+  const {evaluation} = spec;
+  const sources: RecordV1["sources"] = [];
+  const methods = evaluation.kind === "walkForward"
+    ? evaluation.plan.candidates : evaluation.options.comparison.methods;
+  methods.sort((a,b)=>a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const cache = new Map<string,Awaited<ReturnType<BookStore["get"]>>>();
+  for (const {id,artifactId} of methods) {
+    signal?.throwIfAborted();
+    const book = cache.get(artifactId) ?? await books.get(artifactId);
+    if (hashJSON(book) !== artifactId) throw Error("experiment ledger hash mismatch");
+    cache.set(artifactId,book);
+    sources.push({id,artifactId,sourceSha256:book.sourceSha256});
+  }
+  const store = {get: async (id:string) => cache.get(id)!};
+  const scope = cache.get(methods[0].artifactId)!.scope;
+  const {output,summary} = await evaluateRecord(evaluation,store,signal);
+  return finishRecord(spec, sources, scope, output, summary, trials);
+}
+
+async function evaluateRecord(evaluation: RecordV1["spec"]["evaluation"], store:BookStore, signal?:AbortSignal) {
+  if (evaluation.kind === "pairedMonteCarlo") {
+    const run = await paired(evaluation.options,store,signal);
+    const {results,tiedFirstCount,probabilityTiedFirst,trialCount,seed,blockLength} = run;
+    return {output:{results:results.map(({artifactId,...metrics})=>metrics),tiedFirstCount,probabilityTiedFirst},
+      summary:{trialCount,seed,blockLength,selectionMetric:"none",
+        methods:results.map(r=>({id:r.id,trialSha256:r.trialSha256,probabilitySoleFirst:r.probabilitySoleFirst}))}};
+  }
+  const {plan,costIndex} = evaluation;
+  const preview = await localWalkForward({action:"plan",plan},store,signal);
+  if ("reason" in preview) throw Error("experiment held: " + preview.reason);
+  const run = await localWalkForward({action:"evaluate",plan,costIndex,includeTrades:true,
+    expectedPlanSha256:preview.planSha256},store,signal,true);
+  if (!("scenario" in run)) throw Error("experiment held: " + ("reason" in run ? run.reason : "incomplete"));
+  const {fixed,selected,folds,trades} = run.scenario;
+  const output = {fixed,selected,folds,trades};
+  const summary = {fixed,selected,foldCount:folds.length,trialCount:1,seed:null,selectionMetric:plan.selectionMetric};
+  return {output,summary};
+}
+
+async function finishRecord(spec:RecordV1["spec"], sources:RecordV1["sources"],
+  scope:Awaited<ReturnType<BookStore["get"]>>["scope"], output:RecordV1["output"], summary:object,
+  trials:Pick<ResearchTrialStore,"check">) {
+  let trial: RecordV1["trial"] = null;
+  if (spec.trialSetId) {
+    const from = new Date(scope.fromMs).toISOString(), to = new Date(scope.toMs).toISOString();
+    const assessment = await trials.check({series_ids:[spec.seriesId],from,to});
+    const match = assessment.matches.find(x => x.trial_set_id === spec.trialSetId);
+    if (!match || match.research_id !== spec.researchId || match.data_version !== spec.dataVersion ||
+        match.from !== from || match.to !== to || !match.series_ids.includes(spec.seriesId))
+      throw Error("trial set not verified for these inputs");
+    trial = {recordSha256:hashJSON(match),configurationCount:match.configuration_count,countBasis:match.count_basis};
+  }
+  const codeSha256 = await buildDigest;
+  if (!codeSha256) throw Error("research build digest unavailable");
+  const runtime = {node:process.version, platform:process.platform, arch:process.arch, codeSha256};
+  return recordSchema.parse({version:"research-experiment-v1",spec,environment:runtime,sources,scope,trial,
+    ...recordHashes({spec,sources,scope,trial,output}),output,summary});
+}
+
+function difference(left: RecordV1, right: RecordV1, match: "identical" | "reproduced") {
+  const changes = (a: Record<string,unknown>, b: Record<string,unknown>) =>
+    [...new Set([...Object.keys(a),...Object.keys(b)])].filter(k=>JSON.stringify(a[k])!==JSON.stringify(b[k]));
+  const inputs = (r: RecordV1) => {
+    const {decision,reason,parentExperimentId,...fields}=r.spec;
+    return {...fields,trial:r.trial,sources:r.sources,scope:r.scope,settingsSha256:r.settingsSha256};
+  };
+  const changedInputs = changes(inputs(left),inputs(right));
+  const changedEnvironment = changes(left.environment,right.environment);
+  const changedOutputs = changes(left.output,right.output);
+  const decision = (r: RecordV1) => ({decision:r.spec.decision,reason:r.spec.reason});
+  const changedDecision = changes(decision(left),decision(right));
+  const changedParent = left.spec.parentExperimentId !== right.spec.parentExperimentId;
+  const different = changedInputs.length || changedEnvironment.length || changedOutputs.length ||
+    changedDecision.length || changedParent || left.inputSha256 !== right.inputSha256 ||
+    left.outputSha256 !== right.outputSha256 || hashJSON(left.summary) !== hashJSON(right.summary);
+  return {changedInputs,changedEnvironment,changedOutputs,changedDecision,changedParent,
+    status: different ? "different" : match};
+}
+
+function experimentReport(experimentId:string, record: RecordV1) {
+  const {output,...manifest} = record;
+  const json = JSON.stringify({experimentId,...manifest},null,2)
+    .replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+  return '<!doctype html><html lang="en"><meta charset="utf-8">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">' +
+    '<title>Research experiment</title><style>body{max-width:72rem;margin:3em auto;padding:1em;' +
+    'font:16px system-ui;color:#173549}pre,code{white-space:pre-wrap;overflow-wrap:anywhere}</style>' +
+    '<h1>Research experiment</h1><p>Open the local record with save_research_experiment</p>' +
+    '<code>{"action":"read","experimentId":"' + experimentId + '"}</code>' +
+    '<p>Content verification cannot establish provenance or statistical validity.</p>' +
+    '<h2>Manifest and results</h2><pre>' + json + '</pre></html>';
+}
+
+export async function researchExperiment(raw:z.input<typeof researchExperimentSchema>, books: BookStore,
+  trials: Pick<ResearchTrialStore,"check">, directory = join(resolveBacktestLedgerDirectory(),"research-experiments"),
+  signal?: AbortSignal) {
+  const q = command.parse(raw);
+  const store = new ImmutableArtifactStore(directory,recordSchema);
+  if (q.action === "compare") {
+    const left = await store.get(q.experimentId);
+    const right = await store.get(q.otherExperimentId);
+    return {...q,...difference(left,right,"identical")};
+  }
+  if (q.action === "read" || q.action === "rerun" || q.action === "report") {
+    const record = await store.get(q.experimentId);
+    if (q.action === "report") return {experimentId:q.experimentId,html:experimentReport(q.experimentId,record)};
+    if (q.action === "read") {
+      const {output,...manifest} = record;
+      return {experimentId:q.experimentId,...manifest};
+    }
+    const replay = await computeRecord(specification.parse(record.spec),books,trials,signal);
+    return {experimentId:q.experimentId,...difference(record,replay,"reproduced"),summary:replay.summary,
+      inputSha256:replay.inputSha256,outputSha256:replay.outputSha256};
+  }
+  if (q.spec.parentExperimentId) {
+    const parent = await store.get(q.spec.parentExperimentId);
+    if (parent.spec.researchId !== q.spec.researchId) throw Error("parent research ID mismatch");
+  }
+  const record = await computeRecord(q.spec,books,trials,signal);
+  const experimentId = hashJSON(record);
+  if (q.action === "save") {
+    if (experimentId !== q.expectedExperimentId) throw Error("experiment preview mismatch");
+    signal?.throwIfAborted();
+    const saved = await store.put(record);
+    if (saved.artifactId !== experimentId) throw Error("experiment persistence mismatch");
+  }
+  const {output,...manifest} = record;
+  return {status:q.action === "save" ? "saved" : "preview",experimentId,...manifest};
 }

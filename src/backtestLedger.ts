@@ -118,7 +118,7 @@ export async function readJournalForFraming(path: string): Promise<string | null
   }
 }
 
-export class ImmutableLedgerStore<T extends { trades: unknown[] }> {
+export class ImmutableArtifactStore<T> {
   constructor(private readonly directory: string, private readonly schema: z.ZodType<T>) {}
 
   private async checkDirectory(): Promise<void> {
@@ -135,7 +135,7 @@ export class ImmutableLedgerStore<T extends { trades: unknown[] }> {
     return this.schema.parse(JSON.parse(body.toString("utf8")));
   }
 
-  async register(input: unknown): Promise<{ artifact_id: string; records: number }> {
+  async put(input: unknown) {
     const ledger = this.schema.parse(input);
     const body = Buffer.from(JSON.stringify(ledger));
     if (body.length > BACKTEST_LEDGER_MAX_BYTES) throw new Error("ledger artifact exceeds size limit");
@@ -153,7 +153,14 @@ export class ImmutableLedgerStore<T extends { trades: unknown[] }> {
       await this.get(artifactId);
       await syncDirectoryEntry(this.directory);
     } finally { await unlink(temporary); }
-    return { artifact_id: artifactId, records: ledger.trades.length };
+    return { artifactId, value: ledger };
+  }
+}
+
+export class ImmutableLedgerStore<T extends { trades: unknown[] }> extends ImmutableArtifactStore<T> {
+  async register(input: unknown): Promise<{ artifact_id: string; records: number }> {
+    const { artifactId, value } = await this.put(input);
+    return { artifact_id: artifactId, records: value.trades.length };
   }
 }
 

@@ -157,7 +157,7 @@ const comparison=z.strictObject({
   extraCostPerLotMinor:z.array(integer.nonnegative()).min(1).max(128),
   sizing:recentSizing.optional(),
 });
-const pairedSchema=z.strictObject({
+export const pairedSchema=z.strictObject({
   seed:singleSchema.shape.seed,blockLength:singleSchema.shape.blockLength,
   expectedSampleSha256:sha256.optional(),comparison,
 });
@@ -281,7 +281,7 @@ function preparePaths(data:Awaited<ReturnType<typeof alignOutcomeLedgers>>,input
   });
 }
 
-async function paired(input:Paired,store:Store,signal?:AbortSignal) {
+export async function paired(input:Paired,store:Store,signal?:AbortSignal) {
   const {seed,blockLength}=input;
   const {baselineId,extraCostPerLotMinor:costs,sizing}=input.comparison;
   const methods=input.comparison.methods.slice().sort(byId);

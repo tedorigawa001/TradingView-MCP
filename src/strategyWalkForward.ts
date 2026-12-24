@@ -309,7 +309,7 @@ const cost=z.strictObject({
   id,extraCostPerLotMinor:int.nonnegative(),slippagePerLotMinor:int.nonnegative(),
   initialRecentMinor:z.array(int).max(100).optional(),
 });
-const localPlan=z.strictObject({
+export const localPlan=z.strictObject({
   candidates:z.array(z.strictObject({id,artifactId:digest,slippageIds:tradeIds.default([])})).min(2).max(8),
   baselineId:id,
   firstTestMs:int.positive().max(253402300799999),
@@ -443,7 +443,7 @@ function rankLocal(scores:Score[],p:LocalPlan) {
 }
 
 export async function localWalkForward(raw:z.input<typeof localWalkForwardSchema>,
-  store:Pick<StrategyOutcomeStore,"get">,signal?:AbortSignal) {
+  store:Pick<StrategyOutcomeStore,"get">,signal?:AbortSignal,fullRecord=false) {
   const {action,plan:p,expectedPlanSha256,costIndex=0,includeTrades,offset=0}=localWalkForwardSchema.parse(raw);
   const method="local_walk_forward_v1";
   p.candidates.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
@@ -507,7 +507,7 @@ export async function localWalkForward(raw:z.input<typeof localWalkForwardSchema
     }
   }
   if (includeTrades && offset>=trades.length) throw Error("offset outside test opportunities");
-  const details=includeTrades ? {trades:trades.slice(offset,offset+50),offset,
+  const details=fullRecord ? {trades} : includeTrades ? {trades:trades.slice(offset,offset+50),offset,
     nextOffset:offset+50<trades.length?offset+50:null,total:trades.length} : {};
   return {...header,dryRun:false,status:"complete",runSha256:hash({planSha256,costIndex}),
     costIndex,nextCostIndex:costIndex+1<p.costs.length?costIndex+1:null,

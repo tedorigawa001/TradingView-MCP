@@ -94,7 +94,7 @@ import {
   compareStrategyInputOverrides,
   diagnoseStrategyTradeOverlap,
   strategyOverlapSchema,
-  summarizeStrategyEvidence,
+  summarizeStrategyEvidence, researchExperimentSchema, researchExperiment,
 } from "./strategyExperiment.js";
 import { resolveStrategyResearchJournalPath, resolveMeasurementResearchJournalPath, StrategyResearchJournalStore, type EventStudyRecord } from "./strategyResearchJournal.js";
 import {
@@ -279,6 +279,7 @@ export interface ServerDeps {
   /** Local-only Bookmap Collector directory. It is read-only evidence, never a trading feed. */
   bookmapFlowDirectory?: string;
   tradePaths?: Pick<TradePathStore, "get">;
+  researchExperimentDirectory?: string;
   strategyOutcomes?: Pick<StrategyOutcomeStore, "get">;
   backtestLedgers?: Pick<BacktestLedgerStore, "get">;
   backtestSliceJournal?: Pick<BacktestSliceJournalStore, "recordSummary">;
@@ -497,7 +498,7 @@ const SERVER_VERSION: string = (() => {
   }
 })();
 
-export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, alertPairDirectory, tradePaths = new TradePathStore(), strategyOutcomes = new StrategyOutcomeStore(), backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
+export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, alertPairDirectory, tradePaths = new TradePathStore(), strategyOutcomes = new StrategyOutcomeStore(), researchExperimentDirectory, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
   const chartOperations = new SerialOperationQueue(chartOperationLock ?? new ChartOperationLock());
   const sandboxPath = backtestSandboxPath ?? (chartOperationLock ? undefined : `${resolveChartOperationLockPath()}.backtest-pending.json`);
   const backtestOperation = (operation: () => Promise<ToolResult>) => chartOperations.run(async () => {
@@ -6040,6 +6041,22 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
           usage: researchPeriodUsage.withRelationSnapshot ? { withRelationSnapshot: researchPeriodUsage.withRelationSnapshot.bind(researchPeriodUsage) } : undefined,
           trials: researchTrials.withRelationSnapshot ? { withRelationSnapshot: researchTrials.withRelationSnapshot.bind(researchTrials) } : undefined,
         }));
+      } catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "save_research_experiment",
+    {
+      description: "Preview a deterministic local ledger experiment, then save with confirm:true and the preview's expectedExperimentId. " +
+        "Read, report or rerun by experimentId, or compare with otherExperimentId. Supports walkForward and pairedMonteCarlo. Never trades or connects to a chart.",
+      inputSchema: researchExperimentSchema,
+      annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (input, extra) => {
+      try {
+        return jsonResult(await researchExperiment(input, strategyOutcomes, researchTrials,
+          researchExperimentDirectory, extra.signal), true);
       } catch (err) { return errorResult(err); }
     },
   );
