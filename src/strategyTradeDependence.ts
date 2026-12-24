@@ -1,5 +1,8 @@
+import { prepareDeltaReplay, replayLedgerSchema } from "./strategyStress.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { join } from "node:path";
+import { ImmutableLedgerStore, resolveBacktestLedgerDirectory } from "./backtestLedger.js";
 
 const id = z.string().min(1).max(128);
 const money = z.number().int().safe();
@@ -182,4 +185,193 @@ export function analyzeStrategyTradeDependence(raw: z.input<typeof tradeDependen
     topImprovement:gains.slice(0,5).map(describe), topCandidateProfit:profits.slice(0,5).map(describe),
     replacements:pairs.filter(p=>p.relationship==="replacement").map(describe),
   };
+}
+
+// A row records an opportunity even when its policy explicitly declined to enter.
+const outcomeFill = z.strictObject({
+  direction:z.enum(["long","short"]), entryMs:timestamp, exitMs:timestamp,
+  units:money.positive(), grossMinor:money, costMinor:money.nonnegative(), netProfitMinor:money,
+});
+const opportunity = z.strictObject({id,signalMs:timestamp,fill:outcomeFill.nullable()});
+const outcomeLedger = z.strictObject({
+  schemaVersion:z.literal("strategy-outcomes-v1"),
+  scope:scope.extend({symbol:scope.shape.symbol.refine(s=>s.trim()===s),lotUnits:money.positive()}), sourceSha256:side.shape.sourceSha256,
+  complete:z.literal(true), closedTradeCount:side.shape.closedTradeCount,
+  netProfitMinor:money, trades:z.array(opportunity).min(1).max(500),
+}).superRefine((book,ctx)=>{
+  const fail=(message:string)=>ctx.addIssue({code:"custom",message});
+  const {fromMs,toMs,lotUnits}=book.scope;
+  let count=0, net=0n;
+  const seen=new Set<string>();
+  for (const {id,signalMs,fill} of book.trades) {
+    if (seen.has(id) || !id.trim() || signalMs<fromMs || signalMs>=toMs) return fail("invalid or duplicate opportunity");
+    seen.add(id);
+    if (!fill) continue;
+    if (fill.entryMs<signalMs || fill.exitMs<fill.entryMs || fill.exitMs>=toMs || fill.units%lotUnits ||
+        BigInt(fill.grossMinor)-BigInt(fill.costMinor)!==BigInt(fill.netProfitMinor)) return fail("invalid outcome fill");
+    count++;
+    net+=BigInt(fill.netProfitMinor);
+  }
+  if (count!==book.closedTradeCount || net!==BigInt(book.netProfitMinor)) return fail("outcome totals mismatch");
+});
+type Book = z.infer<typeof outcomeLedger>;
+type Opportunity = z.infer<typeof opportunity>;
+export class StrategyOutcomeStore extends ImmutableLedgerStore<Book> {
+  constructor(directory=join(resolveBacktestLedgerDirectory(),"strategy-outcomes")) {
+    super(directory,outcomeLedger);
+  }
+}
+const {offset:_offset,limit:_limit,...replayFields}=replayLedgerSchema.shape;
+const replaySettings=z.strictObject(replayFields);
+export const strategyDeltaSchema = z.strictObject({
+  mode:z.enum(["booked","replay"]),
+  baselineId:side.shape.sourceSha256.optional(),candidateId:side.shape.sourceSha256.optional(),
+  baseline:replaySettings.optional(),candidate:replaySettings.optional(),
+  offset:money.min(0).max(999).default(0),limit:money.min(1).max(50).default(20),
+}).refine(q=>q.mode==="booked"
+  ? !!q.baselineId && !!q.candidateId && !q.baseline && !q.candidate
+  : !q.baselineId && !q.candidateId && !!q.baseline && !!q.candidate &&
+    q.baseline.artifactId===q.candidate.artifactId &&
+    (q.baseline.mode==="full")===(q.candidate.mode==="full") &&
+    JSON.stringify(q.baseline.account)===JSON.stringify(q.candidate.account),
+  "provide two outcome IDs or two replays of the same artifact, account and opportunity universe");
+
+function amountAtUnits(f: NonNullable<Opportunity["fill"]>, units:number) {
+  // Round each common-size leg to nearest minor unit, ties away from zero.
+  const den=BigInt(f.units);
+  const value=(BigInt(Math.abs(f.grossMinor))*BigInt(units)+den/2n)/den;
+  return f.grossMinor<0 ? -value : value;
+}
+function attribute(a:Opportunity|undefined,b:Opportunity|undefined) {
+  const x=a?.fill, y=b?.fill;
+  const reason=!a ? "baseline_missing" : !b ? "candidate_missing" : a.signalMs!==b.signalMs ? "signal_time" :
+    x && y && (x.direction!==y.direction || x.entryMs!==y.entryMs) ? "entry_conflict" : null;
+  const kind:"paired"|"added"|"removed"|"skipped"|"unresolved"=reason ? "unresolved" : x ? y ? "paired" : "removed" : y ? "added" : "skipped";
+  const before=BigInt(x?.netProfitMinor ?? 0), after=BigInt(y?.netProfitMinor ?? 0);
+  const delta=exact(after-before);
+  // Two independent views of the same delta. Never add the views together.
+  const outcomeMinor={avoidedLoss:0,missedProfit:0,profitGain:0,extraLoss:0,added:0,removed:0,unresolved:0};
+  const driverMinor={unitGross:0,quantity:0,costSaving:0,addedGross:0,removedGross:0,unresolved:0};
+  if (reason) {
+    outcomeMinor.unresolved=driverMinor.unresolved=delta;
+  } else {
+    driverMinor.costSaving=(x?.costMinor ?? 0)-(y?.costMinor ?? 0);
+    if (x && y) {
+      const loss=(after<0n ? after : 0n)-(before<0n ? before : 0n);
+      const profit=(after>0n ? after : 0n)-(before>0n ? before : 0n);
+      outcomeMinor[loss>0n ? "avoidedLoss" : "extraLoss"]=exact(loss);
+      outcomeMinor[profit>0n ? "profitGain" : "missedProfit"]=exact(profit);
+      const common=Math.min(x.units,y.units);
+      const unit=amountAtUnits(y,common)-amountAtUnits(x,common);
+      driverMinor.unitGross=exact(unit);
+      driverMinor.quantity=exact(BigInt(y.grossMinor)-BigInt(x.grossMinor)-unit);
+    } else if (y) {
+      outcomeMinor.added=delta;
+      driverMinor.addedGross=y.grossMinor;
+    } else if (x) {
+      outcomeMinor.removed=delta;
+      driverMinor.removedGross=-x.grossMinor;
+    }
+  }
+  for (const parts of [outcomeMinor,driverMinor])
+    if (Object.values(parts).reduce((s,v)=>s+BigInt(v),0n)!==after-before) throw Error("unbalanced opportunity");
+  const anchor=(a??b)!;
+  return {id:anchor.id,signalMs:anchor.signalMs,kind,reason,baseline:x??null,candidate:y??null,
+    quantityChange:reason ? null : (y?.units??0)-(x?.units??0),improvementMinor:delta,outcomeMinor,driverMinor};
+}
+type DeltaRow=ReturnType<typeof attribute>;
+
+function sumComponents(rows:DeltaRow[], key:"outcomeMinor"|"driverMinor",expected:bigint) {
+  const totals=new Map<string,bigint>();
+  for (const row of rows) for (const [k,v] of Object.entries(row[key]))
+    totals.set(k,(totals.get(k)??0n)+BigInt(v));
+  if ([...totals.values()].reduce((a,b)=>a+b,0n)!==expected) throw Error("unbalanced ledger delta");
+  return Object.fromEntries([...totals].map(([k,v])=>[k,exact(v)]));
+}
+
+function decompose(baseline:Book,candidate:Book) {
+  if (JSON.stringify(baseline.scope)!==JSON.stringify(candidate.scope)) throw Error("outcome scope mismatch");
+  const a=new Map(baseline.trades.map(t=>[t.id,t])), b=new Map(candidate.trades.map(t=>[t.id,t]));
+  const rows=[...new Set([...a.keys(),...b.keys()])].map(key=>attribute(a.get(key),b.get(key)))
+    .sort((x,y)=>x.signalMs-y.signalMs || (x.id<y.id?-1:1));
+  const counts={paired:0,added:0,removed:0,skipped:0,unresolved:0};
+  for (const row of rows) counts[row.kind]++;
+  const diff=BigInt(candidate.netProfitMinor)-BigInt(baseline.netProfitMinor);
+  const outcomeMinor=sumComponents(rows,"outcomeMinor",diff);
+  const driverMinor=sumComponents(rows,"driverMinor",diff);
+  return {status:counts.unresolved ? "unresolved" : "ok",counts,scope:baseline.scope,
+    baselineNetMinor:baseline.netProfitMinor,candidateNetMinor:candidate.netProfitMinor,
+    improvementMinor:exact(diff),outcomeMinor,driverMinor,residualMinor:0,rows};
+}
+
+function rankedExclusions(a:Book,b:Book,rows:DeltaRow[]) {
+  function asSide(book:Book) {
+    const {lotUnits,...scope}=book.scope;
+    return {scope,complete:true as const,sourceSha256:book.sourceSha256,closedTradeCount:book.closedTradeCount,
+      trades:book.trades.flatMap(({id,fill:f})=>f ? [{id,entryMs:f.entryMs,exitMs:f.exitMs,netProfitMinor:f.netProfitMinor}] : [])};
+  }
+  const dependence=analyzeStrategyTradeDependence({
+    baseline:asSide(a),candidate:asSide(b),
+    links:rows.filter(r=>r.kind!=="skipped").map(r=>({
+      id:r.id,signalMs:r.signalMs,baselineId:r.baseline?r.id:null,candidateId:r.candidate?r.id:null,
+      relationship:r.kind==="paired"?"paired":r.kind==="added"?"candidate_only":"baseline_only",events:[],
+    })),
+  });
+  return dependence.results.filter(r=>r.scenario.startsWith("improvement_")).map(r=>({
+    scenario:r.scenario,excludedIds:r.excludedIds,bookedImprovementMinor:r.improvementMinor,
+  }));
+}
+
+function sha(value:unknown) {
+  return "sha256:"+createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+function replayPair(data:Parameters<typeof prepareDeltaReplay>[0],
+  left:z.infer<typeof replayLedgerSchema>,right:z.infer<typeof replayLedgerSchema>) {
+  const baseline=prepareDeltaReplay(data,left), candidate=prepareDeltaReplay(data,right);
+  return (ids:string[])=>{
+    const excluded=new Set(ids);
+    return [baseline(excluded),candidate(excluded)] as const;
+  };
+}
+
+export async function explainStrategyDelta(raw:z.input<typeof strategyDeltaSchema>,
+  store:Pick<StrategyOutcomeStore,"get">,paths:Pick<import("./backtestLedger.js").TradePathStore,"get">) {
+  const {offset,limit,...settings}=strategyDeltaSchema.parse(raw);
+  let baseline:Book,candidate:Book;
+  let rerun:ReturnType<typeof replayPair>|undefined;
+  if (settings.mode==="booked") {
+    baseline=await store.get(settings.baselineId!);
+    candidate=await store.get(settings.candidateId!);
+    if (sha(baseline)!==settings.baselineId || sha(candidate)!==settings.candidateId) throw Error("outcome hash mismatch");
+  } else {
+    const left=replayLedgerSchema.parse(settings.baseline),right=replayLedgerSchema.parse(settings.candidate);
+    const data=await paths.get(left.artifactId);
+    rerun=replayPair(data,left,right);
+    const [a,b]=rerun([]);
+    if (a.status==="held") return {...a,side:"baseline"};
+    if (b.status==="held") return {...b,side:"candidate"};
+    baseline=outcomeLedger.parse(a.book);
+    candidate=outcomeLedger.parse(b.book);
+  }
+  const {rows,...result}=decompose(baseline,candidate);
+  if (offset>=rows.length) throw Error("offset outside delta");
+  const unresolvedIds=rows.filter(r=>r.kind==="unresolved").map(r=>r.id);
+  // A missing counterpart invalidates ranking, even if its net happened to be zero.
+  const exclusions=[];
+  if (!unresolvedIds.length) for (const rank of rankedExclusions(baseline,candidate,rows)) {
+    let replay=null;
+    if (rerun) {
+      const [a,b]=rerun(rank.excludedIds);
+      if (a.status==="held") return {...a,side:"baseline",scenario:rank.scenario};
+      if (b.status==="held") return {...b,side:"candidate",scenario:rank.scenario};
+      replay={baselineNetMinor:a.book.netProfitMinor,candidateNetMinor:b.book.netProfitMinor,
+        improvementMinor:exact(BigInt(b.book.netProfitMinor)-BigInt(a.book.netProfitMinor))};
+    }
+    exclusions.push({...rank,replay});
+  }
+  const method="opportunity_delta_v1";
+  return {method,mode:settings.mode,runSha256:sha({method,settings}),...result,
+    sources:{baseline:baseline.sourceSha256,candidate:candidate.sourceSha256},
+    unresolvedIds,exclusions:unresolvedIds.length ? null : exclusions,
+    total:rows.length,offset,nextOffset:offset+limit<rows.length ? offset+limit : null,rows:rows.slice(offset,offset+limit)};
 }

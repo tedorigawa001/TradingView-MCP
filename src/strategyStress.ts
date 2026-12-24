@@ -562,7 +562,7 @@ function context(data:PathLedger,q:Common) {
 }
 
 function runLedger(ctx:ReturnType<typeof context>, q:Common, policy?:Policy, replay?:Replay,
-  evidence?:PathLedger["signalEvidence"]) {
+  evidence?:PathLedger["signalEvidence"], excluded?:ReadonlySet<string>) {
   const {price,read}=ctx;
   let trades:Trade[]=ctx.trades;
   const a=q.account, id=policy?.id ?? "recorded";
@@ -594,6 +594,7 @@ function runLedger(ctx:ReturnType<typeof context>, q:Common, policy?:Policy, rep
       if (read(t.entryTime)?.[1]!==t.entryTicks) return hold("signal_price_unconfirmed",t.id);
     }
   }
+  if (excluded?.size) trades=trades.filter(t=>!excluded.has(t.id));
   // A blocked signal cannot see a fill that will occur later in the same minute.
   let pending:{time:number;netMinor:number}[]=[];
   for (const t of trades) {
@@ -635,7 +636,7 @@ function runLedger(ctx:ReturnType<typeof context>, q:Common, policy?:Policy, rep
   const metrics={...account(closes,a.initialBalanceMinor),trades:executed,skipped:trades.length-executed,
     totalCostMinor:exact(total)};
   if (replay && metrics.endingBalanceMinor!==exact(balance)) throw Error("ledger balance mismatch");
-  if (q.offset>=rows.length) throw Error("offset outside ledger");
+  if (q.offset>=rows.length && !excluded?.size) throw Error("offset outside ledger");
   const end=q.offset+q.limit;
   return {id,status:"ok",metrics,rows:rows.slice(q.offset,end),total:rows.length,nextOffset:end<rows.length?end:null};
 }
@@ -664,4 +665,32 @@ export function simulateExitPolicies(data:PathLedger, raw:z.input<typeof exitPol
 export function replayStrategyLedger(data:PathLedger, raw:z.input<typeof replayLedgerSchema>) {
   const q=replayLedgerSchema.parse(raw);
   return {...provenance(data,q,"ledger_replay_v1"),mode:q.mode,...runLedger(context(data,q),q,q.policy,q,data.signalEvidence)};
+}
+
+// Reuse the validated path index and its scan budget across all exclusion runs.
+// Exclude opportunities only after validating the original signal universe.
+export function prepareDeltaReplay(data:PathLedger, q:Replay) {
+  const ctx=context(data,q);
+  const full=q.mode==="full";
+  const signals=[...data.trades,...(full ? data.signalEvidence?.additionalSignals ?? [] : [])];
+  if (signals.length>500) throw Error("delta supports at most 500 opportunities per side");
+  const directions=new Map(signals.map(t=>[t.id,t.direction]));
+  const {currency,moneyDecimals,initialBalanceMinor,lotUnits}=q.account;
+  const sourceSha256=provenance(data,q,"ledger_replay_v1").runSha256;
+  return (excluded:ReadonlySet<string>)=>{
+    const result=runLedger(ctx,{...q,offset:0,limit:500},q.policy,q,data.signalEvidence,excluded);
+    if ("reason" in result) return {status:"held" as const,reason:result.reason,tradeId:result.tradeId};
+    const scope={symbol:data.symbol,currency,moneyDecimals,initialBalanceMinor,lotUnits,
+      fromMs:(full ? data.signalEvidence!.fromTime : ctx.trades[0].entryTime)*1000,
+      toMs:(full ? data.signalEvidence!.toTime : data.confirmedThrough)*1000};
+    const trades=result.rows.map(row=>({
+      id:row.id,signalMs:row.entryTime*1000,
+      fill:"fills" in row ? {direction:directions.get(row.id)!,entryMs:row.entryTime*1000,
+        exitMs:row.fills.at(-1)!.time*1000,units:row.units,
+        grossMinor:exact(BigInt(row.netMinor)+BigInt(row.costMinor)),
+        costMinor:row.costMinor,netProfitMinor:row.netMinor} : null,
+    }));
+    return {status:"ok" as const,book:{schemaVersion:"strategy-outcomes-v1" as const,scope,sourceSha256,
+      complete:true as const,closedTradeCount:result.metrics.trades,netProfitMinor:result.metrics.netProfitMinor,trades}};
+  };
 }

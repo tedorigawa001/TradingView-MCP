@@ -22,7 +22,8 @@ import { ForwardTestLedger, forwardStartSchema, forwardStatusSchema, forwardWrit
 import { diagnosticSchema, getStrategyDiagnostics } from "./strategyDiagnostics.js";
 import { reconciliationSchema, reconcileStrategyLedgers } from "./strategyReconciliation.js";
 import { runStrategyMonteCarlo, strategyMonteCarloSchema } from "./strategyMonteCarlo.js";
-import { analyzeStrategyTradeDependence, tradeDependenceSchema } from "./strategyTradeDependence.js";
+import { analyzeStrategyTradeDependence, tradeDependenceSchema, StrategyOutcomeStore,
+  strategyDeltaSchema, explainStrategyDelta } from "./strategyTradeDependence.js";
 import { analyzeStrategyContribution, strategyContributionSchema } from "./strategyContribution.js";
 import { stressStrategyCosts, strategyCostStressSchema } from "./strategyCostStress.js";
 import { checkReplayScenario, replayScenarioSchema } from "./replayScenario.js";
@@ -278,6 +279,7 @@ export interface ServerDeps {
   /** Local-only Bookmap Collector directory. It is read-only evidence, never a trading feed. */
   bookmapFlowDirectory?: string;
   tradePaths?: Pick<TradePathStore, "get">;
+  strategyOutcomes?: Pick<StrategyOutcomeStore, "get">;
   backtestLedgers?: Pick<BacktestLedgerStore, "get">;
   backtestSliceJournal?: Pick<BacktestSliceJournalStore, "recordSummary">;
   researchPeriodUsage?: Pick<ResearchPeriodUsageStore, "record" | "recordBatch" | "check" | "recordToolAccess" | "recordToolAccessBatch" | "preflightOos" | "declareForwardPeriod" | "shortenForwardPeriod"> & Partial<Pick<ResearchPeriodUsageStore, "withRelationSnapshot" | "relationJournalPath" | "relationDeclarationPath">>;
@@ -495,7 +497,7 @@ const SERVER_VERSION: string = (() => {
   }
 })();
 
-export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, alertPairDirectory, tradePaths = new TradePathStore(), backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
+export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, alertPairDirectory, tradePaths = new TradePathStore(), strategyOutcomes = new StrategyOutcomeStore(), backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
   const chartOperations = new SerialOperationQueue(chartOperationLock ?? new ChartOperationLock());
   const sandboxPath = backtestSandboxPath ?? (chartOperationLock ? undefined : `${resolveChartOperationLockPath()}.backtest-pending.json`);
   const backtestOperation = (operation: () => Promise<ToolResult>) => chartOperations.run(async () => {
@@ -6725,6 +6727,20 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     },
     async input => {
       try { return jsonResult(analyzeStrategyContribution(input), true); }
+      catch (error) { return errorResult(error); }
+    },
+  );
+
+  server.registerTool(
+    "explain_strategy_delta",
+    {
+      description: "Reconcile paired opportunity P&L changes by unit gross, size, costs and added or removed trades. " +
+        "Compare top 1/3/5 exclusions. Only reads local immutable ledgers.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: strategyDeltaSchema,
+    },
+    async input => {
+      try { return jsonResult(await explainStrategyDelta(input, strategyOutcomes, tradePaths), true); }
       catch (error) { return errorResult(error); }
     },
   );

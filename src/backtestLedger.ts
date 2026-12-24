@@ -118,7 +118,7 @@ export async function readJournalForFraming(path: string): Promise<string | null
   }
 }
 
-class ImmutableLedgerStore<T extends { trades: unknown[] }> {
+export class ImmutableLedgerStore<T extends { trades: unknown[] }> {
   constructor(private readonly directory: string, private readonly schema: z.ZodType<T>) {}
 
   private async checkDirectory(): Promise<void> {
