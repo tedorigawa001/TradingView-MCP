@@ -116,8 +116,8 @@ export async function readJournalForFraming(path: string): Promise<string | null
   }
 }
 
-export class BacktestLedgerStore {
-  constructor(private readonly directory = resolveBacktestLedgerDirectory()) {}
+class ImmutableLedgerStore<T extends { trades: unknown[] }> {
+  constructor(private readonly directory: string, private readonly schema: z.ZodType<T>) {}
 
   private async checkDirectory(): Promise<void> {
     const stat = await lstat(this.directory);
@@ -125,16 +125,16 @@ export class BacktestLedgerStore {
     ownerOnly(stat);
   }
 
-  async get(artifactId: string): Promise<BacktestLedger> {
+  async get(artifactId: string): Promise<T> {
     hashSchema.parse(artifactId);
     await this.checkDirectory();
     const body = await readBacktestLedgerFile(join(this.directory, `${artifactId.slice(7)}.json`), true);
     if (digest(body) !== artifactId) throw new Error("ledger artifact hash mismatch");
-    return backtestLedgerSchema.parse(JSON.parse(body.toString("utf8")));
+    return this.schema.parse(JSON.parse(body.toString("utf8")));
   }
 
   async register(input: unknown): Promise<{ artifact_id: string; records: number }> {
-    const ledger = backtestLedgerSchema.parse(input);
+    const ledger = this.schema.parse(input);
     const body = Buffer.from(JSON.stringify(ledger));
     if (body.length > BACKTEST_LEDGER_MAX_BYTES) throw new Error("ledger artifact exceeds size limit");
     const artifactId = digest(body);
@@ -153,6 +153,10 @@ export class BacktestLedgerStore {
     } finally { await unlink(temporary); }
     return { artifact_id: artifactId, records: ledger.trades.length };
   }
+}
+
+export class BacktestLedgerStore extends ImmutableLedgerStore<BacktestLedger> {
+  constructor(directory = resolveBacktestLedgerDirectory()) { super(directory, backtestLedgerSchema); }
 }
 
 export function summarizeBacktestLedger(input: unknown, options: unknown) {
@@ -266,4 +270,224 @@ export function summarizeBacktestLedger(input: unknown, options: unknown) {
       "content_hash_does_not_prove_prespecified_slice_selection", "slice_search_count_is_not_tracked",
       "missing_outcomes_are_not_zero_returns", "bps_sums_are_not_portfolio_returns", "not_a_statistical_candidate_test",
       "break_even_cost_is_sample_mean_not_execution_feasibility_or_confidence_bound"] };
+}
+
+// Path evidence is one immutable join, separate from gross-bps summary ledgers.
+// Prices are integer ticks. Times identify the **open** of a confirmed UTC minute.
+const minute = z.number().int().min(0).max(4_102_444_800).multipleOf(60);
+const ticks = z.number().int().min(1).max(1e12);
+const pathTradeSchema = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_.:-]{1,120}$/),
+  direction: z.enum(["long", "short"]),
+  entryTime: minute, exitTime: minute, exitAtClose: z.boolean(),
+  entryTicks: ticks, initialStopTicks: ticks, exitTicks: ticks,
+}).strict().refine(t => t.entryTime <= t.exitTime &&
+  (t.direction === "long" ? t.initialStopTicks < t.entryTicks : t.initialStopTicks > t.entryTicks),
+"invalid trade chronology or initial risk");
+
+type Candle = [time: number, open: number, high: number, low: number, close: number];
+const pathLedgerSchema = z.object({
+  schemaVersion: z.literal("trade-paths-v1"),
+  symbol: symbolSchema,
+  sourceId: z.string().regex(/^[A-Za-z0-9_.:-]{1,120}$/),
+  sourceSha256: hashSchema,
+  intervalSeconds: z.literal(60),
+  priceBasis: z.enum(["bid", "ask", "mid", "last"]),
+  tickSize: z.number().positive().max(1e9),
+  confirmedThrough: minute,
+  trades: z.array(pathTradeSchema).min(1).max(5000),
+  // Validate in one pass, with bounded diagnostics even for large invalid arrays.
+  bars: z.custom<Candle[]>(value => Array.isArray(value) && value.length >= 1 && value.length <= 600_000),
+}).strict().superRefine((data, ctx) => {
+  const fail = (message: string) => ctx.addIssue({ code: "custom", message });
+  if (new Set(data.trades.map(t => t.id)).size !== data.trades.length) return fail("duplicate trade id");
+  const boundaries = new Set(data.trades.flatMap(t => [t.entryTime, t.exitTime]));
+  const fills = new Map<number, Candle>();
+  let previous = -1;
+  for (const bar of data.bars) {
+    if (!Array.isArray(bar) || bar.length !== 5 || !bar.every(Number.isSafeInteger)) return fail("invalid OHLC tuple");
+    const [time, open, high, low, close] = bar;
+    if (time <= previous || time % 60 || time >= data.confirmedThrough) return fail("invalid or unconfirmed minute");
+    if (low < 1 || high > 1e12 || high < Math.max(open, close) || low > Math.min(open, close)) return fail("invalid OHLC range");
+    if (boundaries.has(time)) fills.set(time, bar);
+    previous = time;
+  }
+  for (const t of data.trades) {
+    if (t.exitTime >= data.confirmedThrough) return fail("unconfirmed trade");
+    const entry = fills.get(t.entryTime), exit = fills.get(t.exitTime);
+    if (entry && entry[1] !== t.entryTicks) return fail("entry must match the opening tick");
+    if (exit && (t.exitAtClose ? exit[4] !== t.exitTicks : t.exitTicks < exit[3] || t.exitTicks > exit[2]))
+      return fail("exit inconsistent with the candle");
+  }
+});
+type PathLedger = z.infer<typeof pathLedgerSchema>;
+
+export class TradePathStore extends ImmutableLedgerStore<PathLedger> {
+  constructor(directory = join(resolveBacktestLedgerDirectory(), "trade-paths")) {
+    super(directory, pathLedgerSchema);
+  }
+}
+
+const rLevel = z.number().min(-100).max(100);
+const observation = z.object({
+  artifactId: hashSchema,
+  anchor: z.enum(["entry", "exit", "first_reach"]),
+  anchorR: rLevel.positive().optional(),
+  delayMinutes: z.number().int().min(0).max(1439).default(0),
+  forwardMinutes: z.number().int().min(1).max(1440).optional(),
+  offset: z.number().int().min(0).max(4999).default(0),
+  limit: z.number().int().min(1).max(100).default(25),
+}).strict();
+export const tradePathsSchema = observation.extend({
+  targetR: z.array(rLevel.positive()).min(1).max(12)
+    .refine(levels => new Set(levels).size === levels.length, "duplicate target"),
+});
+export const barrierOrderSchema = observation.extend({
+  takeProfitR: rLevel.positive(), stopR: rLevel,
+}).refine(v => v.stopR < v.takeProfitR, "stopR must be below takeProfitR");
+
+type Observation = z.infer<typeof observation>;
+type MinuteR = { time: number; open: number; high: number; low: number; close: number };
+type Coverage = "complete" | "gap" | "short_tail" | "missing_anchor" | "partial_exit" | "not_active" | "not_reached";
+
+function page<T extends { coverage: Coverage }>(data: PathLedger, q: Observation, rows: T[]) {
+  const { trades: _trades, bars: _bars, ...scope } = data;
+  const { artifactId, offset, limit, ...parameters } = q;
+  const end = offset + limit;
+  const coverageCounts: Record<string, number> = {};
+  for (const row of rows) coverageCounts[row.coverage] = (coverageCounts[row.coverage] ?? 0) + 1;
+  return { artifactId, scope, parameters, coverageCounts, total: rows.length,
+    offset, nextOffset: end < rows.length ? end : null, rows: rows.slice(offset, end) };
+}
+
+function observe<T>(data: PathLedger, q: Observation,
+  measure: (bars: MinuteR[], complete: boolean, anchorTime: number, exitR: number, partial?: MinuteR) => T) {
+  if (digest(Buffer.from(JSON.stringify(data))) !== q.artifactId) throw new Error("path artifact mismatch");
+  if (q.offset >= data.trades.length) throw new Error("offset outside ledger");
+  if (q.anchor === "entry" ? q.forwardMinutes !== undefined : q.forwardMinutes === undefined)
+    throw new Error("forwardMinutes required only for post-anchor windows");
+  if (q.forwardMinutes !== undefined && q.delayMinutes >= q.forwardMinutes) throw new Error("no active minutes");
+  if ((q.anchor === "first_reach") !== (q.anchorR !== undefined))
+    throw new Error("anchorR required only for first_reach");
+  const index = new Map(data.bars.map(bar => [bar[0], bar]));
+  const last = data.bars.at(-1)![0];
+  let budget = 2_000_000;
+  return data.trades.map(t => {
+    const side = t.direction === "long" ? 1 : -1;
+    const risk = Math.abs(t.entryTicks - t.initialStopTicks);
+    const signedR = (price: number) => (price - t.entryTicks) * side / risk;
+    const exitR = signedR(t.exitTicks);
+    const project = ([time, open, high, low, close]: Candle): MinuteR => ({
+      time, open: signedR(open), high: signedR(side === 1 ? high : low),
+      low: signedR(side === 1 ? low : high), close: signedR(close),
+    });
+    const identity = { id: t.id, direction: t.direction, initialRiskTicks: risk, exitR };
+    const bars: MinuteR[] = [];
+    let partial: MinuteR | undefined;
+    const holding = q.anchor === "entry";
+    let anchorTime = holding ? t.entryTime : t.exitTime;
+    if (q.anchor === "first_reach") {
+      // A later touch cannot establish the first touch across a hole in the prefix.
+      let reason: Coverage = "not_reached";
+      for (let time = t.entryTime; time <= t.exitTime; time += 60) {
+        if (--budget < 0) throw new Error("trade path scan limit exceeded");
+        const bar = index.get(time);
+        if (!bar) { reason = time > last ? "short_tail" : "gap"; break; }
+        const candle = project(bar);
+        const intrabar = time === t.exitTime && !t.exitAtClose;
+        if ((intrabar ? Math.max(candle.open, exitR) : candle.high) >= q.anchorR!) {
+          anchorTime = time;
+          reason = "complete";
+          break;
+        }
+        if (intrabar && candle.high >= q.anchorR!) reason = "partial_exit";
+      }
+      if (reason !== "complete") return { ...identity, anchorTime: null, activeFrom: null,
+        coverage: reason, observedMinutes: 0, ...measure([], false, 0, exitR) };
+    }
+    const activeFrom = anchorTime + (q.delayMinutes + (holding ? 0 : 1)) * 60;
+    const end = holding ? t.exitTime : anchorTime + q.forwardMinutes! * 60;
+    let coverage: Coverage = index.has(anchorTime) ? "complete" : "missing_anchor";
+    if (activeFrom > end) coverage = "not_active";
+    for (let time = activeFrom; coverage === "complete" && time <= end; time += 60) {
+      if (--budget < 0) throw new Error("trade path scan limit exceeded");
+      const bar = index.get(time);
+      if (!bar) { coverage = time > last ? "short_tail" : "gap"; break; }
+      if (holding && time === t.exitTime && !t.exitAtClose) {
+        partial = project(bar);
+        coverage = "partial_exit";
+        break;
+      }
+      bars.push(project(bar));
+    }
+    return { ...identity, anchorTime, activeFrom, coverage, observedMinutes: bars.length,
+      ...measure(bars, coverage === "complete", anchorTime, exitR, partial) };
+  });
+}
+
+export function analyzeTradePaths(data: PathLedger, options: z.input<typeof tradePathsSchema>) {
+  const q = tradePathsSchema.parse(options);
+  const rows = observe(data, q, (bars, complete, anchor, exitR, partial) => {
+    let mfeR = 0, maeR = 0, peak = -Infinity, peakTime = 0, maxPullbackR = 0, speed = 0;
+    let negative: number | null = null, recoveryMinutes: number | null = null;
+    for (const bar of bars) {
+      mfeR = Math.max(mfeR, bar.high);
+      maeR = Math.max(maeR, -bar.low);
+      // Consecutive closes establish time order without assuming an intrabar tick path.
+      if (bar.close >= peak) { peak = bar.close; peakTime = bar.time; }
+      if (peak - bar.close > maxPullbackR) {
+        maxPullbackR = peak - bar.close;
+        speed = maxPullbackR * 60 / (bar.time - peakTime);
+      }
+      if (negative === null && bar.close < 0) negative = bar.time;
+      if (negative !== null && recoveryMinutes === null && bar.close >= 0)
+        recoveryMinutes = (bar.time - negative) / 60;
+    }
+    if (!complete) {
+      // The final candle may have continued after the fill. Only its open and fill are certain.
+      const excursionBounds = partial ? {
+        mfeR: [Math.max(mfeR, partial.open, exitR), Math.max(mfeR, partial.high)],
+        maeR: [Math.max(maeR, -partial.open, -exitR), Math.max(maeR, -partial.low)],
+      } : null;
+      return { firstTimes: null, firstMinutes: null, mfeR: null, maeR: null, excursionBounds,
+        captureRatio: null, recoveryMinutes: null, maxPullbackR: null, pullbackRPerMinute: null };
+    }
+    const firstTimes = q.targetR.map(level => bars.find(b => b.high >= level)?.time ?? null);
+    return { firstTimes, firstMinutes: firstTimes.map(time => time === null ? null : (time - anchor) / 60),
+      mfeR, maeR, recoveryMinutes, maxPullbackR, pullbackRPerMinute: speed, excursionBounds: null,
+      captureRatio: q.anchor === "entry" && !q.delayMinutes && mfeR > 0 ? exitR / mfeR : null };
+  });
+  const valid = rows.filter(r => r.firstTimes !== null);
+  const targets = q.targetR.map((targetR, i) => {
+    const hits = valid.filter(r => r.firstTimes![i] !== null).length;
+    return { targetR, hits, denominator: valid.length, rate: valid.length ? hits / valid.length : null };
+  });
+  return { ...page(data, q, rows), targets };
+}
+
+export function analyzeBarrierOrder(data: PathLedger, options: z.input<typeof barrierOrderSchema>) {
+  const q = barrierOrderSchema.parse(options);
+  const counts = { tp_first: 0, sl_first: 0, ambiguous: 0, neither: 0, insufficient: 0 };
+  const rows = observe(data, q, (bars, complete, _anchor, exitR, partial) => {
+    function result(outcome: keyof typeof counts, firstTime: number | null = null, openThroughR: number | null = null) {
+      counts[outcome]++;
+      return { outcome, firstTime, openThroughR };
+    }
+    for (let i = 0; i < bars.length + (partial ? 1 : 0); i++) {
+      const bar = bars[i] ?? partial!;
+      if (bar.open >= q.takeProfitR) return result("tp_first", bar.time, bar.open);
+      if (bar.open <= q.stopR) return result("sl_first", bar.time, bar.open);
+      const tp = bar.high >= q.takeProfitR, sl = bar.low <= q.stopR;
+      if (bar === partial && exitR < q.takeProfitR && exitR > q.stopR) {
+        // The extremes may both be after the exit. An untouched full range rules them out.
+        return result(tp || sl ? "insufficient" : "neither");
+      }
+      if (tp && sl) return result("ambiguous", bar.time);
+      if (tp || sl) return result(tp ? "tp_first" : "sl_first", bar.time);
+    }
+    return result(complete ? "neither" : "insufficient");
+  });
+  const tpFirstBounds = { minimum: counts.tp_first, maximum: counts.tp_first + counts.ambiguous,
+    denominator: rows.length - counts.insufficient };
+  return { ...page(data, q, rows), counts, tpFirstBounds };
 }

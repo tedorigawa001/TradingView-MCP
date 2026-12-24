@@ -7,7 +7,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { TradingViewNotAvailableError, type CdpClient } from "./cdp.js";
 import type { OhlcvBar, StrategyPineIdentity, StrategyReport, StrategyTradeLedger, TradingView } from "./tradingview.js";
 import { assertStrategyInputSweepOptions } from "./tradingview.js";
-import { BacktestLedgerStore, backtestLedgerSummarySchema, summarizeBacktestLedger } from "./backtestLedger.js";
+import { TradePathStore, tradePathsSchema, barrierOrderSchema, analyzeTradePaths, analyzeBarrierOrder,
+  BacktestLedgerStore, backtestLedgerSummarySchema, summarizeBacktestLedger } from "./backtestLedger.js";
 import { BacktestSliceJournalStore, backtestSliceResearchIdSchema } from "./backtestSliceJournal.js";
 import { PROXY_SET_SOURCE_PREFIX, ForecastSetStore, forecastSetComponentHashes, forecastSetInputSchema, forecastSetSourceDigest, normalizeInlineForecastSet } from "./forecastSet.js";
 import { RISK_BACKTEST_CONTRACT, RISK_BACKTEST_LIMITATIONS, RiskBacktestError, WITHIN_DAY_LIMITATION, backtestRiskForecast, normalizeWeights } from "./riskForecastBacktest.js";
@@ -274,6 +275,7 @@ export interface ServerDeps {
   cmeGoldOpenInterest?: Pick<CmeDailyBulletinClient, "getLatestGoldOpenInterest">;
   /** Local-only Bookmap Collector directory. It is read-only evidence, never a trading feed. */
   bookmapFlowDirectory?: string;
+  tradePaths?: Pick<TradePathStore, "get">;
   backtestLedgers?: Pick<BacktestLedgerStore, "get">;
   backtestSliceJournal?: Pick<BacktestSliceJournalStore, "recordSummary">;
   researchPeriodUsage?: Pick<ResearchPeriodUsageStore, "record" | "recordBatch" | "check" | "recordToolAccess" | "recordToolAccessBatch" | "preflightOos" | "declareForwardPeriod" | "shortenForwardPeriod"> & Partial<Pick<ResearchPeriodUsageStore, "withRelationSnapshot" | "relationJournalPath" | "relationDeclarationPath">>;
@@ -491,7 +493,7 @@ const SERVER_VERSION: string = (() => {
   }
 })();
 
-export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, alertPairDirectory, backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
+export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journal, researchJournal, measurementJournal = new StrategyResearchJournalStore(resolveMeasurementResearchJournalPath()), nativeBarHistory = new NativeBarHistory(), futuresOpenInterestHistory, policyRateHistory, policyRateHeartbeats, policyRateOfficialHistory, cmeGoldOpenInterest, bookmapFlowDirectory, chartOperationLock, backtestSandboxPath, alertPairDirectory, tradePaths = new TradePathStore(), backtestLedgers = new BacktestLedgerStore(), backtestSliceJournal = new BacktestSliceJournalStore(), researchPeriodUsage = new ResearchPeriodUsageStore(undefined, undefined, { researchJournalPath: resolveStrategyResearchJournalPath() }), forecastSets = new ForecastSetStore(), forecastLossJournal = new ForecastLossJournalStore(), barSeries = new BarSeriesStore(), proxySets = new ProxySetStore(), realizedCovarianceJournal = new RealizedCovarianceJournalStore(), riskBacktestJournal = new RiskBacktestJournalStore(), researchTrials = new ResearchTrialStore(), researchSeriesRelations, zoneResolver, replayPublisher, forwardTests = new ForwardTestLedger() }: ServerDeps): McpServer {
   const chartOperations = new SerialOperationQueue(chartOperationLock ?? new ChartOperationLock());
   const sandboxPath = backtestSandboxPath ?? (chartOperationLock ? undefined : `${resolveChartOperationLockPath()}.backtest-pending.json`);
   const backtestOperation = (operation: () => Promise<ToolResult>) => chartOperations.run(async () => {
@@ -6078,6 +6080,34 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         const result = await researchTrials.check(researchTrialsCheckSchema.parse(query));
         return jsonResult(summary_only ? summarizeTrialsAssessment(result) : result);
       } catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "analyze_trade_paths",
+    {
+      description: "Measure directional excursions, recovery and simple R target hits on registered closed M1 candles. " +
+        "Use the artifactId from the local ledger importer with --trade-paths. No chart access or orders.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: tradePathsSchema,
+    },
+    async input => {
+      try { return jsonResult(analyzeTradePaths(await tradePaths.get(input.artifactId), input), true); }
+      catch (error) { return errorResult(error); }
+    },
+  );
+
+  server.registerTool(
+    "analyze_barrier_order",
+    {
+      description: "Compare take-profit and stop first touches in initial risk units on registered closed M1 candles. " +
+        "Report ambiguous intrabar order and incomplete coverage separately. No chart access or orders.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: barrierOrderSchema,
+    },
+    async input => {
+      try { return jsonResult(analyzeBarrierOrder(await tradePaths.get(input.artifactId), input), true); }
+      catch (error) { return errorResult(error); }
     },
   );
 
