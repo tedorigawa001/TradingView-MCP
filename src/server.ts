@@ -7448,8 +7448,14 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         "quality issues, cost-condition differences, ties, and insufficient samples are not " +
         "silently ignored. Without confirm=true this only previews the plan. Never places orders.",
       inputSchema: chartWalkInput.partial().extend({ local: localWalkForwardSchema.optional() })
-        .refine(q => q.local ? Object.keys(q).length === 1 : chartWalkInput.safeParse(q).success,
-          "supply local alone or a complete chart walk-forward request"),
+        .superRefine((q, ctx) => {
+          const chart = q.local ? undefined : chartWalkInput.safeParse(q);
+          if (chart ? chart.success : Object.keys(q).length === 1) return;
+          ctx.addIssue({ code: "custom", message: "supply local alone or a complete chart walk-forward request" });
+          // Every field is optional in the listed schema, so name the ones a chart request still lacks.
+          for (const issue of chart?.error?.issues ?? [])
+            ctx.addIssue({ code: "custom", path: issue.path, message: issue.message });
+        }),
     },
     async (input, extra) => {
       if (input.local) {

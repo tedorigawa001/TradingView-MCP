@@ -45,7 +45,7 @@ async function fixture(t){
     const {planSha256}=await preview();
     return call({action:"evaluate",plan,expectedPlanSha256:planSha256,...opts});
   }
-  return {put,plan,preview,run,call};
+  return {put,plan,preview,run,call,client};
 }
 test("MCP local mode pins 24/6 windows and selects on train only, with no chart or lock",async t=>{
   const {plan,preview,run,put,call}=await fixture(t);
@@ -171,4 +171,28 @@ test("refuses mixed chart and ledger input, unknown keys, invalid calendar, univ
   const x=book([5,2,-2,1,-10,9]);x.trades[0].id="unlinked";
   plan.candidates[0].artifactId=await put(x);
   await assert.rejects(preview(),/opportunity mismatch/);
+});
+test("an incomplete chart request names each missing field, and a mixed request names none",async t=>{
+  const {client,plan}=await fixture(t);
+  const hint="supply local alone or a complete chart walk-forward request";
+  const fold=n=>({fold_id:"f"+n,train_from:"2020-01-01T00:00:00Z",train_to:"2020-06-01T00:00:00Z",
+    test_from:"2020-07-01T00:00:00Z",test_to:"2020-12-01T00:00:00Z"});
+  const complete={expected_symbol:"FX:EURUSD",expected_timeframe:"60",mode:"rolling",
+    candidates:[{pine_id:"USER;abcdefgh"},{pine_id:"USER;ijklmnop"}],folds:[fold(1),fold(2)]};
+  async function refusal(args){
+    const r=await client.callTool({name:"run_strategy_walk_forward",arguments:args});
+    assert.equal(r.isError,true);
+    const [first,...rest]=r.content[0].text.split("\n");
+    assert.ok(first.includes("Input validation error") && first.endsWith(hint),first);
+    return rest.map(line=>line.match(/ at (\S+)$/)?.[1]??line);
+  }
+  const names=Object.keys(complete).sort();
+  assert.deepEqual((await refusal({})).sort(),names);
+  for (const name of names) {
+    const {[name]:_omitted,...others}=complete;
+    assert.deepEqual(await refusal(others),[name]);
+  }
+  const local={action:"plan",plan};
+  assert.deepEqual(await refusal({local,confirm:true}),[]);
+  assert.deepEqual(await refusal({local,...complete}),[]);
 });

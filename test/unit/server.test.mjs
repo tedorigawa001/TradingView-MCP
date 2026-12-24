@@ -1491,6 +1491,18 @@ test("exposes exactly the expected tools including the indicator table study", a
   assert.ok(byName.get("draw_trade_plan_on_chart").inputSchema.properties.confirm_chart_switch);
 });
 
+test("the README states the number of registered tools and names every one in its Tools section", async (t) => {
+  const client = await connectedClient(makeDeps()); t.after(() => client.close());
+  const names = (await client.listTools()).tools.map((tool) => tool.name);
+  // Split on either line ending: a Windows checkout can hold the README with CRLF.
+  const lines = (await readFile(new URL("../../README.md", import.meta.url), "utf8")).split(/\r?\n/);
+  const start = lines.findIndex((line) => line.startsWith("## Tools ("));
+  assert.equal(lines[start], `## Tools (${names.length} Total)`);
+  const end = lines.findIndex((line, index) => index > start && line.startsWith("## "));
+  const section = lines.slice(start, end).join("\n");
+  assert.deepEqual(names.filter((name) => !section.includes(`\`${name}\``)), []);
+});
+
 test("run_indicator_table_study validates scope, previews by default and captures under one lock through cleanup", async () => {
   const pineId = "USER;abcdefgh12345678";
   const charts = [

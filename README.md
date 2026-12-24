@@ -148,7 +148,7 @@ With TradingView running in debug mode, ask your AI agent:
 
 The agent can combine tools such as `get_chart_context` (what is displayed), `get_chart_screenshot` (visual evidence), and `get_ohlcv` (numeric evidence).
 
-## Tools (176 Total)
+## Tools (177 Total)
 
 The AI selects the appropriate tools automatically; you do not need to memorize them.
 
