@@ -6777,12 +6777,12 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     "run_strategy_monte_carlo",
     {
       description: "Run 10,000 seeded circular block-bootstrap paths over supplied closed trades. " +
-        "Resizes from realized equity using per-lot risk, costs and margin. Returns drawdown, return, skips and loss probabilities.",
+        "Supply sample for compound risk sizing or comparison for shared UTC trading days and cost shocks across 2-6 local outcome ledgers.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: strategyMonteCarloSchema,
     },
     async (input, extra) => {
-      try { return jsonResult(await runStrategyMonteCarlo(input, extra.signal)); }
+      try { return jsonResult(await runStrategyMonteCarlo(input, extra.signal, strategyOutcomes)); }
       catch (error) { return errorResult(error); }
     },
   );
