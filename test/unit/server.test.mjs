@@ -1435,6 +1435,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "register_strategy_hypothesis",
       "remove_owned_study",
       "remove_study_by_id",
+      "replay_strategy_ledger",
       "run_backtest",
       "run_backtest_matrix",
       "run_carry_core_primary_test",
@@ -1461,6 +1462,7 @@ test("exposes exactly the expected tools including the indicator table study", a
       "set_symbol",
       "set_timeframe",
       "shorten_forward_period",
+      "simulate_exit_policies",
       "start_chart_replay",
       "start_forward_test",
       "step_chart_replay",
@@ -1849,7 +1851,7 @@ async function nativeMcpFixture(t, hooks = {}) {
 test("105-3 MCP exposes nine gated tools, strict no-import inputs and accurate side-effect hints", async (t) => {
   const client = await connectedClient(makeDeps()); t.after(() => client.close());
   const tools = (await client.listTools()).tools;
-  assert.equal(tools.length, 171);
+  assert.equal(tools.length, 173);
   for (const name of ["prepare_native_bar_recording", "get_native_bar_recording_status", "get_native_bar_history",
     "get_native_bar_history_as_of", "prepare_native_bar_history_prune", "prepare_native_bar_clock_recovery"]) {
     assert.equal(tools.find((tool) => tool.name === name).annotations.readOnlyHint, true);

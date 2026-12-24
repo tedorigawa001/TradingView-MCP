@@ -102,6 +102,7 @@ import {
 } from "./strategyWalkForward.js";
 import { runStrategyWalkForwardFalsificationAudit } from "./strategyWalkForwardFalsificationAudit.js";
 import {
+  simulateExitPolicies, exitPoliciesSchema, replayStrategyLedger, replayLedgerSchema,
   evaluateStrategyRerunStress,
   evaluateStrategyStress,
   type StrategyStressScenario,
@@ -6655,6 +6656,34 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
     async (input) => {
       try { return jsonResult(diagnoseStrategyTradeOverlap(input)); }
       catch (err) { return errorResult(err); }
+    },
+  );
+
+  server.registerTool(
+    "replay_strategy_ledger",
+    {
+      description: "Recalculate a local strategy ledger in entry order with fixed lots, risk-based sizing or a complete " +
+        "signal replay. Includes lot steps, loss history, initial equity, margin and exit-policy changes. Offline only.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: replayLedgerSchema,
+    },
+    async input => {
+      try { return jsonResult(replayStrategyLedger(await tradePaths.get(input.artifactId), input), true); }
+      catch (error) { return errorResult(error); }
+    },
+  );
+
+  server.registerTool(
+    "simulate_exit_policies",
+    {
+      description: "Compare recorded exits and declarative policies on the same registered M1 entries and lot counts. " +
+        "Time limits count from entry, including the entry minute. Unresolved candle order or missing prices hold the policy.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: exitPoliciesSchema,
+    },
+    async input => {
+      try { return jsonResult(simulateExitPolicies(await tradePaths.get(input.artifactId), input), true); }
+      catch (error) { return errorResult(error); }
     },
   );
 

@@ -18,11 +18,12 @@ const trade = z.strictObject({
   observed: z.strictObject({ units: positive, entryMs: time, exitMs: time, entryPoints: positive,
     exitPoints: positive, totalCommissionMinor: nonnegative }).nullable(),
 });
+const events = z.array(z.strictObject({id:name, type:name, releaseMs:time})).max(2000);
 const sample = z.strictObject({
   sourceSha256: hash, sourceKind: z.enum(["historical","synthetic"]), symbol: name,
   currency: z.string().regex(/^[A-Z]{3}$/), moneyDecimals: nonnegative.max(8), pricePoint: name,
   lotUnits: positive, minimumUnits: positive, initialBalanceMinor: positive,
-  events: z.array(z.strictObject({id:name, type:name, releaseMs:time})).max(2000),
+  events,
   trades: z.array(trade).min(1).max(500),
 });
 const session = z.strictObject({ fromMinuteUtc: nonnegative.max(1439), toMinuteUtc: positive.max(1440),
@@ -40,7 +41,7 @@ type Leg = z.infer<typeof leg>;
 type Trade = z.infer<typeof trade>;
 
 const digest = (v: unknown) => "sha256:" + createHash("sha256").update(JSON.stringify(v)).digest("hex");
-function exact(value: bigint) {
+export function exact(value: bigint) {
   const n = Number(value);
   if (!Number.isSafeInteger(n)) throw new Error("monetary or quantity result outside exact range");
   return n;
@@ -61,7 +62,10 @@ function validate(s: Sample, scenarios: Scenario[]) {
       o.entryMs < t.entry.decisionMs || o.exitMs < t.exit.decisionMs || o.exitMs < o.entryMs))
       throw new Error("invalid observed fill chronology or quantity");
   }
-  const eventTypes = new Set(s.events.map(event => event.type));
+  validatePricing(s.events, scenarios);
+}
+function validatePricing(input: Sample["events"], scenarios: Scenario[]) {
+  const eventTypes = new Set(input.map(event => event.type));
   for (const model of scenarios) {
     let end = 0;
     for (const band of model.sessions) {
@@ -75,7 +79,7 @@ function validate(s: Sample, scenarios: Scenario[]) {
 }
 
 type Close = {time:number; net:bigint};
-function account(closes: Close[], initial: number) {
+export function account(closes: Close[], initial: number) {
   const pnl = new Map<number,bigint>();
   for (const c of closes) pnl.set(c.time,(pnl.get(c.time) ?? 0n)+c.net);
   let balance = BigInt(initial), peak = balance, maxDD = 0n, maxDDPercent = 0;
@@ -108,7 +112,7 @@ function observedAccount(s: Sample) {
     commissionMinor:closes.length?exact(commission):null, metrics:closes.length?account(closes,s.initialBalanceMinor):null};
 }
 
-function releaseTimes(s:Sample) {
+function releaseTimes(s:Pick<Sample, "events">) {
   const times = new Map<string, number[]>();
   for (const event of s.events) {
     const list = times.get(event.type) ?? [];
@@ -202,4 +206,32 @@ export function stressStrategyCosts(raw:z.input<typeof strategyCostStressSchema>
     runSha256:digest({method,sampleSha256,scenarios:input.scenarios}),
     suppliedFills:observedAccount(input.sample), baselineId:results[0].id,
     modeled:results.map(r=>({...r,netChangeFromBaselineMinor:exact(BigInt(r.netProfitMinor)-BigInt(results[0].netProfitMinor))})) };
+}
+
+// M1 simulations share the session and event model. Opening gaps already appear in OHLC.
+// Sub-minute delays cannot be reconstructed from these candles.
+export const pathCostsSchema = z.strictObject({
+  sessions: scenario.shape.sessions.optional(),
+  events: events.optional(),
+  eventRules: scenario.shape.eventRules.optional(),
+  commissionMinorPerLotPerSide: nonnegative,
+});
+
+export function pathPricing(costs: z.infer<typeof pathCostsSchema>, basis: string, tickValue: number) {
+  const releases = costs.events ?? [];
+  const model: Scenario = { id:"paths", sessions:costs.sessions ?? [
+    { fromMinuteUtc:0, toMinuteUtc:1440, halfSpreadPoints:0, slippagePoints:0 }],
+    eventRules:costs.eventRules ?? [], entryDelayMs:0, exitDelayMs:0, extraGapPointsPerEligibleSide:0,
+    commissionMinorPerLotPerSide:costs.commissionMinorPerLotPerSide };
+  unique(releases.map(e=>e.id),"duplicate event");
+  validatePricing(releases,[model]);
+  if (basis !== "mid" && (model.sessions.some(b=>b.halfSpreadPoints) || model.eventRules.some(r=>r.extraHalfSpreadPoints)))
+    throw new Error("half spreads require a mid-price series");
+  const times = releaseTimes({events:releases});
+  return (time: number, ticks: number, sell: boolean) => {
+    const side = priceSide({ decisionMs:time*1000, referenceMidPoints:ticks, gapStressEligible:false,
+      delayedMids:[] },0,model,times,sell);
+    return BigInt(costs.commissionMinorPerLotPerSide) + BigInt(tickValue) *
+      (side.sessionSpread + side.sessionSlip + side.eventSpread + side.eventSlip);
+  };
 }
