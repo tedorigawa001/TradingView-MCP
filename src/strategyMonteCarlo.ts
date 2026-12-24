@@ -179,7 +179,7 @@ function checked(value:number) {
 }
 const byId=(a:{id:string},b:{id:string})=>a.id<b.id?-1:a.id>b.id?1:0;
 
-async function align(methods:Paired["comparison"]["methods"],store:Store,signal?:AbortSignal) {
+export async function alignOutcomeLedgers(methods:Paired["comparison"]["methods"],store:Store,signal?:AbortSignal) {
   const books:Book[]=[];
   for (const m of methods) {
     signal?.throwIfAborted();
@@ -202,7 +202,7 @@ async function align(methods:Paired["comparison"]["methods"],store:Store,signal?
     const ref=fills.find(f=>f!==null);
     if (ref && fills.some(f=>f && (f.entryMs!==ref.entryMs || f.direction!==ref.direction)))
       throw Error("incompatible entries");
-    return {id,entryMs:ref?.entryMs??signalMs,fills};
+    return {id,signalMs,entryMs:ref?.entryMs??signalMs,fills};
   }).sort((a,b)=>a.entryMs-b.entryMs || byId(a,b));
   const days:number[][]=[];
   let lastDay=-1;
@@ -220,7 +220,7 @@ async function align(methods:Paired["comparison"]["methods"],store:Store,signal?
   return {scope,rows,days};
 }
 
-function preparePaths(data:Awaited<ReturnType<typeof align>>,input:Paired) {
+function preparePaths(data:Awaited<ReturnType<typeof alignOutcomeLedgers>>,input:Paired) {
   const {rows,days,scope}=data;
   const {sizing,methods}=input.comparison;
   const ids=new Set(rows.map(r=>r.id));
@@ -290,7 +290,7 @@ async function paired(input:Paired,store:Store,signal?:AbortSignal) {
     throw Error("require unique method IDs and an explicit baseline");
   const sampleSha256=hash(methods);
   if (input.expectedSampleSha256 && input.expectedSampleSha256!==sampleSha256) throw Error("sample digest mismatch");
-  const data=await align(methods,store,signal);
+  const data=await alignOutcomeLedgers(methods,store,signal);
   const {days,scope}=data;
   if (blockLength>days.length) throw Error("block length exceeds trading days");
   const paths=preparePaths(data,{...input,comparison:{...input.comparison,methods}});

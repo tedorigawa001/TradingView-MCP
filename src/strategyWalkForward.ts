@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import { alignOutcomeLedgers } from "./strategyMonteCarlo.js";
+import type { StrategyOutcomeStore } from "./strategyTradeDependence.js";
 import type { StrategyLedgerTrade, StrategyTradeLedger } from "./tradingview.js";
 import { closedTradeEquityDrawdown } from "./closedTradeEquity.js";
 
@@ -295,4 +299,217 @@ export function evaluateStrategyWalkForward(input: {
       metrics: metricsForTrades(aggregateTrades),
     },
   };
+}
+
+const int=z.number().int().safe();
+const id=z.string().regex(/^[A-Za-z0-9_.-]{1,48}$/);
+const digest=z.string().regex(/^sha256:[a-f0-9]{64}$/);
+const tradeIds=z.array(z.string().min(1).max(128)).max(500);
+const cost=z.strictObject({
+  id,extraCostPerLotMinor:int.nonnegative(),slippagePerLotMinor:int.nonnegative(),
+  initialRecentMinor:z.array(int).max(100).optional(),
+});
+const localPlan=z.strictObject({
+  candidates:z.array(z.strictObject({id,artifactId:digest,slippageIds:tradeIds.default([])})).min(2).max(8),
+  baselineId:id,
+  firstTestMs:int.positive().max(253402300799999),
+  trainMonths:int.min(1).max(240),testMonths:int.min(1).max(60),foldCount:int.min(2).max(24),
+  mode:z.enum(["rolling","anchored"]),embargoMinutes:int.min(0).max(525600),boundary:z.literal("flat"),
+  minimumTrainTrades:int.min(1).max(500),minimumTestTrades:int.min(1).max(500),
+  selectionMetric:z.enum(["netProfit","expectancy","profitFactor"]),
+  tiePriority:z.array(id).min(2).max(8).optional(),
+  costs:z.array(cost).min(1).max(48),
+  sizing:z.strictObject({
+    normalLots:int.positive(),reducedLots:int.positive(),lookback:int.min(1).max(100),
+    cappedIds:tradeIds,conditionalIds:tradeIds,resetBeforeIds:tradeIds,
+  }).optional(),
+});
+export const localWalkForwardSchema=z.strictObject({
+  action:z.enum(["plan","evaluate"]),plan:localPlan,expectedPlanSha256:digest.optional(),
+  costIndex:int.min(0).max(47).optional(),includeTrades:z.boolean().optional(),offset:int.min(0).max(499).optional(),
+}).refine(q=>q.action==="plan"
+  ? !q.expectedPlanSha256 && q.costIndex===undefined && q.includeTrades===undefined && q.offset===undefined
+  : !!q.expectedPlanSha256 && (q.offset===undefined || q.includeTrades),
+  "preview plan first, then supply its hash to evaluate");
+
+type LocalPlan=z.infer<typeof localPlan>;
+type LocalRow=Awaited<ReturnType<typeof alignOutcomeLedgers>>["rows"][number];
+type LocalCost=z.infer<typeof cost>;
+type Posted={id:string;exitMs:number;units:number;netProfitMinor:number;extraCostMinor:number};
+
+function exact(n:bigint) {
+  const value=Number(n);
+  if (!Number.isSafeInteger(value)) throw Error("walk-forward amount outside safe range");
+  return value;
+}
+
+function localWindows(p:LocalPlan) {
+  const d=new Date(p.firstTestMs);
+  const month=(i:number)=>Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+i,1);
+  if (month(0)!==p.firstTestMs) throw Error("firstTestMs must be a UTC month start");
+  return Array.from({length:p.foldCount},(_,index)=>{
+    const shift=index*p.testMonths;
+    const trainFromMs=month((p.mode==="rolling"?shift:0)-p.trainMonths);
+    const testFromMs=month(shift),testToMs=month(shift+p.testMonths);
+    const trainToMs=testFromMs-p.embargoMinutes*60000;
+    if (trainFromMs>=trainToMs || !Number.isSafeInteger(testToMs)) throw Error("invalid walk-forward window");
+    return {index,trainFromMs,trainToMs,testFromMs,testToMs};
+  });
+}
+
+function validateLocalSettings(p:LocalPlan,rows:LocalRow[]) {
+  const ids=new Set(rows.map(r=>r.id)), candidates=new Set(p.candidates.map(c=>c.id));
+  if (candidates.size!==p.candidates.length || !candidates.has(p.baselineId) ||
+      new Set(p.costs.map(c=>c.id)).size!==p.costs.length) throw Error("duplicate ID or missing baseline");
+  const priority=p.tiePriority;
+  if (priority && (priority.length!==candidates.size || new Set(priority).size!==priority.length ||
+      priority.some(k=>!candidates.has(k)))) throw Error("tiePriority must list each candidate once");
+  const s=p.sizing;
+  if (s && s.normalLots<s.reducedLots) throw Error("invalid lot reduction");
+  for (const c of p.costs) {
+    if (c.initialRecentMinor && (!s || c.initialRecentMinor.length>s.lookback))
+      throw Error("invalid initial history");
+  }
+  const lists=p.candidates.map(c=>c.slippageIds);
+  if (s) lists.push(s.cappedIds,s.conditionalIds,s.resetBeforeIds);
+  for (const list of lists)
+    if (new Set(list).size!==list.length || list.some(k=>!ids.has(k))) throw Error("duplicate or unknown opportunity");
+}
+
+// A fresh state per training window. Each fixed method and the switching
+// portfolio keep their own history throughout the contiguous test windows.
+function postingFunction(p:LocalPlan,c:LocalCost,lotUnits:number) {
+  const s=p.sizing;
+  const capped=new Set(s?.cappedIds),conditional=new Set(s?.conditionalIds),reset=new Set(s?.resetBeforeIds);
+  const slippage=p.candidates.map(candidate=>new Set(candidate.slippageIds));
+  return (rows:LocalRow[],index:number,history:bigint[])=>{
+    const posted:Posted[]=[];
+    for (const row of rows) {
+      if (reset.has(row.id)) history.length=0;
+      const fill=row.fills[index];
+      if (!fill) continue;
+      let lots=fill.units/lotUnits;
+      let net=BigInt(fill.netProfitMinor);
+      if (s) {
+        if (net%BigInt(lots)!==0n) throw Error("inexact per-lot net");
+        const unit=net/BigInt(lots);
+        const reduce=capped.has(row.id) || (conditional.has(row.id) &&
+          history.length===s.lookback && history.reduce((a,b)=>a+b,0n)<0n);
+        lots=reduce?s.reducedLots:s.normalLots;
+        net=unit*BigInt(lots);
+      }
+      const extra=BigInt(lots)*(BigInt(c.extraCostPerLotMinor)+
+        (slippage[index].has(row.id)?BigInt(c.slippagePerLotMinor):0n));
+      net-=extra;
+      if (s) {
+        history.push(net);
+        if (history.length>s.lookback) history.shift();
+      }
+      posted.push({id:row.id,exitMs:fill.exitMs,netProfitMinor:exact(net),
+        units:exact(BigInt(lots)*BigInt(lotUnits)),extraCostMinor:exact(extra)});
+    }
+    return posted;
+  };
+}
+
+function localMetrics(rows:Posted[]) {
+  let net=0n,peak=0n,dd=0n,gains=0n,losses=0n,extra=0n;
+  for (const row of rows) {
+    const x=BigInt(row.netProfitMinor);
+    net+=x;
+    if (net>peak) peak=net;
+    if (peak-net>dd) dd=peak-net;
+    if (x>0n) gains+=x; else losses-=x;
+    extra+=BigInt(row.extraCostMinor);
+  }
+  return {trades:rows.length,netProfitMinor:exact(net),maxDrawdownMinor:exact(dd),
+    gainsMinor:exact(gains),lossesMinor:exact(losses),extraCostMinor:exact(extra)};
+}
+type Score=ReturnType<typeof localMetrics>;
+
+function rankLocal(scores:Score[],p:LocalPlan) {
+  // Cross-multiply rather than rank by rounded PF or expectancy.
+  const ratio=(x:Score)=>p.selectionMetric==="profitFactor"
+    ? [BigInt(x.gainsMinor),BigInt(x.lossesMinor)]
+    : [BigInt(x.netProfitMinor),BigInt(p.selectionMetric==="expectancy"?x.trades:1)];
+  function compare(a:Score,b:Score) {
+    const [n,d]=ratio(a),[m,e]=ratio(b);
+    const diff=n*e-m*d;
+    return diff>0n?-1:diff<0n?1:a.maxDrawdownMinor-b.maxDrawdownMinor;
+  }
+  const best=scores.slice().sort(compare)[0];
+  const tied=scores.flatMap((s,i)=>compare(s,best)===0?[p.candidates[i].id]:[]);
+  return p.tiePriority ? p.tiePriority.filter(k=>tied.includes(k)) : tied;
+}
+
+export async function localWalkForward(raw:z.input<typeof localWalkForwardSchema>,
+  store:Pick<StrategyOutcomeStore,"get">,signal?:AbortSignal) {
+  const {action,plan:p,expectedPlanSha256,costIndex=0,includeTrades,offset=0}=localWalkForwardSchema.parse(raw);
+  const method="local_walk_forward_v1";
+  p.candidates.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
+  const hash=(v:unknown)=>"sha256:"+createHash("sha256").update(JSON.stringify(v)).digest("hex");
+  const planSha256=hash({method,plan:p});
+  if (action==="evaluate" && planSha256!==expectedPlanSha256) throw Error("plan hash mismatch");
+  const cost=p.costs[costIndex];
+  if (!cost) throw Error("unknown cost index");
+  const windows=localWindows(p);
+  const {scope,rows}=await alignOutcomeLedgers(p.candidates,store,signal);
+  validateLocalSettings(p,rows);
+  const header={method,planSha256,scope,windows,costCount:p.costs.length};
+  const hold=(reason:string,fold?:number,id?:string)=>({...header,status:"held",reason,fold,id});
+  if (windows[0].trainFromMs<scope.fromMs || windows.at(-1)!.testToMs>scope.toMs)
+    return hold("incomplete_coverage");
+  for (const w of windows) {
+    const edges=[w.trainFromMs,w.trainToMs,w.testFromMs,w.testToMs];
+    for (const row of rows) {
+      if (edges.some(edge=>row.signalMs<edge && row.fills.some(f=>f && f.exitMs>=edge)))
+        return hold("crossing_boundary",w.index,row.id);
+    }
+  }
+  if (action==="plan") return {...header,status:"planned",dryRun:true,plan:p};
+  const post=postingFunction(p,cost,scope.lotUnits);
+  const baseline=p.candidates.findIndex(c=>c.id===p.baselineId);
+  const picks=[];
+  // Finish all selections from training alone before constructing any portfolios.
+  for (const w of windows) {
+    const is=rows.filter(r=>r.entryMs>=w.trainFromMs && r.entryMs<w.trainToMs);
+    const scores=p.candidates.map((_,i)=>localMetrics(post(is,i,[])));
+    if (scores.some(s=>s.trades<p.minimumTrainTrades)) return hold("insufficient_train",w.index);
+    if (p.selectionMetric==="profitFactor" && scores.some(s=>!s.lossesMinor))
+      return hold("profit_factor_unavailable",w.index);
+    const ties=rankLocal(scores,p);
+    if (ties.length>1 && !p.tiePriority) return hold("training_tie",w.index);
+    const train=scores.map((s,i)=>({id:p.candidates[i].id,...s}));
+    picks.push({train,ties,pick:ties[0]});
+  }
+  const names=p.candidates.map(c=>c.id);
+  const tracks=[...names,null].map(()=>({history:(cost.initialRecentMinor??[]).map(n=>BigInt(n)),all:[] as Posted[]}));
+  const summarize=(series:Posted[][])=>{
+    const scores=series.map(localMetrics);
+    const result=scores.map((s,i)=>({...s,vsBaselineMinor:exact(BigInt(s.netProfitMinor)-BigInt(scores[baseline].netProfitMinor))}));
+    return {fixed:names.map((id,i)=>({id,...result[i]})),selected:result[names.length]};
+  };
+  const folds=[],trades=[];
+  for (const w of windows) {
+    const choice=picks[w.index];
+    const test=rows.filter(r=>r.entryMs>=w.testFromMs && r.entryMs<w.testToMs);
+    const series=tracks.map((track,i)=>{
+      const posted=post(test,i===names.length?names.indexOf(choice.pick):i,track.history);
+      track.all.push(...posted);
+      return posted;
+    });
+    if (series.some(items=>items.length<p.minimumTestTrades)) return hold("insufficient_test",w.index);
+    folds.push({index:w.index,...choice,...summarize(series)});
+    if (includeTrades) {
+      const byId=series.map(items=>new Map(items.map(item=>[item.id,item])));
+      for (const r of test) trades.push({id:r.id,index:w.index,pick:choice.pick,
+        fixed:names.map((_,i)=>byId[i].get(r.id)??null),selected:byId[names.length].get(r.id)??null});
+    }
+  }
+  if (includeTrades && offset>=trades.length) throw Error("offset outside test opportunities");
+  const details=includeTrades ? {trades:trades.slice(offset,offset+50),offset,
+    nextOffset:offset+50<trades.length?offset+50:null,total:trades.length} : {};
+  return {...header,dryRun:false,status:"complete",runSha256:hash({planSha256,costIndex}),
+    costIndex,nextCostIndex:costIndex+1<p.costs.length?costIndex+1:null,
+    scenario:{cost,folds,...summarize(tracks.map(t=>t.all)),...details}};
 }

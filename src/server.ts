@@ -99,7 +99,7 @@ import {
 import { resolveStrategyResearchJournalPath, resolveMeasurementResearchJournalPath, StrategyResearchJournalStore, type EventStudyRecord } from "./strategyResearchJournal.js";
 import {
   evaluateStrategyWalkForward,
-  validateStrategyWalkForwardFolds,
+  validateStrategyWalkForwardFolds, localWalkForwardSchema, localWalkForward,
   type StrategyWalkForwardFold,
 } from "./strategyWalkForward.js";
 import { runStrategyWalkForwardFalsificationAudit } from "./strategyWalkForwardFalsificationAudit.js";
@@ -7377,62 +7377,71 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
       }),
   );
 
+  const chartWalkInput = z.strictObject({
+    expected_symbol: SYMBOL_SCHEMA,
+    expected_timeframe: z.string().regex(/^(?:[1-9]\d*|[1-9]\d*[SHDW]|[SHDW])$/i),
+    candidates: z.array(z.object({
+      pine_id: z.string().regex(/^USER;[\w]{8,64}$/),
+      inputs: z.array(z.object({
+        id: z.string().regex(/^[\w$]{1,64}$/),
+        value: z.union([z.number(), z.string().max(256), z.boolean()]),
+      })).max(20).optional(),
+    })).min(2).max(8),
+    folds: z.array(z.object({
+      fold_id: z.string().regex(/^[\w.:-]{1,80}$/),
+      train_from: z.string().datetime({ offset: true }),
+      train_to: z.string().datetime({ offset: true }),
+      test_from: z.string().datetime({ offset: true }),
+      test_to: z.string().datetime({ offset: true }),
+    })).min(2).max(12),
+    mode: z.enum(["anchored", "rolling"]),
+    embargo_bars: z.number().int().min(1).max(100).optional()
+      .describe("Closed bars between train and test. Default: 1"),
+    minimum_train_trades: z.number().int().min(1).max(100_000).optional()
+      .describe("Trades required to select a candidate in each train fold. Default: 30"),
+    minimum_test_trades: z.number().int().min(1).max(100_000).optional()
+      .describe("Trades required for each selected OOS fold. Default: 10"),
+    selection_metric: z.enum(["expectancy", "netProfit", "profitFactor"]).optional()
+      .describe("Train-only metric to maximize. Default: expectancy"),
+    falsification_audit: z.object({
+      replications: z.number().int().min(1).max(2_000),
+      first_seed: z.number().int().min(0).max(2_147_483_647).optional(),
+      block_length_calendar_days: z.number().int().min(1).max(60).optional()
+        .describe("Shared UTC calendar block length for the empirical null. Default: 5"),
+      nominal_alpha: z.number().gt(0).lt(1),
+    }).optional().describe(
+      "Optional #45 ledger-level falsification audit. It replays the same candidate selection and OOS " +
+      "rule over centered, shared-calendar-block sign-flipped trade profits after full ledgers are collected. " +
+      "Candidate status requires a one-sided empirical post-selection OOS net-profit p-value at nominal alpha.",
+    ),
+    max_runtime_seconds: z.number().int().min(30).max(1800).optional()
+      .describe("Do not start another candidate after this soft deadline. Default: 600"),
+    confirm: z.boolean().optional(),
+  });
   server.registerTool(
     "run_strategy_walk_forward",
     {
       description:
-        "Run a bounded Pine Strategy walk-forward evaluation from full, immutable trade " +
+        "Use local.action plan/evaluate for offline monthly validation of outcome ledgers and fixed vs switching returns. " +
+        "For chart mode, run a bounded Pine Strategy walk-forward evaluation from full, immutable trade " +
         "ledgers. Two to eight exact saved strategy/input candidates are collected serially " +
         "on the bound chart, then partitioned into two to twelve explicit train, embargo, " +
         "and test windows by closed-trade entry/exit time. Selection uses train metrics only; " +
         "only the selected candidate's test metrics are exposed. Candidate failure, ledger " +
         "quality issues, cost-condition differences, ties, and insufficient samples are not " +
         "silently ignored. Without confirm=true this only previews the plan. Never places orders.",
-      inputSchema: {
-        expected_symbol: SYMBOL_SCHEMA,
-        expected_timeframe: z.string().regex(/^(?:[1-9]\d*|[1-9]\d*[SHDW]|[SHDW])$/i),
-        candidates: z.array(z.object({
-          pine_id: z.string().regex(/^USER;[\w]{8,64}$/),
-          inputs: z.array(z.object({
-            id: z.string().regex(/^[\w$]{1,64}$/),
-            value: z.union([z.number(), z.string().max(256), z.boolean()]),
-          })).max(20).optional(),
-        })).min(2).max(8),
-        folds: z.array(z.object({
-          fold_id: z.string().regex(/^[\w.:-]{1,80}$/),
-          train_from: z.string().datetime({ offset: true }),
-          train_to: z.string().datetime({ offset: true }),
-          test_from: z.string().datetime({ offset: true }),
-          test_to: z.string().datetime({ offset: true }),
-        })).min(2).max(12),
-        mode: z.enum(["anchored", "rolling"]),
-        embargo_bars: z.number().int().min(1).max(100).optional()
-          .describe("Closed bars between train and test. Default: 1"),
-        minimum_train_trades: z.number().int().min(1).max(100_000).optional()
-          .describe("Trades required to select a candidate in each train fold. Default: 30"),
-        minimum_test_trades: z.number().int().min(1).max(100_000).optional()
-          .describe("Trades required for each selected OOS fold. Default: 10"),
-        selection_metric: z.enum(["expectancy", "netProfit", "profitFactor"]).optional()
-          .describe("Train-only metric to maximize. Default: expectancy"),
-        falsification_audit: z.object({
-          replications: z.number().int().min(1).max(2_000),
-          first_seed: z.number().int().min(0).max(2_147_483_647).optional(),
-          block_length_calendar_days: z.number().int().min(1).max(60).optional()
-            .describe("Shared UTC calendar block length for the empirical null. Default: 5"),
-          nominal_alpha: z.number().gt(0).lt(1),
-        }).optional().describe(
-          "Optional #45 ledger-level falsification audit. It replays the same candidate selection and OOS " +
-          "rule over centered, shared-calendar-block sign-flipped trade profits after full ledgers are collected. " +
-          "Candidate status requires a one-sided empirical post-selection OOS net-profit p-value at nominal alpha.",
-        ),
-        max_runtime_seconds: z.number().int().min(30).max(1800).optional()
-          .describe("Do not start another candidate after this soft deadline. Default: 600"),
-        confirm: z.boolean().optional(),
-      },
+      inputSchema: chartWalkInput.partial().extend({ local: localWalkForwardSchema.optional() })
+        .refine(q => q.local ? Object.keys(q).length === 1 : chartWalkInput.safeParse(q).success,
+          "supply local alone or a complete chart walk-forward request"),
     },
-    async ({ expected_symbol, expected_timeframe, candidates, folds, mode, embargo_bars,
-      minimum_train_trades, minimum_test_trades, selection_metric, falsification_audit, max_runtime_seconds, confirm }) =>
-      backtestOperation(async () => {
+    async (input, extra) => {
+      if (input.local) {
+        try { return jsonResult(await localWalkForward(input.local, strategyOutcomes, extra.signal), true); }
+        catch (err) { return errorResult(err); }
+      }
+      const { expected_symbol, expected_timeframe, candidates, folds, mode, embargo_bars,
+        minimum_train_trades, minimum_test_trades, selection_metric, falsification_audit, max_runtime_seconds, confirm } = chartWalkInput.parse(input);
+      return backtestOperation(async () => {
         try {
           const embargoBars = embargo_bars ?? 1;
           const minimumTrainTrades = minimum_train_trades ?? 30;
@@ -7668,7 +7677,8 @@ export function createServer({ cdp, tv, scanner, calendar, cot, realYield, journ
         } catch (err) {
           return errorResult(err);
         }
-      }),
+      });
+    },
   );
 
   server.registerTool(
